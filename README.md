@@ -67,4 +67,4 @@ class MainActivity : Activity() {
 - **消费者上手**：[快速上手](docs/getting-started.md) · [安装与接入](docs/installation.md) · [状态与命令](docs/quickstart/04-state-and-commands.md) · [生命周期](docs/quickstart/03-lifecycle-and-close.md)
 - **示例工程**：[独立界面示例](samples/standalone) · [XML 互操作示例](samples/xml-interop) · [全部示例索引](docs/examples.md)
 - **进阶与迁移**：[1.0 → 1.2 迁移指南](docs/migration/1.0-to-1.2.md) · [可选桥接边界](docs/bridges.md) · [P2 可选能力](docs/p2.md)
-- **许可声明**：[Apache License 2.0](LICENSE) · [版权与第三方声明](NOTICE)
+- **许可声明**：[AGPL-3.0 + NO CLAUDE Strict License (AGPLNC-3.0-Strict)](LICENSE)（`LicenseRef-AGPLNC-3.0-Strict`） · [版权与第三方声明](NOTICE)
