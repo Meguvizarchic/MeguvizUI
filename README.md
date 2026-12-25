@@ -68,3 +68,5 @@ class MainActivity : Activity() {
 - **示例工程**：[独立界面示例](samples/standalone) · [XML 互操作示例](samples/xml-interop) · [全部示例索引](docs/examples.md)
 - **进阶与迁移**：[1.0 → 1.2 迁移指南](docs/migration/1.0-to-1.2.md) · [可选桥接边界](docs/bridges.md) · [P2 可选能力](docs/p2.md)
 - **许可声明**：[AGPL-3.0 + NO CLAUDE Strict License (AGPLNC-3.0-Strict)](LICENSE)（`LicenseRef-AGPLNC-3.0-Strict`） · [版权与第三方声明](NOTICE)
+
+> **可选双协议（Dual License）**：本项目亦可选用 [Apache 2.0-NC License](LICENSE-APACHENC)（`LicenseRef-Apache-2.0-NC`，类 Apache-2.0 宽松协议，排除 Anthropic, PBC）。组合 SPDX 表达式：`LicenseRef-AGPLNC-3.0-Strict OR LicenseRef-Apache-2.0-NC`。使用者可任选其一遵守。
