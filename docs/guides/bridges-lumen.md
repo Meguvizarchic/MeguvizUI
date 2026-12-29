@@ -9,7 +9,7 @@
 | 项 | 值 | 来源 |
 | --- | --- | --- |
 | group | `io.github.jichuo1.meguviz` | 根 `build.gradle.kts` |
-| version | `1.2.0` | `gradle.properties` |
+| version | `1.2.3` | `gradle.properties` |
 | bridge artifactId | `meguviz-ui-lumen-bridge` | `ui-lumen-bridge/build.gradle.kts` |
 | 当前源码锁定上游 | `io.github.jichuo1:lumen-engine:1.6.6`（Maven Central，**零 JitPack**） | `gradle/libs.versions.toml` |
 
@@ -37,7 +37,7 @@ dependencyResolutionManagement {
 
 ```kotlin
 dependencies {
-    implementation("io.github.jichuo1.meguviz:meguviz-ui-lumen-bridge:1.2.0")
+    implementation("io.github.jichuo1.meguviz:meguviz-ui-lumen-bridge:1.2.3")
 }
 ```
 
@@ -151,15 +151,15 @@ bridge.close()
 2. 若同一节点已绑定 `id = "background"` 的 `PropertySpec`、Drawable `RecipeBackground` 或已保留该槽位，会立即抛出 `Conflicting visual property owner`（或 UI 侧抛出 `Property already owned`）。
 3. 节点被 `session.release(ref)` 或 `rebind(ref)` 时会自动触发 `registration.close()`，释放 Lumen binding / prism 与属性占位。
 
-## 与 MeguvizDrawable 的跨栈互斥规则与防泄漏红线
+## 与 MeguvizDrawable 的跨栈互斥规则与内存管理注意
 
-混用 Lumen 与 MeguvizDrawable 时需遵守以下边界：
+混用 Lumen 与 MeguvizDrawable 时需注意以下边界：
 
 - MeguvizDrawable 的 `RecipeBackground`（`UiSession.bindRecipeBackground`）与 `LumenUiBridge`（`bind`/`bindSource`/`bindPrism`）**共享同一 `UiSession` 节点的 `"background"` 属性占位表**，因此在同一 `UiSession` 中对同一 `ViewRef` 同时绑定两者会在运行时主动拒绝（`Conflicting visual property owner` / `Property already owned: background`）。
 - 若需要在 Lumen 玻璃背景之上叠加 Drawable 前景（如按压罩层或描边），请使用 MeguvizDrawable 的 `UiSession.bindRecipeForeground(ref)`（占用 `"foreground"` 属性槽，与 `"background"` 互斥无冲突）。
 - 相反，MeguvizDrawable 独立的 `LumenSurfaceBridge` 使用宿主传入的 `BindingScope.claim(key)`，与 `UiSession` 不共享属性注册表；若绕过 `UiSession` 混用，两套栈不会互相报错，且 `LumenSurfaceSession` 对同一 View 再次 `bind` 会覆盖旧绑定。
 - **操作原则**：不要将同一个 View 的 `"background"` 同时交给 Lumen 表面与 Drawable 配方；请按组件或层级清晰切分归属。`alpha` / `translation` 等动画属性同理应显式保留，避免多方写入冲突。
-- **防泄漏红线**：严禁将 `SurfaceRegistration` 或 `PrismRegistration` 作为 value 存入 `WeakHashMap<View, ...>`，因它们经 Lumen 绑定链间接强引用目标 `View` 会形成永久泄漏环；统一交由 `LumenUiBridge` / `UiSession` 生命周期自动回收。
+- **避免内存泄漏**：请勿将 `SurfaceRegistration` 或 `PrismRegistration` 作为 value 存入 `WeakHashMap<View, ...>`，它们经 Lumen 绑定链间接强引用目标 `View` 会形成强引用环导致无法回收；应交由 `LumenUiBridge` / `UiSession` 生命周期自动回收。
 
 ## 来源
 

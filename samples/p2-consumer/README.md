@@ -1,6 +1,6 @@
 # 独立 P2 制品消费者
 
-这个独立 Gradle 工程只从根仓库的 `build/repo` 读取 `1.2.0` Maven 制品（不引用根工程的 `project()` 源码依赖），同时集成 `widgets`、`UiPlan`、`RecyclerView`、文本预计算、`nativeRow`、预热、`SharedFrameDriver` 与 KSP 代码生成器，并在 release 构建开启 R8 混淆与资源压缩。
+这个独立 Gradle 工程只从根仓库的 `build/repo` 读取 `1.2.3` Maven 制品（不引用根工程的 `project()` 源码依赖），同时集成 `widgets`、`UiPlan`、`RecyclerView`、文本预计算、`nativeRow`、预热、`SharedFrameDriver` 与 KSP 代码生成器，并在 release 构建开启 R8 混淆与资源压缩。
 
 ## 运行步骤
 

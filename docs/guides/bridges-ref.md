@@ -18,7 +18,7 @@ dependencies {
 | 项 | 值 | 来源 |
 | --- | --- | --- |
 | group | `io.github.jichuo1.meguviz` | 根 `build.gradle.kts` |
-| version | `1.2.0` | `gradle.properties` |
+| version | `1.2.3` | `gradle.properties` |
 | bridge artifactId | `meguviz-ui-ref-bridge` | `ui-ref-bridge/build.gradle.kts` |
 | 上游 | `io.github.jichuo1.meguviz:meguviz-ref-core:1.2.0` | `gradle/libs.versions.toml` |
 
@@ -48,7 +48,7 @@ class RefBindingSession internal constructor(/* ... */) : AutoCloseable {
 - 记录 `scope.identity()` 与 `scope.codeEpoch()`，之后每次创建或调用均校验两者未变更；
 - 注册 `ui.onClose(binding::close)`，UI 会话关闭时自动释放自身资源。
 
-本桥只**借用** `CodeScope`，绝不关闭共享代码域；只清理 UI 侧创建的工厂、receiver lease 与方法句柄。
+本桥只**借用** `CodeScope`，不关闭共享代码域；只清理 UI 侧创建的工厂、receiver lease 与方法句柄。
 
 ### `viewFactory`
 

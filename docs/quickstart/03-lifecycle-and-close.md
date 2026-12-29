@@ -63,7 +63,7 @@ session.release(titleRef)  // 释放该节点及其子树
 java.lang.IllegalStateException: View reference released
 ```
 
-## 外部资源的配对清理与防泄漏红线
+## 外部资源的配对清理与内存管理注意
 
 在 `configure` 或外部安装的监听器、订阅与动画，库无法自动追踪，须通过 `onRelease` / `onClose` 显式配对释放：
 
@@ -76,7 +76,7 @@ session.onClose { /* 会话级清理 */ }
 ```
 
 - 清理闭包应直接捕获所需的原生 `View` 引用，避免在节点已释放后再调用 `ref.get()` 重新解析。
-- **严禁使用 `WeakHashMap<View, Binding>`**：`PropertyBinding`、`SurfaceRegistration`、`PrismRegistration`、`RefViewLease`、`Drawable` 等对象通过内部会话或回调链间接强引用目标 `View`。将它们作为 value 存入以 `View` 为 key 的 `WeakHashMap` 会形成永久强引用环导致内存泄漏；请统一交由 `UiSession` / `onRelease` 或显式字段配对 `close()` 管理。
+- **避免使用 `WeakHashMap<View, Binding>`**：`PropertyBinding`、`SurfaceRegistration`、`PrismRegistration`、`RefViewLease`、`Drawable` 等对象通过内部会话或回调链间接强引用目标 `View`。将它们作为 value 存入以 `View` 为 key 的 `WeakHashMap` 会形成强引用环导致内存泄漏；应统一交由 `UiSession` / `onRelease` 或显式字段配对 `close()` 管理。
 
 ## 保留视觉属性
 

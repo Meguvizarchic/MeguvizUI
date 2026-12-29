@@ -2,7 +2,7 @@
 
 本文面向应用开发者，说明如何引入并用 `ui-android-bridge` 将 MeguvizUI 挂载到真实 `MeguvizAndroid` 窗口上。
 
-**桥接可选、单库独立可用**。`ui-core` / `ui-widgets` 不依赖 `MeguvizAndroid`；标准 `Activity` / `Fragment` 直接使用 `openMeguvizUi()` 或 `UiSession(CreationEnvironment(context))` 即可。本桥仅负责将 UI 更新并入上游同一帧通道，并提供真实资源权威。
+**桥接可选、单库独立可用**。`ui-core` / `ui-widgets` 不依赖 `MeguvizAndroid`；标准 `Activity` / `Fragment` 直接使用 `openMeguvizUi()` 或 `UiSession(CreationEnvironment(context))` 即可。本桥仅负责将 UI 更新并入上游同一帧通道，并提供外部资源源适配。
 
 ## 坐标与版本
 
@@ -18,7 +18,7 @@ dependencies {
 | 项 | 值 | 来源 |
 | --- | --- | --- |
 | group | `io.github.jichuo1.meguviz` | 根 `build.gradle.kts` |
-| version | `1.2.0` | `gradle.properties` |
+| version | `1.2.3` | `gradle.properties` |
 | bridge artifactId | `meguviz-ui-android-bridge` | `ui-android-bridge/build.gradle.kts` |
 | 上游 runtime | `io.github.jichuo1.meguviz:meguviz-android-runtime:1.2.0` | `gradle/libs.versions.toml` |
 | 上游 window | `io.github.jichuo1.meguviz:meguviz-android-window:1.2.0` | `gradle/libs.versions.toml` |
@@ -66,14 +66,14 @@ binding.close() // 必须先于 WindowSession 关闭（且 binding 已挂入 Win
 
 1. 要求窗口具备 `WindowSession.Permission.APPLY_LOCAL` 权限。
 2. 内部调用 `window.scope(root)` 创建新的 `ViewScope`；**`root` 不得已被同一窗口内另一个 `ViewScope` 接管**，否则上游拒绝重复注册。
-3. 使用 `root.context` 构造 `CreationEnvironment`，并用真实 `ViewScope.resources()` 与 `androidResourceAuthority(resources)` 作为资源权威，避免主题 wrapper 与不同资源域混用。
-4. 在当前 `main` 中，经 3 参 `UiSession` 构造器直接复用 `scope.dispatcher()` 作为 `OwnerThreadDispatcher`，**消除重复主线程 `Handler` 分配**。
-5. 安装 `OnAttachStateChangeListener`，把根 View 的 detach / reattach 转发给 `UiSession.detach()` / `reattach()`：detach 使旧 token 失效并清理队列，reattach 恢复 `PAUSED`（在 `main` 中也放行 `DETACHED` 期间已显式 `recover()` 为 `ACTIVE` 的调度器）；未恢复的 `FAULTED` 仍需先显式 `recover()` 或重建会话。
+3. 使用 `root.context` 构造 `CreationEnvironment`，并用真实 `ViewScope.resources()` 与 `androidResourceAuthority(resources)` 作为外部资源源，避免主题 wrapper 与不同资源域混用。
+4. 在 `1.2.3`（`main`）中，经 3 参 `UiSession` 构造器直接复用 `scope.dispatcher()` 作为 `OwnerThreadDispatcher`，避免重复分配主线程 `Handler`。
+5. 安装 `OnAttachStateChangeListener`，把根 View 的 detach / reattach 转发给 `UiSession.detach()` / `reattach()`：detach 使旧 token 失效并清理队列，reattach 恢复 `PAUSED`（在 `1.2.3` 中也放行 `DETACHED` 期间已显式 `recover()` 为 `ACTIVE` 的调度器）；未恢复的 `FAULTED` 仍需先显式 `recover()` 或重建会话。
 6. 关闭时只释放本桥创建的 `ViewScope`、帧通道、注册与受管子节点；调用方继续持有 `WindowSession` 与 `root` View。
 
-**关闭顺序铁律：先关 `binding`（或 `AndroidWindowFrameDriver`），再关共享 `WindowSession` 或 `FrameScheduler`**。在当前锁定的已发布 `meguviz-android-window:1.2.0` 上游基线中，`WindowFrameChannel` 尚未暴露 `onClose` / `isClosed`（上游 `MeguvizAndroid` `main` 已为下一版新增），因此桥无法提前观测“保持窗口存活却独立关闭共享 scheduler”的错误顺序。
+**关闭顺序要求**：请先关闭 `binding`（或 `AndroidWindowFrameDriver`），再关闭共享的 `WindowSession` 或 `FrameScheduler`。在当前锁定的已发布 `meguviz-android-window:1.2.0` 上游基线中，`WindowFrameChannel` 尚未暴露 `onClose` / `isClosed`（上游 `MeguvizAndroid` `1.2.3` 已新增），因此桥无法提前观测“保持窗口存活却独立关闭共享 scheduler”的错误顺序。
 
-## 仅复用窗口帧通道：`AndroidUiBinding.openFrameDriver` 与 `AndroidWindowFrameDriver`（`[main / 下一版]`）
+## 仅复用窗口帧通道：`AndroidUiBinding.openFrameDriver` 与 `AndroidWindowFrameDriver`（`1.2.3` 新增）
 
 当页面已有 `WindowSession`，但只需要为独立的 `UiScheduler` 共享同一窗口帧通道（无需完整 `UiSession` 或额外 `ViewScope`）时，**不要**另建孤立的 `ChoreographerFrameDriver()`，改用 `openFrameDriver`：
 
@@ -114,7 +114,7 @@ driver.onClose { uiSession.close() }
 uiSession.onClose { driver.close() }
 ```
 
-## 资源权威
+## 外部资源源（`ResourceAuthority`）
 
 ```kotlin
 fun androidResourceAuthority(scope: ResourceScope): ResourceAuthority

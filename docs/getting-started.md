@@ -2,12 +2,12 @@
 
 本页为 1 页速通指南，目标是在约 5 分钟内跑通第一个界面并掌握核心快路径；分步详解见 [五步跑通](#五步跑通)，源码构建与维护请查看 [安装与接入](installation.md) 与 [构建、验证与贡献](development.md)。
 
-## 先决条件（双轨基线）
+## 先决条件
 
 - **Android 与 JDK**：`compileSdk 37+`、`minSdk 27+`、JDK `17`（Java 字节码目标 `17`）；仓库启用 `google()` 与 `mavenCentral()`（**零 JitPack**）。
 - **Kotlin 版本**：
   - 消费 **Maven Central `1.2.0`**：至少需 **Kotlin `2.3+`**（制品以 `2.4.21` 编译，元数据 `2.4.0`）。
-  - 消费 **当前 `main` 本地源码构建**：需 **Kotlin `2.4+`**（推荐 `2.5.0`，源码基线为 Kotlin `2.5.0` / 元数据 `2.5.0` / KSP `2.3.16`）。
+  - 消费 **当前 `main` 本地源码构建（`1.2.3`）**：需 **Kotlin `2.4+`**（推荐 `2.5.0`，源码基线为 Kotlin `2.5.0` / 元数据 `2.5.0` / KSP `2.3.16`）。
 - 常规应用接入 `meguviz-ui-widgets` 即可，它会自动传递依赖 `meguviz-ui-core`（参见 [01 · 添加依赖](quickstart/01-add-dependency.md)）。
 
 ## 一行接入（普通 `Activity` 推荐）
@@ -77,7 +77,7 @@ public final class MainActivity extends Activity {
 
 ## 场景选型与快路径速览
 
-| 需求 | 推荐写法（快路径） | 避免的笨拙写法 |
+| 需求 | 推荐写法（快路径） | 不推荐写法 |
 | --- | --- | --- |
 | 挂载常见原生控件 | `scope.text("id", params)` / `edit` / `button` / `image` / `linear` / `frame` | 再包一层 `mountText` / `mountButton` 工具函数 |
 | 高频展示属性更新 | 一次 `ref.bind(Properties.plainText()/textColor()/visibility())` + 多次 `binding.submit(v)` | 每帧手写 `scheduler.submitState(slot) { view.text = v }`（每次分配闭包） |
@@ -86,20 +86,20 @@ public final class MainActivity extends Activity {
 | 复用 `WindowSession` 帧通道 | `AndroidUiBinding.open(window, root)` / `openFrameDriver(window, root)` `[main]` | 在已有窗口会话下另建孤立 `ChoreographerFrameDriver` |
 | 状态保存与表现恢复 | 业务模型自存 + `ViewRestoration` 恢复焦点/选区/滚动 | 指望 UI 快照恢复 `EditText` 文本 |
 
-> 完整 9 组反模式对照见 [迁移对照与排障](../.agents/skills/meguviz-ui/references/migration-patterns.md#2-常见笨拙旧写法反模式vs-推荐快路径对照) 与 [性能调优](performance/tuning.md)。
+> 完整 9 组反模式对照见 [迁移对照与排障](../.agents/skills/meguviz-ui/references/migration-patterns.md#2-常见误区与推荐写法对照) 与 [性能调优](performance/tuning.md)。
 
 ## 四条关键约定
 
 1. **主线程独占**：`UiSession` 的构造、挂载、属性提交、释放和 `close()` 都必须在 Android 主线程调用，否则抛出 `IllegalStateException("UI operation requires the main thread")`。后台只做纯模型计算，或通过 `submitStateAsync` / `submitCommandAsync` / `requestClose()` 安全通信。
 2. **`session.close()` 与逆序关闭**：未使用 `openMeguvizUi()` 时必须在宿主销毁时调用 `session.close()`；组合 `WindowSession` 时须先关 binding 再关窗口会话（详见 [03 · 生命周期与关闭](quickstart/03-lifecycle-and-close.md)）。
-3. **严禁 `WeakHashMap<View, Binding>`**：绑定、注册句柄间接强引用 `View`，作为 value 放入以 `View` 为 key 的 `WeakHashMap` 会造成永久泄漏环，应交给 `UiSession` / `onRelease` 管理。
+3. **不要使用 `WeakHashMap<View, Binding>`**：绑定、注册句柄间接强引用 `View`，作为 value 放入以 `View` 为 key 的 `WeakHashMap` 会造成内存泄漏，应交给 `UiSession` / `onRelease` 管理。
 4. **状态恢复边界**：`ViewRestoration` 只管焦点、选区与滚动；文本与业务模型由应用先恢复（详见 [05 · 状态保存与恢复](quickstart/05-restoration.md)）。
 
 ## 五步跑通
 
-1. [01 · 添加依赖](quickstart/01-add-dependency.md) —— `meguviz-bom:1.2.0`、双轨工具链与模块坐标选择。
+1. [01 · 添加依赖](quickstart/01-add-dependency.md) —— `meguviz-bom:1.2.0`、工具链要求与模块坐标选择。
 2. [02 · 显示第一屏](quickstart/02-first-screen.md) —— `openMeguvizUi()` 与显式 `UiSession` 挂载、绑定属性。
-3. [03 · 生命周期与关闭](quickstart/03-lifecycle-and-close.md) —— 主线程约束、`close()`、`detach` / `reattach` 与防泄漏红线。
+3. [03 · 生命周期与关闭](quickstart/03-lifecycle-and-close.md) —— 主线程约束、`close()`、`detach` / `reattach` 与内存管理注意。
 4. [04 · 状态与命令](quickstart/04-state-and-commands.md) —— `PropertyBinding` 零闭包快路径、`UiScheduler`、批次与异步提交。
 5. [05 · 状态保存与恢复](quickstart/05-restoration.md) —— `ViewRestoration` 与 `Bundle`。
 

@@ -31,13 +31,13 @@ dependencies {
   - `meguviz-ui-lumen-bridge` 暂未发布到 Maven Central，仅支持从源码构建启用 `-PenableLumen=true` 并通过本地候选仓库消费（参见 [Lumen 桥接指南](guides/bridges-lumen.md)）。
 - 已发布版本遵循不可变原则，不会以不同内容覆盖同一版本号。
 
-### 消费方编译器与 SDK 要求（双轨）
+### 消费方编译器与 SDK 要求
 
 - **Android SDK 与 JDK**：`compileSdk 37` 或更高，声明最低 `minSdk 27`，Java 字节码目标固定 `17`（JDK `17`，`major = 61`）；仅需配置 `google()` 与 `mavenCentral()`（**零 JitPack**）。
 - **Kotlin 版本（按发布轨区分）**：
-  - **已发布 Maven Central `1.2.0`**：以 Kotlin `2.4.21` 编译，字节码元数据为 `2.4.0`；按 Kotlin「高一个大次版本」兼容规则，消费工程至少需要 **Kotlin `2.3+`**。
-  - **当前 `main` 源码构建（下一发布版预备）**：以 Kotlin `2.5.0` 编译，字节码元数据为 `2.5.0`；消费本地 `publishCandidate` 产物至少需要 **Kotlin `2.4+`**（源码及示例统一在 **Kotlin `2.5.0`** 下验证）。
-- **KSP 版本**：使用 `meguviz-ui-codegen` 时，当前 `main` 源码验证的 KSP 插件版本为 **`2.3.16`**（Central `1.2.0` 基线为 `2.3.12`）。
+  - **当前仓库 / `main` 发布版本（`1.2.3`）**：以 Kotlin `2.5.0` 编译，字节码元数据为 `2.5.0`；消费 `1.2.3` 产物至少需要 **Kotlin `2.4+`**（源码及示例统一在 **Kotlin `2.5.0`** 下验证）。
+  - **历史已发布 Maven Central `1.2.0`**：以 Kotlin `2.4.21` 编译，字节码元数据为 `2.4.0`；按 Kotlin「高一个大次版本」兼容规则，消费工程至少需要 **Kotlin `2.3+`**。
+- **KSP 版本**：使用 `meguviz-ui-codegen` 时，`1.2.3` 验证的 KSP 插件版本为 **`2.3.16`**（Central `1.2.0` 基线为 `2.3.12`）。
 
 ## 从源码构建与本地 Maven 消费
 
