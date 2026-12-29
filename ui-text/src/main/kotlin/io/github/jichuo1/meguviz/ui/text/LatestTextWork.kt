@@ -9,7 +9,42 @@
 package io.github.jichuo1.meguviz.ui.text
 
 import java.util.concurrent.Executor
-import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicIntegerFieldUpdater
+
+private class TextExecutionSlot {
+    @JvmField @Volatile var flags: Int = 0
+    @JvmField var input: Any? = null
+    @JvmField var output: Any? = null
+    @JvmField var failure: Throwable? = null
+    lateinit var bgTask: Runnable
+    lateinit var ownerTask: Runnable
+}
+
+private object TextSlotFlags {
+    const val SUBMITTING = 1
+    const val STARTED = 2
+    const val DELIVERING = 4
+    const val BG_DONE = 8
+    private val updater: AtomicIntegerFieldUpdater<TextExecutionSlot> =
+        AtomicIntegerFieldUpdater.newUpdater(TextExecutionSlot::class.java, "flags")
+
+    fun get(slot: TextExecutionSlot): Int = updater.get(slot)
+    fun set(slot: TextExecutionSlot, value: Int) { updater.set(slot, value) }
+
+    fun setFlag(slot: TextExecutionSlot, bit: Int) {
+        while (true) {
+            val current = updater.get(slot)
+            if ((current and bit) != 0 || updater.compareAndSet(slot, current, current or bit)) return
+        }
+    }
+
+    fun clearFlag(slot: TextExecutionSlot, bit: Int) {
+        while (true) {
+            val current = updater.get(slot)
+            if ((current and bit) == 0 || updater.compareAndSet(slot, current, current and bit.inv())) return
+        }
+    }
+}
 
 /** Owner-thread admission. A running calculation is never interrupted; only the latest result commits. */
 internal class LatestTextWork<I, O>(
@@ -18,12 +53,13 @@ internal class LatestTextWork<I, O>(
     private val calculate: (I) -> O,
     private val onComplete: (I, Result<O>) -> Unit,
 ) : AutoCloseable {
-    private class Work<I>(var value: I)
     private val ownerThread = Thread.currentThread()
-    private var running: Work<I>? = null
-    private var pending: Work<I>? = null
-    private var reusable: Work<I>? = null
-    private var closed = false
+    private var running: TextExecutionSlot? = null
+    private var hasPending = false
+    private var pendingValue: Any? = null
+    private var slotA: TextExecutionSlot? = null
+    private var slotB: TextExecutionSlot? = null
+    @Volatile private var closed = false
     private var dispatchFailure: Throwable? = null
 
     fun submit(value: I) {
@@ -32,78 +68,172 @@ internal class LatestTextWork<I, O>(
             dispatchFailure?.let { throw IllegalStateException("Owner dispatcher failed; controller is closed", it) }
             check(!closed) { "Text controller closed" }
             if (running != null) {
-                // Keep the pending slot (or the one invalidate just dropped) and only replace
-                // its value: a superseded submission never runs, so its Work need not be reallocated.
-                // Clear reusable on promotion: leaving it aliased would let the owner thread
-                // rewrite Work.value while the background thread reads the running instance.
-                val slot = pending ?: reusable?.also { pending = it; reusable = null }
-                if (slot != null) slot.value = value else pending = Work(value)
+                pendingValue = value
+                hasPending = true
                 null
             } else {
-                val work = reusable ?: Work(value)
-                reusable = null
-                work.value = value
-                running = work
-                work
+                acquireSlot(value).also { running = it }
             }
         }
         if (start != null) launch(start)
     }
 
     @Synchronized fun invalidate() {
-        val dropped = pending
-        pending = null
-        if (dropped != null) reusable = dropped
+        hasPending = false
+        pendingValue = null
     }
 
-    private fun launch(work: Work<I>) {
-        val submitting = AtomicBoolean(true)
-        val started = AtomicBoolean(false)
+    private fun acquireSlot(value: I): TextExecutionSlot {
+        val a = slotA
+        if (a == null) {
+            return createSlot().also { slotA = it; prepareSlot(it, value) }
+        }
+        if (a !== running && (TextSlotFlags.get(a) and TextSlotFlags.BG_DONE) != 0) {
+            prepareSlot(a, value)
+            return a
+        }
+        val b = slotB
+        if (b == null) {
+            return createSlot().also { slotB = it; prepareSlot(it, value) }
+        }
+        if (b !== running && (TextSlotFlags.get(b) and TextSlotFlags.BG_DONE) != 0) {
+            prepareSlot(b, value)
+            return b
+        }
+        return createSlot().also { prepareSlot(it, value) }
+    }
+
+    private fun createSlot(): TextExecutionSlot {
+        val slot = TextExecutionSlot()
+        slot.bgTask = Runnable { runBackground(slot) }
+        slot.ownerTask = Runnable { runOwner(slot) }
+        return slot
+    }
+
+    private fun prepareSlot(slot: TextExecutionSlot, value: I) {
+        slot.input = value
+        slot.output = null
+        slot.failure = null
+        TextSlotFlags.set(slot, TextSlotFlags.SUBMITTING)
+    }
+
+    private fun launch(slot: TextExecutionSlot) {
         try {
-            background.execute {
-                if (Thread.currentThread() === ownerThread) {
-                    val error = IllegalStateException("Background executor must run off the owner thread")
-                    if (submitting.get()) throw error
-                    failDispatch(error)
-                    return@execute
-                }
-                started.set(true)
-                val result = try { Result.success(calculate(work.value)) } catch (failure: Throwable) {
-                    if (failure is Error) { failDispatch(failure); throw failure }
-                    Result.failure(failure)
-                }
-                val delivering = AtomicBoolean(false)
-                try {
-                    owner.execute {
-                        delivering.set(true)
-                        if (Thread.currentThread() !== ownerThread) {
-                            failDispatch(IllegalStateException("Owner executor ran on the wrong thread"))
-                        } else complete(work, result)
+            background.execute(slot.bgTask)
+        } catch (failure: Throwable) {
+            TextSlotFlags.clearFlag(slot, TextSlotFlags.SUBMITTING)
+            if ((TextSlotFlags.get(slot) and TextSlotFlags.STARTED) != 0) throw failure
+            @Suppress("UNCHECKED_CAST")
+            val value = slot.input as I
+            val next: TextExecutionSlot?
+            synchronized(this) {
+                slot.input = null
+                TextSlotFlags.setFlag(slot, TextSlotFlags.BG_DONE)
+                if (running === slot) {
+                    running = null
+                    if (hasPending) {
+                        @Suppress("UNCHECKED_CAST")
+                        val queued = pendingValue as I
+                        hasPending = false
+                        pendingValue = null
+                        next = if (failure is Error) null else acquireSlot(queued)
+                        if (next != null) running = next
+                    } else {
+                        next = null
                     }
-                } catch (failure: Throwable) {
-                    if (delivering.get()) throw failure
-                    failDispatch(failure)
-                    if (failure is Error) throw failure
+                } else {
+                    next = null
                 }
             }
-        } catch (failure: Throwable) {
-            if (started.get()) throw failure
-            synchronized(this) { if (running === work) running = null }
             if (failure is Error) throw failure
-            onComplete(work.value, Result.failure(failure))
-        } finally { submitting.set(false) }
+            if (next != null) launch(next) else onComplete(value, Result.failure(failure))
+            return
+        }
+        TextSlotFlags.clearFlag(slot, TextSlotFlags.SUBMITTING)
     }
 
-    private fun complete(work: Work<I>, result: Result<O>) {
-        val next: Work<I>?
-        synchronized(this) {
-            if (closed || running !== work) return
-            running = null
-            next = pending
-            pending = null
-            if (next != null) running = next
+    private fun runBackground(slot: TextExecutionSlot) {
+        try {
+            if (Thread.currentThread() === ownerThread) {
+                val error = IllegalStateException("Background executor must run off the owner thread")
+                if ((TextSlotFlags.get(slot) and TextSlotFlags.SUBMITTING) != 0) throw error
+                failDispatch(error)
+                return
+            }
+            TextSlotFlags.setFlag(slot, TextSlotFlags.STARTED)
+            if (!closed) {
+                @Suppress("UNCHECKED_CAST")
+                val value = slot.input as I
+                try {
+                    slot.output = calculate(value)
+                    slot.failure = null
+                } catch (failure: Throwable) {
+                    if (failure is Error) {
+                        failDispatch(failure)
+                        throw failure
+                    }
+                    slot.output = null
+                    slot.failure = failure
+                }
+            } else {
+                slot.input = null
+                slot.output = null
+                slot.failure = null
+            }
+            try {
+                owner.execute(slot.ownerTask)
+            } catch (failure: Throwable) {
+                if ((TextSlotFlags.get(slot) and TextSlotFlags.DELIVERING) != 0) throw failure
+                failDispatch(failure)
+                if (failure is Error) throw failure
+            }
+        } finally {
+            TextSlotFlags.setFlag(slot, TextSlotFlags.BG_DONE)
         }
-        if (next != null) launch(next) else onComplete(work.value, result)
+    }
+
+    private fun runOwner(slot: TextExecutionSlot) {
+        TextSlotFlags.setFlag(slot, TextSlotFlags.DELIVERING)
+        if (Thread.currentThread() !== ownerThread) {
+            slot.input = null
+            slot.output = null
+            slot.failure = null
+            failDispatch(IllegalStateException("Owner executor ran on the wrong thread"))
+        } else {
+            complete(slot)
+        }
+    }
+
+    private fun complete(slot: TextExecutionSlot) {
+        val rawInput = slot.input
+        val output = slot.output
+        val failure = slot.failure
+        slot.input = null
+        slot.output = null
+        slot.failure = null
+        val next: TextExecutionSlot?
+        synchronized(this) {
+            if (closed || running !== slot) return
+            running = null
+            if (hasPending) {
+                @Suppress("UNCHECKED_CAST")
+                val queued = pendingValue as I
+                hasPending = false
+                pendingValue = null
+                next = acquireSlot(queued)
+                running = next
+            } else {
+                next = null
+            }
+        }
+        if (next != null) {
+            launch(next)
+        } else {
+            @Suppress("UNCHECKED_CAST")
+            val result = if (failure != null) Result.failure(failure) else Result.success(output as O)
+            @Suppress("UNCHECKED_CAST")
+            onComplete(rawInput as I, result)
+        }
     }
 
     @Synchronized private fun failDispatch(failure: Throwable) {
@@ -111,14 +241,18 @@ internal class LatestTextWork<I, O>(
         dispatchFailure = failure
         closed = true
         running = null
-        pending = null
-        reusable = null
+        hasPending = false
+        pendingValue = null
+        slotA = null
+        slotB = null
     }
 
     @Synchronized override fun close() {
         closed = true
         running = null
-        pending = null
-        reusable = null
+        hasPending = false
+        pendingValue = null
+        slotA = null
+        slotB = null
     }
 }

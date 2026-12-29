@@ -172,4 +172,186 @@ class UiPrewarmerTest {
         assertEquals(listOf("discard:SCHEDULER_UNAVAILABLE"), events)
         assertEquals(0, queue.pendingCount)
     }
+
+    @Test fun selfHealsAfterSchedulerPauseAndResumeWithoutOnDetached() {
+        val queue = UiPrewarmer(scheduler, {}, maxUnitNanos = Long.MAX_VALUE)
+        assertEquals(PrewarmSubmission.Accepted, queue.submit(work()))
+        scheduler.pause(clearPending = true)
+        scheduler.resume()
+        assertEquals(0, driver.pendingCount)
+        assertEquals(PrewarmSubmission.Accepted, queue.submit(work()))
+        assertEquals(1, driver.pendingCount)
+        driver.tick()
+        driver.tick()
+        assertEquals(listOf("ready", "ready"), events)
+        assertEquals(0, queue.pendingCount)
+    }
+
+    @Test fun selfHealsAfterExternalFaultAndRecoverViaCheckScheduler() {
+        val queue = UiPrewarmer(scheduler, {}, maxUnitNanos = Long.MAX_VALUE)
+        assertEquals(PrewarmSubmission.Accepted, queue.submit(work()))
+        scheduler.submitState("unrelated") { error("boom") }
+        driver.tick()
+        scheduler.recover()
+        assertTrue(queue.checkScheduler())
+        assertEquals(1, driver.pendingCount)
+        driver.tick()
+        assertEquals(listOf("ready"), events)
+        assertEquals(0, queue.pendingCount)
+    }
+
+    @Test fun skipsConsecutiveStaleEntriesWithinSingleFrame() {
+        val queue = UiPrewarmer(scheduler, {}, capacity = 4, maxUnitNanos = Long.MAX_VALUE)
+        assertEquals(PrewarmSubmission.Accepted, queue.submit(work(current = { false })))
+        assertEquals(PrewarmSubmission.Accepted, queue.submit(work(current = { false })))
+        assertEquals(PrewarmSubmission.Accepted, queue.submit(work(current = { true })))
+        driver.tick()
+        assertEquals(listOf("discard:RESOURCE_CHANGED", "discard:RESOURCE_CHANGED", "ready"), events)
+        assertEquals(0, queue.pendingCount)
+        assertEquals(0, driver.pendingCount)
+    }
+
+    @Test fun preStepIsNeededDoesNotSelfInvalidateCompletedUnitAndStillChecksBudget() {
+        var time = 0L
+        val queue = UiPrewarmer(scheduler, {}, maxUnitNanos = 5L, nanoTime = { time })
+        var built = false
+        assertEquals(
+            PrewarmSubmission.Accepted,
+            queue.submit(
+                PrewarmWork(
+                    isCurrent = { true },
+                    isNeeded = { !built },
+                    step = {
+                        built = true
+                        time += 2L
+                        true
+                    },
+                    ready = { events += "ready:built" },
+                    discard = { events += "discard:$it" },
+                ),
+            ),
+        )
+        driver.tick()
+        assertEquals(listOf("ready:built"), events)
+
+        // When step flips isNeeded to false AND exceeds budget, OVER_BUDGET still triggers properly.
+        var builtSlow = false
+        assertEquals(
+            PrewarmSubmission.Accepted,
+            queue.submit(
+                PrewarmWork(
+                    isCurrent = { true },
+                    isNeeded = { !builtSlow },
+                    step = {
+                        builtSlow = true
+                        time += 6L
+                        true
+                    },
+                    ready = { events += "ready:slow" },
+                    discard = { events += "discard:$it" },
+                ),
+            ),
+        )
+        driver.tick()
+        assertEquals(listOf("ready:built", "discard:OVER_BUDGET"), events)
+    }
+
+    @Test fun preStepIsNeededFalseSkipsStepAndAdvancesInSameFrame() {
+        val queue = UiPrewarmer(scheduler, {}, capacity = 4, maxUnitNanos = Long.MAX_VALUE)
+        var skippedStepCalls = 0
+        assertEquals(
+            PrewarmSubmission.Accepted,
+            queue.submit(
+                PrewarmWork(
+                    isCurrent = { true },
+                    isNeeded = { false },
+                    step = { skippedStepCalls++; true },
+                    ready = { events += "ready:first" },
+                    discard = { events += "discard:first:$it" },
+                ),
+            ),
+        )
+        assertEquals(
+            PrewarmSubmission.Accepted,
+            queue.submit(
+                PrewarmWork(
+                    isCurrent = { true },
+                    isNeeded = { true },
+                    step = { true },
+                    ready = { events += "ready:second" },
+                    discard = { events += "discard:second:$it" },
+                ),
+            ),
+        )
+        driver.tick()
+        assertEquals(0, skippedStepCalls)
+        assertEquals(listOf("discard:first:CANCELLED", "ready:second"), events)
+        assertEquals(0, queue.pendingCount)
+        assertEquals(0, driver.pendingCount)
+    }
+
+    @Test fun postStepEnvironmentChangeAndReentrantCancelInIsNeededStaySafe() {
+        val queue = UiPrewarmer(scheduler, {}, maxUnitNanos = Long.MAX_VALUE)
+        var envValid = true
+        var built = false
+        assertEquals(
+            PrewarmSubmission.Accepted,
+            queue.submit(
+                PrewarmWork(
+                    isCurrent = { envValid },
+                    isNeeded = { !built },
+                    step = {
+                        built = true
+                        envValid = false
+                        true
+                    },
+                    ready = { events += "ready:env" },
+                    discard = { events += "discard:env:$it" },
+                ),
+            ),
+        )
+        driver.tick()
+        assertEquals(listOf("discard:env:RESOURCE_CHANGED"), events)
+
+        // Reentrant cancel inside isNeeded must not double-discard or fault the scheduler.
+        assertEquals(
+            PrewarmSubmission.Accepted,
+            queue.submit(
+                PrewarmWork(
+                    isCurrent = { true },
+                    isNeeded = {
+                        queue.cancel()
+                        false
+                    },
+                    step = { error("step must not run after cancel in isNeeded") },
+                    ready = { events += "ready:reentrant" },
+                    discard = { events += "discard:reentrant:$it" },
+                ),
+            ),
+        )
+        driver.tick()
+        assertEquals(listOf("discard:env:RESOURCE_CHANGED", "discard:reentrant:CANCELLED"), events)
+        assertEquals(io.github.jichuo1.meguviz.ui.scheduler.SchedulerState.ACTIVE, scheduler.state)
+    }
+
+    @Test fun fatalCleanupErrorInFinallyIsPromotedOverNonFatalStepFailure() {
+        val queue = UiPrewarmer(scheduler, {}, maxUnitNanos = Long.MAX_VALUE)
+        val nonFatal = IllegalStateException("step failure")
+        val fatal = AssertionError("fatal discard failure")
+        queue.submit(
+            PrewarmWork(
+                isCurrent = { true },
+                step = {
+                    queue.cancel()
+                    throw nonFatal
+                },
+                ready = { },
+                discard = { throw fatal },
+            ),
+        )
+        val thrown = assertThrows(AssertionError::class.java) { driver.tick() }
+        assertSame(fatal, thrown)
+        assertEquals(1, thrown.suppressed.size)
+        assertSame(nonFatal, thrown.suppressed[0])
+    }
 }

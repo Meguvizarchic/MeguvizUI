@@ -16,8 +16,7 @@ import io.github.jichuo1.meguviz.ui.PropertyOwnership
 import io.github.jichuo1.meguviz.ui.PropertySpec
 
 object Properties {
-    /** Explicitly for immutable plain labels without editing/filter side effects. */
-    fun plainText() = PropertySpec<TextView, String>(
+    private val PLAIN_TEXT = PropertySpec<TextView, String>(
         id = "text", effect = EffectMask.LAYOUT or EffectMask.SEMANTICS,
         ownership = PropertyOwnership.SHARED_READ, coalescible = true,
         equivalent = { a, b -> a == b }, read = { it.text.toString() },
@@ -25,27 +24,38 @@ object Properties {
         write = { view, text -> view.text = text },
     )
 
-    /** Each call reaches TextView; callers must not mutate queued input. */
-    fun richText() = PropertySpec<TextView, CharSequence>(
+    private val RICH_TEXT = PropertySpec<TextView, CharSequence>(
         id = "text", effect = EffectMask.LAYOUT or EffectMask.SEMANTICS,
         snapshot = { android.text.SpannedString(it) }, write = { view, text -> view.text = text },
     )
 
-    fun textColor() = PropertySpec<TextView, Int>(
+    private val TEXT_COLOR = PropertySpec<TextView, Int>(
         id = "textColor", effect = EffectMask.PAINT, ownership = PropertyOwnership.SHARED_READ,
         resourceSensitive = true,
         coalescible = true, equivalent = { a, b -> a == b }, read = { it.currentTextColor }, write = { view, color -> view.setTextColor(color) },
     )
 
-    fun visibility() = PropertySpec<View, Int>(
+    private val VISIBILITY = PropertySpec<View, Int>(
         id = "visibility", effect = EffectMask.LAYOUT or EffectMask.SEMANTICS,
         ownership = PropertyOwnership.SHARED_READ, coalescible = true,
         equivalent = { a, b -> a == b }, read = { it.visibility }, write = { view, value -> view.visibility = value },
     )
 
-    /** Commands preserve repeated attempts; the control/framework owns the final value. */
-    fun checked() = PropertySpec<CompoundButton, Boolean>(
+    private val CHECKED = PropertySpec<CompoundButton, Boolean>(
         id = "checked", effect = EffectMask.PAINT or EffectMask.SEMANTICS,
         ownership = PropertyOwnership.ALWAYS_WRITE, write = { view, checked -> view.isChecked = checked },
     )
+
+    /** Explicitly for immutable plain labels without editing/filter side effects. */
+    fun plainText(): PropertySpec<TextView, String> = PLAIN_TEXT
+
+    /** Each call reaches TextView; callers must not mutate queued input. */
+    fun richText(): PropertySpec<TextView, CharSequence> = RICH_TEXT
+
+    fun textColor(): PropertySpec<TextView, Int> = TEXT_COLOR
+
+    fun visibility(): PropertySpec<View, Int> = VISIBILITY
+
+    /** Commands preserve repeated attempts; the control/framework owns the final value. */
+    fun checked(): PropertySpec<CompoundButton, Boolean> = CHECKED
 }

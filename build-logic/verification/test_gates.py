@@ -78,7 +78,7 @@ class GateContracts(unittest.TestCase):
             self.assertTrue(parse_tests([path], time.time() + 100)[1])
 
     def test_core_dependency_boundary_rejects_optional_products(self):
-        self.assertEqual([], core_dependency_errors(["project :ui-core", "project ':ui-core'", "org.jetbrains.kotlin:kotlin-stdlib:2.4.21", "org.jetbrains:annotations:13.0"]))
+        self.assertEqual([], core_dependency_errors(["project :ui-core", "project ':ui-core'", "org.jetbrains.kotlin:kotlin-stdlib:2.5.0", "org.jetbrains:annotations:13.0"]))
         for dependency in ("com.highcapable.hikage:core:1.1.1", "io.github.jichuo1.meguviz:meguviz-ref-core:0.1.0-SNAPSHOT", "project :ui-testkit", "androidx.appcompat:appcompat:1.8.0"):
             self.assertEqual([dependency], core_dependency_errors([dependency]))
 

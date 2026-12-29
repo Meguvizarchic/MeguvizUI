@@ -190,4 +190,85 @@ class LatestWorkTest {
         background.runBackground(); owner.run()
         assertEquals(listOf(listOf(1, 2, 3)), applied)
     }
+
+    @Test fun closeBeforeBackgroundSkipsComputeAndStaysSafe() {
+        val background = Queue()
+        val owner = Queue()
+        var computeCalls = 0
+        val applied = mutableListOf<Int>()
+        val work = LatestWork<Int, Int>(background, owner, { n -> computeCalls++; n }, { _, n -> applied += n }, { throw it })
+        work.submit(1); work.submit(2); work.close()
+        background.runBackground(); owner.run()
+        assertEquals(0, computeCalls)
+        assertTrue(applied.isEmpty())
+        assertTrue(background.tasks.isEmpty())
+    }
+
+    @Test fun reentrantSubmitInsideFailureCallbackStillDetectsInlineBackground() {
+        val failures = mutableListOf<Throwable>()
+        var retries = 0
+        lateinit var work: LatestWork<Int, Int>
+        work = LatestWork(Executor { it.run() }, Queue(), { it }, { _, _ -> }, { error ->
+            failures += error
+            if (retries++ == 0) work.submit(2)
+        })
+        work.submit(1)
+        assertEquals(2, failures.size)
+        assertTrue(failures.all { it is IllegalStateException })
+    }
+
+    @Test fun consecutiveExecutorRejectionsStillReuseSlotWithoutDegradation() {
+        val background = Queue()
+        val owner = Queue()
+        val seenTasks = mutableListOf<Runnable>()
+        val failures = mutableListOf<Throwable>()
+        val applied = mutableListOf<Int>()
+        var rejectionsRemaining = 5
+        val work = LatestWork<Int, Int>(
+            Executor { task ->
+                seenTasks += task
+                if (rejectionsRemaining > 0) {
+                    rejectionsRemaining--
+                    throw RejectedExecutionException("busy")
+                }
+                background.execute(task)
+            },
+            owner,
+            { it * 10 },
+            { _, value -> applied += value },
+            { failures += it },
+        )
+        repeat(5) { work.submit(it) }
+        assertEquals(5, failures.size)
+        work.submit(7)
+        background.runBackground(); owner.run()
+        assertEquals(listOf(70), applied)
+        assertEquals(6, seenTasks.size)
+        assertTrue(seenTasks.all { it === seenTasks.first() })
+    }
+
+    @Test fun synchronousReentrantSubmitDuringRejectingExecuteRunsPending() {
+        val background = Queue()
+        val owner = Queue()
+        val applied = mutableListOf<Int>()
+        var rejectFirst = true
+        lateinit var work: LatestWork<Int, Int>
+        work = LatestWork(
+            Executor { task ->
+                if (rejectFirst) {
+                    rejectFirst = false
+                    work.submit(42)
+                    throw RejectedExecutionException("first rejected")
+                }
+                background.execute(task)
+            },
+            owner,
+            { it },
+            { _, value -> applied += value },
+            { throw it },
+        )
+        work.submit(1)
+        background.runBackground(); owner.run()
+        assertEquals(listOf(42), applied)
+    }
 }

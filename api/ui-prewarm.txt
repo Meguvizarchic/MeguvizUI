@@ -87,10 +87,13 @@ public final class io.github.jichuo1.meguviz.ui.prewarm.PrewarmSubmission$Schedu
 }
 
 public final class io.github.jichuo1.meguviz.ui.prewarm.PrewarmWork {
-  public io.github.jichuo1.meguviz.ui.prewarm.PrewarmWork(kotlin.jvm.functions.Function0<java.lang.Boolean>, kotlin.jvm.functions.Function0<java.lang.Boolean>, kotlin.jvm.functions.Function0<kotlin.Unit>, kotlin.jvm.functions.Function1<? super io.github.jichuo1.meguviz.ui.prewarm.PrewarmStop, kotlin.Unit>);
-    descriptor: (Lkotlin/jvm/functions/Function0;Lkotlin/jvm/functions/Function0;Lkotlin/jvm/functions/Function0;Lkotlin/jvm/functions/Function1;)V
+  public io.github.jichuo1.meguviz.ui.prewarm.PrewarmWork(kotlin.jvm.functions.Function0<java.lang.Boolean>, kotlin.jvm.functions.Function0<java.lang.Boolean>, kotlin.jvm.functions.Function0<java.lang.Boolean>, kotlin.jvm.functions.Function0<kotlin.Unit>, kotlin.jvm.functions.Function1<? super io.github.jichuo1.meguviz.ui.prewarm.PrewarmStop, kotlin.Unit>);
+    descriptor: (Lkotlin/jvm/functions/Function0;Lkotlin/jvm/functions/Function0;Lkotlin/jvm/functions/Function0;Lkotlin/jvm/functions/Function0;Lkotlin/jvm/functions/Function1;)V
 
   public final kotlin.jvm.functions.Function0<java.lang.Boolean> isCurrent();
+    descriptor: ()Lkotlin/jvm/functions/Function0;
+
+  public final kotlin.jvm.functions.Function0<java.lang.Boolean> isNeeded();
     descriptor: ()Lkotlin/jvm/functions/Function0;
 
   public final kotlin.jvm.functions.Function0<java.lang.Boolean> getStep();
@@ -101,6 +104,9 @@ public final class io.github.jichuo1.meguviz.ui.prewarm.PrewarmWork {
 
   public final kotlin.jvm.functions.Function1<io.github.jichuo1.meguviz.ui.prewarm.PrewarmStop, kotlin.Unit> getDiscard();
     descriptor: ()Lkotlin/jvm/functions/Function1;
+
+  public io.github.jichuo1.meguviz.ui.prewarm.PrewarmWork(kotlin.jvm.functions.Function0<java.lang.Boolean>, kotlin.jvm.functions.Function0<java.lang.Boolean>, kotlin.jvm.functions.Function0<kotlin.Unit>, kotlin.jvm.functions.Function1<? super io.github.jichuo1.meguviz.ui.prewarm.PrewarmStop, kotlin.Unit>);
+    descriptor: (Lkotlin/jvm/functions/Function0;Lkotlin/jvm/functions/Function0;Lkotlin/jvm/functions/Function0;Lkotlin/jvm/functions/Function1;)V
 }
 
 public final class io.github.jichuo1.meguviz.ui.prewarm.UiPrewarmer implements java.lang.AutoCloseable {

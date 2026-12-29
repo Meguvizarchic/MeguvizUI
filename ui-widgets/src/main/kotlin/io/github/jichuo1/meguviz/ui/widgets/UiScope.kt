@@ -8,12 +8,16 @@
 
 package io.github.jichuo1.meguviz.ui.widgets
 
+import android.annotation.SuppressLint
+import android.annotation.TargetApi
 import android.app.Activity
 import android.app.Application
+import android.os.Build
 import android.os.Bundle
 import android.os.Looper
 import android.widget.FrameLayout
 import io.github.jichuo1.meguviz.ui.CreationEnvironment
+import io.github.jichuo1.meguviz.ui.SessionState
 import io.github.jichuo1.meguviz.ui.UiSession
 import java.lang.ref.WeakReference
 import java.util.WeakHashMap
@@ -40,10 +44,11 @@ class UiScope(
 
     private var closed = false
 
-    /** True after [close]; the session is already disposed then and the scope is unusable. */
-    val isClosed: Boolean get() = closed
+    /** True after [close] or after [session] is disposed directly; the scope is unusable then. */
+    val isClosed: Boolean get() = closed || session.state == SessionState.DISPOSED
 
     override fun close() {
+        session.assertOwner()
         if (closed) return
         closed = true
         session.close()
@@ -56,6 +61,82 @@ class UiScope(
  * main thread touches this map, matching [UiSession]'s owner-thread contract.
  */
 private val opened = WeakHashMap<Activity, WeakReference<UiScope>>()
+
+@SuppressLint("UseRequiresApi")
+@TargetApi(Build.VERSION_CODES.Q)
+private object ActivityCallbacksApi29 {
+    fun register(activity: Activity, callbacks: Application.ActivityLifecycleCallbacks) {
+        activity.registerActivityLifecycleCallbacks(callbacks)
+    }
+
+    fun unregister(activity: Activity, callbacks: Application.ActivityLifecycleCallbacks) {
+        activity.unregisterActivityLifecycleCallbacks(callbacks)
+    }
+}
+
+/**
+ * Weakly-referenced destroy observer registered on the Activity (API 29+) or Application (API 27-28)
+ * and actively unregistered on either `onActivityDestroyed` or explicit `UiScope`/`UiSession.close()`,
+ * preventing strong Activity/FrameLayout retention when callers close a scope before destruction.
+ */
+private class ActivityDestroyHook(
+    activity: Activity,
+    scope: UiScope,
+) : Application.ActivityLifecycleCallbacks {
+    private val activityRef = WeakReference(activity)
+    private val scopeRef = WeakReference(scope)
+    private var registeredApplication: Application? = null
+    private var registeredOnActivity = false
+    private var unregistered = false
+
+    fun register(activity: Activity) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            ActivityCallbacksApi29.register(activity, this)
+            registeredOnActivity = true
+        } else {
+            val app = activity.application
+            if (app != null) {
+                app.registerActivityLifecycleCallbacks(this)
+                registeredApplication = app
+            }
+        }
+    }
+
+    fun unregister() {
+        if (unregistered) return
+        unregistered = true
+        if (registeredOnActivity) {
+            registeredOnActivity = false
+            val activity = activityRef.get()
+            if (activity != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                ActivityCallbacksApi29.unregister(activity, this)
+            }
+        }
+        val app = registeredApplication
+        if (app != null) {
+            registeredApplication = null
+            app.unregisterActivityLifecycleCallbacks(this)
+        }
+    }
+
+    override fun onActivityDestroyed(activity: Activity) {
+        val expected = activityRef.get()
+        if (expected != null && activity !== expected) return
+        if (expected == null && registeredApplication != null) {
+            unregister()
+            return
+        }
+        unregister()
+        scopeRef.get()?.close()
+    }
+
+    override fun onActivityCreated(activity: Activity, savedInstanceState: Bundle?) = Unit
+    override fun onActivityStarted(activity: Activity) = Unit
+    override fun onActivityResumed(activity: Activity) = Unit
+    override fun onActivityPaused(activity: Activity) = Unit
+    override fun onActivityStopped(activity: Activity) = Unit
+    override fun onActivitySaveInstanceState(activity: Activity, outState: Bundle) = Unit
+}
 
 /**
  * One-line entry: creates the root [FrameLayout], a [UiSession] for this Activity and a [FrameScope]
@@ -83,26 +164,15 @@ fun Activity.openMeguvizUi(): UiScope {
         // The caller closed it; fall through and open a fresh one rather than handing back a corpse.
     }
     val scope = UiScope(UiSession(CreationEnvironment(this)), FrameLayout(this))
+    val hook = ActivityDestroyHook(this, scope)
+    try {
+        hook.register(this)
+        scope.session.onClose { hook.unregister() }
+    } catch (failure: Throwable) {
+        try { hook.unregister() } catch (cleanup: Throwable) { if (cleanup !== failure) failure.addSuppressed(cleanup) }
+        try { scope.close() } catch (cleanup: Throwable) { if (cleanup !== failure) failure.addSuppressed(cleanup) }
+        throw failure
+    }
     opened[this] = WeakReference(scope)
-    // The callback deliberately touches neither `opened` nor the Activity's session: reaching the
-    // private top-level map from another class would make the compiler emit a public static
-    // `access$getOpened$p` into the JVM API baseline (the same reason SharedFrameDriver passes a
-    // lambda instead of a bound method reference). A stale entry is harmless: the next call sees a
-    // closed scope and replaces it.
-    val application = application
-    application.registerActivityLifecycleCallbacks(object : Application.ActivityLifecycleCallbacks {
-        override fun onActivityDestroyed(activity: Activity) {
-            if (activity !== this@openMeguvizUi) return
-            application.unregisterActivityLifecycleCallbacks(this)
-            scope.close()
-        }
-
-        override fun onActivityCreated(activity: Activity, savedInstanceState: Bundle?) = Unit
-        override fun onActivityStarted(activity: Activity) = Unit
-        override fun onActivityResumed(activity: Activity) = Unit
-        override fun onActivityPaused(activity: Activity) = Unit
-        override fun onActivityStopped(activity: Activity) = Unit
-        override fun onActivitySaveInstanceState(activity: Activity, outState: Bundle) = Unit
-    })
     return scope
 }

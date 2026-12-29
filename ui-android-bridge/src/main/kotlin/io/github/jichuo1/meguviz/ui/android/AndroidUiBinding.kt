@@ -15,6 +15,7 @@ import io.github.jichuo1.meguviz.android.window.WindowSession
 import io.github.jichuo1.meguviz.ui.CreationEnvironment
 import io.github.jichuo1.meguviz.ui.SessionState
 import io.github.jichuo1.meguviz.ui.UiSession
+import io.github.jichuo1.meguviz.ui.scheduler.OwnerThreadDispatcher
 import io.github.jichuo1.meguviz.ui.scheduler.SchedulerState
 
 /** Owns a new upstream ViewScope and a UI session; the caller retains its WindowSession and root. */
@@ -33,15 +34,17 @@ class AndroidUiBinding private constructor(
     private val attachment = object : View.OnAttachStateChangeListener {
         override fun onViewDetachedFromWindow(view: View) {
             if (closed) return
+            val activeDriver = this@AndroidUiBinding.driver ?: return
             // Cancel the upstream request before the session stops consuming frames.
-            this@AndroidUiBinding.driver?.setAttached(false)
+            activeDriver.setAttached(false)
             if (ui.state == SessionState.ACTIVE) ui.detach()
         }
         override fun onViewAttachedToWindow(view: View) {
             if (closed) return
+            val activeDriver = this@AndroidUiBinding.driver ?: return
             // Attach first so reattach's scheduler.resume() issues the frame request directly
             // instead of relying on setAttached to replay it.
-            this@AndroidUiBinding.driver?.setAttached(true)
+            activeDriver.setAttached(true)
             // scheduler.resume() requires PAUSED; a FAULTED scheduler must be recovered explicitly.
             if (ui.state == SessionState.DETACHED && ui.scheduler.state == SchedulerState.PAUSED) ui.reattach()
         }
@@ -65,13 +68,21 @@ class AndroidUiBinding private constructor(
         val ownedScope = scope; scope = null
         val ownedDriver = driver; driver = null
         val ownedRegistration = registration; registration = null
-        closeAll(listOf(
-            { target?.removeOnAttachStateChangeListener(attachment) },
-            { ui.close() },
-            { ownedDriver?.close() },
-            { ownedRegistration?.close() },
-            { ownedScope?.close() },
-        ))
+        var failure: Throwable? = null
+        if (target != null) {
+            try { target.removeOnAttachStateChangeListener(attachment) } catch (e: Throwable) { failure = FrameRequestSlot.combineFailure(failure, e) }
+        }
+        try { ui.close() } catch (e: Throwable) { failure = FrameRequestSlot.combineFailure(failure, e) }
+        if (ownedDriver != null) {
+            try { ownedDriver.close() } catch (e: Throwable) { failure = FrameRequestSlot.combineFailure(failure, e) }
+        }
+        if (ownedRegistration != null) {
+            try { ownedRegistration.close() } catch (e: Throwable) { failure = FrameRequestSlot.combineFailure(failure, e) }
+        }
+        if (ownedScope != null) {
+            try { ownedScope.close() } catch (e: Throwable) { failure = FrameRequestSlot.combineFailure(failure, e) }
+        }
+        failure?.let { throw it }
     }
 
     companion object {
@@ -85,16 +96,26 @@ class AndroidUiBinding private constructor(
             try {
                 driver = AndroidWindowFrameDriver(window, scope, root.isAttachedToWindow)
                 val resources = scope.resources()
-                ui = UiSession(CreationEnvironment(root.context, resources.state().namespace(), androidResourceAuthority(resources)), driver)
+                val ownerDispatcher = scope.dispatcher()
+                ui = UiSession(
+                    CreationEnvironment(root.context, resources.state().namespace(), androidResourceAuthority(resources)),
+                    driver,
+                    OwnerThreadDispatcher { runnable -> ownerDispatcher.post(runnable) },
+                )
                 binding = AndroidUiBinding(ui, root, scope, driver)
                 binding.install()
                 return binding
             } catch (failure: Throwable) {
+                var primary = failure
                 try {
                     if (binding != null) binding.close()
-                    else closeAll(listOf({ ui?.close() }, { driver?.close() }, { scope.close() }))
-                } catch (cleanup: Throwable) { if (cleanup !== failure) failure.addSuppressed(cleanup) }
-                throw failure
+                    else {
+                        if (ui != null) try { ui.close() } catch (c: Throwable) { primary = FrameRequestSlot.combineFailure(primary, c) }
+                        if (driver != null) try { driver.close() } catch (c: Throwable) { primary = FrameRequestSlot.combineFailure(primary, c) }
+                        try { scope.close() } catch (c: Throwable) { primary = FrameRequestSlot.combineFailure(primary, c) }
+                    }
+                } catch (cleanup: Throwable) { primary = FrameRequestSlot.combineFailure(primary, cleanup) }
+                throw primary
             }
         }
     }

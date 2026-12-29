@@ -25,6 +25,9 @@ public abstract class io.github.jichuo1.meguviz.ui.recycler.UiListAdapter<T, H e
   public final void onViewRecycled(H);
     descriptor: (Landroidx/recyclerview/widget/RecyclerView$ViewHolder;)V
 
+  public boolean onFailedToRecycleView(H);
+    descriptor: (Landroidx/recyclerview/widget/RecyclerView$ViewHolder;)Z
+
   public final void onAttachedToRecyclerView(androidx.recyclerview.widget.RecyclerView);
     descriptor: (Landroidx/recyclerview/widget/RecyclerView;)V
 

@@ -24,6 +24,20 @@ MODULES = ("plan", "recycler", "text", "layouts", "prewarm", "frame-shared")
 PROFILES = set(MODULES) | {"codegen"}
 
 
+def check_lint_report(report: Path, started: float, label: str) -> str | None:
+    if not report.is_file() or report.stat().st_mtime < started - 2:
+        return f"Missing or stale lint report: {label}"
+    try:
+        root = ET.parse(report).getroot()
+    except (ET.ParseError, OSError):
+        return f"Invalid lint report: {label}"
+    if root.tag != "issues":
+        return f"Invalid lint report: {label}"
+    if any(item.attrib.get("severity") in ("Error", "Fatal", "Warning") for item in root):
+        return f"Lint findings: {label}"
+    return None
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("mode", choices=("start", "finish"))
@@ -57,9 +71,9 @@ def main() -> int:
         all_reports.extend(reports)
         counts[name] = count
         errors.extend(f"{name}: {error}" for error in failures)
-        lint = root / f"ui-{name}/build/reports/lint-results-debug.xml"
-        if not lint.is_file() or lint.stat().st_mtime < started - 2:
-            errors.append(f"Missing or stale lint report: {name}")
+        lint_error = check_lint_report(root / f"ui-{name}/build/reports/lint-results-debug.xml", started, name)
+        if lint_error:
+            errors.append(lint_error)
         aar = root / f"ui-{name}/build/outputs/aar/ui-{name}-release.aar"
         if not aar.is_file():
             errors.append(f"Missing release artifact: {name}")
@@ -68,9 +82,13 @@ def main() -> int:
         apks = list(root.glob(f"samples/generated-consumer/build/outputs/apk/{variant}/*.apk"))
         if not generated or not apks:
             errors.append(f"Missing real generated source or {variant} APK")
-    codegen_lint = root / "samples/generated-consumer/build/reports/lint-results-debug.xml"
-    if not codegen_lint.is_file() or codegen_lint.stat().st_mtime < started - 2:
-        errors.append("Missing or stale generated consumer lint report")
+    for consumer_label, rel_lint in (
+        ("generated-consumer", "samples/generated-consumer/build/reports/lint-results-debug.xml"),
+        ("plan-consumer", "samples/plan-consumer/build/reports/lint-results-debug.xml"),
+    ):
+        lint_error = check_lint_report(root / rel_lint, started, consumer_label)
+        if lint_error:
+            errors.append(lint_error)
     api_receipt = root / "build/reports/p2-api/receipt.json"
     api = json.loads(api_receipt.read_text("utf-8")) if api_receipt.is_file() else {}
     if (api.get("status") != "passed" or api.get("started_epoch", 0) < started or

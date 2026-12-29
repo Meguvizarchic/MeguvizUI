@@ -15,10 +15,12 @@ import android.view.LayoutInflater
 import android.view.View
 import android.view.ViewGroup
 import io.github.jichuo1.meguviz.ui.scheduler.ChoreographerFrameDriver
-import io.github.jichuo1.meguviz.ui.scheduler.UiFrameDriver
-import io.github.jichuo1.meguviz.ui.scheduler.UiScheduler
+import io.github.jichuo1.meguviz.ui.scheduler.OwnerThreadDispatcher
+import io.github.jichuo1.meguviz.ui.scheduler.RejectionReason
 import io.github.jichuo1.meguviz.ui.scheduler.SchedulerState
 import io.github.jichuo1.meguviz.ui.scheduler.SubmitResult
+import io.github.jichuo1.meguviz.ui.scheduler.UiFrameDriver
+import io.github.jichuo1.meguviz.ui.scheduler.UiScheduler
 import java.util.IdentityHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 
@@ -29,20 +31,138 @@ class CloseRequest internal constructor() {
     @Volatile var failure: Throwable? = null; internal set
 }
 
+private object SessionSupport {
+    const val CLICK_PROPERTY_ID = "event:click"
+    val REJECTED_CLOSED = SubmitResult.Rejected(RejectionReason.CLOSED)
+
+    @Suppress("DEPRECATION")
+    fun isFatal(error: Throwable): Boolean =
+        error is VirtualMachineError || error is ThreadDeath || error is LinkageError
+
+    fun postClose(dispatcher: OwnerThreadDispatcher, receipt: CloseRequest, onClose: () -> Unit) {
+        val posted = try {
+            dispatcher.post {
+                try {
+                    onClose()
+                } catch (t: Throwable) {
+                    if (isFatal(t)) throw t
+                    /* non-fatal failure is retained in the receipt */
+                }
+            }
+        } catch (t: Throwable) {
+            if (!receipt.completed && receipt.failure == null) {
+                receipt.failure = t
+            }
+            if (isFatal(t)) throw t
+            return
+        }
+        if (!posted && !receipt.completed && receipt.failure == null) {
+            receipt.failure = IllegalStateException("Owner looper rejected close")
+        }
+    }
+}
+
+private object MainLooperCache {
+    @Volatile private var cachedLooper: Looper? = null
+    @Volatile private var cachedDispatcher: OwnerThreadDispatcher? = null
+
+    fun resolveDispatcher(provided: OwnerThreadDispatcher?): OwnerThreadDispatcher {
+        if (provided != null) return provided
+        return dispatcherFor(Looper.getMainLooper())
+    }
+
+    fun dispatcherFor(looper: Looper): OwnerThreadDispatcher {
+        if (cachedLooper === looper) {
+            cachedDispatcher?.let { return it }
+        }
+        return synchronized(this) {
+            if (cachedLooper === looper) {
+                cachedDispatcher?.let { return@synchronized it }
+            }
+            val handler = Handler(looper)
+            val fresh = OwnerThreadDispatcher { runnable -> handler.post(runnable) }
+            cachedLooper = looper
+            cachedDispatcher = fresh
+            fresh
+        }
+    }
+}
+
+/** Compact primitive Long list preserving child insertion order without boxing. */
+private class LongList(initial: Long) {
+    private var values: LongArray = LongArray(4)
+    var size: Int = 1
+        private set
+
+    init {
+        values[0] = initial
+    }
+
+    operator fun get(index: Int): Long = values[index]
+
+    fun add(id: Long) {
+        val current = size
+        if (current == values.size) values = values.copyOf(current shl 1)
+        values[current] = id
+        size = current + 1
+    }
+
+    fun remove(id: Long): Boolean {
+        for (i in 0 until size) {
+            if (values[i] == id) {
+                val last = size - 1
+                if (i < last) System.arraycopy(values, i + 1, values, i, last - i)
+                size = last
+                return true
+            }
+        }
+        return false
+    }
+
+    fun isEmpty(): Boolean = size == 0
+}
+
 /** One owner thread, one immutable frame driver, no global View or Context registry. */
-class UiSession(
+class UiSession private constructor(
     environment: CreationEnvironment,
-    driver: UiFrameDriver = ChoreographerFrameDriver(),
-) : AutoCloseable {
-    private var environmentValue: CreationEnvironment? = environment
-    val environment: CreationEnvironment get() { assertOwner(); return checkNotNull(environmentValue) { "Session disposed: this UiSession is closed (close() was called, for example because its Activity was destroyed), so its creation environment is gone. Create a new session for the new Activity instead of reusing this one." } }
-    private val handler = Handler(Looper.getMainLooper())
+    driver: UiFrameDriver,
     /**
      * The main Looper's thread. A thread has at most one Looper and the main Looper never changes,
      * so comparing threads is the same test as comparing `Looper.myLooper()` with the main Looper,
      * without the thread-local lookup and the synchronized `Looper.getMainLooper()` per check.
      */
-    private val ownerThread: Thread = handler.looper.thread
+    private val ownerThread: Thread,
+    private val ownerDispatcher: OwnerThreadDispatcher,
+) : AutoCloseable {
+    /**
+     * Three-argument constructor allowing an Android bridge (such as `AndroidUiBinding`) to reuse
+     * its existing [ownerDispatcher] directly for both [scheduler] and off-thread [requestClose],
+     * avoiding a duplicate main-looper [Handler] hop. Passing `null` falls back to the shared
+     * main-looper dispatcher.
+     */
+    constructor(
+        environment: CreationEnvironment,
+        driver: UiFrameDriver,
+        ownerDispatcher: OwnerThreadDispatcher?,
+    ) : this(
+        environment,
+        driver,
+        Looper.getMainLooper().thread,
+        MainLooperCache.resolveDispatcher(ownerDispatcher),
+    )
+
+    /**
+     * Pre-1.2 two-argument constructor (with default [driver]), kept so binaries compiled against
+     * 1.0.0/1.2.0 continue linking against both `(CreationEnvironment, UiFrameDriver)` and its
+     * synthetic `(CreationEnvironment, UiFrameDriver, int, DefaultConstructorMarker)` overload.
+     */
+    constructor(
+        environment: CreationEnvironment,
+        driver: UiFrameDriver = ChoreographerFrameDriver(),
+    ) : this(environment, driver, null)
+
+    private var environmentValue: CreationEnvironment? = environment
+    val environment: CreationEnvironment get() { assertOwner(); return checkNotNull(environmentValue) { "Session disposed: this UiSession is closed (close() was called, for example because its Activity was destroyed), so its creation environment is gone. Create a new session for the new Activity instead of reusing this one." } }
     private val closeRequested = AtomicBoolean(false)
     private val closeReceipt = CloseRequest()
     private val attachDomain = EpochDomain()
@@ -79,25 +199,147 @@ class UiSession(
      * makes key order the registration order that [close] walks backwards.
      */
     private val nodes = LongSparseArray<Node>()
-    private val parentKeys = IdentityHashMap<ViewGroup, MutableSet<ViewKey>>()
-    private val views = IdentityHashMap<View, Long>()
+    // Store raw String values instead of ViewKey to avoid boxing the value class into HashSet.
+    private val parentKeys = IdentityHashMap<ViewGroup, HashSet<String>>()
+    // Map View -> Node directly instead of boxing Long identities.
+    private val views = IdentityHashMap<View, Node>()
     // Keyed by the parent View (not its identity) so children attached to a parent that is
     // borrowed/transferred into the session later are still found when that parent is released.
-    private val children = IdentityHashMap<View, MutableSet<Long>>()
+    private val children = IdentityHashMap<View, LongList>()
+    // Lazily allocated O(1) duplicate checker for unparented borrowed roots.
+    private var rootKeys: HashSet<String>? = null
     private val sessionCleanup = mutableListOf<() -> Unit>()
+
+    private class CleanupEntry(
+        var chain: CleanupChain?,
+        val action: () -> Unit,
+    ) {
+        var prev: CleanupEntry? = null
+        var next: CleanupEntry? = null
+        var unlinked: Boolean = false
+
+        fun unlink() {
+            unlinked = true
+            val owner = chain ?: return
+            chain = null
+            val p = prev
+            val n = next
+            if (p != null) p.next = n else owner.head = n
+            if (n != null) n.prev = p else owner.tail = p
+            prev = null
+            next = null
+        }
+    }
+
+    private class CleanupChain {
+        var head: CleanupEntry? = null
+        var tail: CleanupEntry? = null
+
+        fun add(action: () -> Unit): CleanupEntry {
+            val entry = CleanupEntry(this, action)
+            val currentTail = tail
+            entry.prev = currentTail
+            if (currentTail != null) currentTail.next = entry else head = entry
+            tail = entry
+            return entry
+        }
+
+        fun drain(): List<Throwable>? {
+            val start = tail ?: return null
+            head = null
+            tail = null
+            // Pass 1: detach every entry's owner pointer BEFORE invoking any callback so that a
+            // callback calling another entry's unlink() (e.g. LumenUiBridge / PrecomputedTextBinding
+            // closing its reserveProperties lease during onRelease) marks it unlinked without
+            // mutating prev/next pointers or writing back into this chain's tail.
+            var mark: CleanupEntry? = start
+            while (mark != null) {
+                mark.chain = null
+                mark = mark.prev
+            }
+            // Pass 2: execute LIFO while skipping entries unlinked during earlier callbacks.
+            var failures: MutableList<Throwable>? = null
+            var cur: CleanupEntry? = start
+            while (cur != null) {
+                val prev = cur.prev
+                cur.prev = null
+                cur.next = null
+                if (!cur.unlinked) {
+                    cur.unlinked = true
+                    try {
+                        cur.action()
+                    } catch (t: Throwable) {
+                        val list = failures ?: mutableListOf<Throwable>().also { failures = it }
+                        list.add(t)
+                    }
+                }
+                cur = prev
+            }
+            return failures
+        }
+    }
+
     private class Node(
         val view: View,
         val key: ViewKey,
         val component: ComponentType<*>,
         val parent: ViewGroup?,
         val ownership: NativeOwnership,
-        val binding: EpochDomain = EpochDomain(),
-        val cleanup: MutableList<() -> Unit> = mutableListOf(),
-        val properties: MutableSet<String> = mutableSetOf(),
     ) {
+        private var bindingDomain: EpochDomain? = null
         /** Last token per kind, reused by [token] while a new capture would be identical. */
         var plainToken: BindingToken? = null
         var resourceToken: BindingToken? = null
+        // Inline single property before upgrading to HashSet; most bound views own <= 1 property.
+        private var singleProperty: String? = null
+        private var extraProperties: HashSet<String>? = null
+        var cleanup: CleanupChain? = null
+
+        fun bindingDomainOrNull(): EpochDomain? = bindingDomain
+
+        fun bindingDomainOrCreate(): EpochDomain =
+            bindingDomain ?: EpochDomain().also { bindingDomain = it }
+
+        fun advanceBindingIfAllocated() {
+            bindingDomain?.advance()
+            plainToken = null
+            resourceToken = null
+        }
+
+        fun hasProperty(id: String): Boolean =
+            singleProperty == id || extraProperties?.contains(id) == true
+
+        fun addProperty(id: String): Boolean {
+            if (singleProperty == null && extraProperties == null) {
+                singleProperty = id
+                return true
+            }
+            if (singleProperty == id) return false
+            val set = extraProperties ?: HashSet<String>(4).also {
+                singleProperty?.let(it::add)
+                singleProperty = null
+                extraProperties = it
+            }
+            return set.add(id)
+        }
+
+        fun removeProperty(id: String) {
+            if (singleProperty == id) {
+                singleProperty = null
+            } else {
+                extraProperties?.remove(id)
+            }
+        }
+
+        fun clearProperties() {
+            singleProperty = null
+            extraProperties?.clear()
+        }
+
+        fun addCleanup(action: () -> Unit): CleanupEntry {
+            val chain = cleanup ?: CleanupChain().also { cleanup = it }
+            return chain.add(action)
+        }
     }
 
     /**
@@ -136,14 +378,15 @@ class UiSession(
             val session = shared.session
             session.assertOwner()
             return session.state == SessionState.ACTIVE && !shared.closeRequested.get() &&
-                domain.token() == binding && shared.attach.token() == attach &&
-                (theme == null || (shared.theme.token() == theme &&
-                    if (upstream != null) shared.authority?.isCurrent?.invoke(upstream) == true else shared.resource.token() == localResource))
+                domain.token() === binding && shared.attach.token() === attach &&
+                (theme == null || (shared.theme.token() === theme &&
+                    if (upstream != null) shared.authority?.isCurrent?.invoke(upstream) == true else shared.resource.token() === localResource))
         }
     }
+
     var state = SessionState.ACTIVE; private set
-    /** The main handler doubles as the owner-thread dispatcher for the async submission entry points. */
-    val scheduler = UiScheduler(driver, ::assertOwner, dispatcher = { runnable -> handler.post(runnable) })
+    /** Reuses the caller-supplied owner dispatcher when present, or the shared main-looper dispatcher. */
+    val scheduler = UiScheduler(driver, ::assertOwner, dispatcher = ownerDispatcher)
 
     init { assertOwner() }
 
@@ -180,9 +423,18 @@ class UiSession(
         check(!views.containsKey(view)) { "View already managed: this exact View instance (${view.javaClass.name}) is already mounted or borrowed by this session. Mount a View once; release its ref first with session.release(ref), or use a separate View." }
         require(component.viewClass.isInstance(view))
         val parent = view.parent as? ViewGroup
-        if (parent != null) reserve(parent, key)
-        else check(!hasRootKey(key)) { "Duplicate root key: $key" }
-        return register(view, parent, key, component, NativeOwnership.BORROWED)
+        if (parent != null) {
+            reserve(parent, key)
+        } else {
+            val roots = rootKeys ?: HashSet<String>().also { rootKeys = it }
+            check(roots.add(key.value)) { "Duplicate root key: $key" }
+        }
+        return try {
+            register(view, parent, key, component, NativeOwnership.BORROWED)
+        } catch (failure: Throwable) {
+            if (parent != null) unreserve(parent, key) else rootKeys?.remove(key.value)
+            throw failure
+        }
     }
 
     fun <P : ViewGroup, LP : ViewGroup.LayoutParams, V : View> transfer(
@@ -227,31 +479,46 @@ class UiSession(
         }
     }
 
-    private fun hasRootKey(key: ViewKey): Boolean {
-        for (index in 0 until nodes.size()) {
-            val node = nodes.valueAt(index)
-            if (node.parent == null && node.key == key) return true
-        }
-        return false
-    }
     private fun reserve(parent: ViewGroup, key: ViewKey) {
-        check(parentKeys.getOrPut(parent) { mutableSetOf() }.add(key)) { "Duplicate key in parent: ${key.value}" }
+        val set = parentKeys[parent] ?: HashSet<String>(4).also { parentKeys[parent] = it }
+        check(set.add(key.value)) { "Duplicate key in parent: ${key.value}" }
     }
-    private fun unreserve(parent: ViewGroup, key: ViewKey) { parentKeys[parent]?.let { it.remove(key); if (it.isEmpty()) parentKeys.remove(parent) } }
+
+    private fun unreserve(parent: ViewGroup, key: ViewKey) {
+        parentKeys[parent]?.let {
+            it.remove(key.value)
+            if (it.isEmpty()) parentKeys.remove(parent)
+        }
+    }
+
+    private fun addChild(parent: ViewGroup, identity: Long) {
+        val list = children[parent]
+        if (list == null) children[parent] = LongList(identity) else list.add(identity)
+    }
+
+    private fun removeChild(parent: ViewGroup, identity: Long) {
+        val list = children[parent] ?: return
+        list.remove(identity)
+        if (list.isEmpty()) children.remove(parent)
+    }
+
     private fun <V : View> register(view: V, parent: ViewGroup?, key: ViewKey, component: ComponentType<V>, ownership: NativeOwnership): ViewRef<V> {
         requireActive()
         check(nextIdentity != Long.MAX_VALUE) { "Session node identities exhausted; create a new session" }
         val identity = nextIdentity++
-        nodes.put(identity, Node(view, key, component, parent, ownership))
-        views[view] = identity
-        parent?.let { p -> children.getOrPut(p) { mutableSetOf() }.add(identity) }
+        val node = Node(view, key, component, parent, ownership)
+        nodes.put(identity, node)
+        views[view] = node
+        if (parent != null) addChild(parent, identity)
         return ViewRef(this, identity, key, component)
     }
+
     /** The owner, session, disposal and release checks every reference use starts with; one lookup. */
     private fun nodeOf(ref: ViewRef<*>): Node {
         assertOwner(); check(ref.session === this); check(state != SessionState.DISPOSED)
         return checkNotNull(nodes[ref.identity]) { "View reference released" }
     }
+
     internal fun <V : View> resolve(ref: ViewRef<V>): V = requireNotNull(ref.component.viewClass.cast(nodeOf(ref).view))
 
     /**
@@ -266,7 +533,8 @@ class UiSession(
      */
     fun <V : View> token(ref: ViewRef<V>, resources: Boolean = false): BindingToken {
         val node = nodeOf(ref)
-        val binding = node.binding.token()
+        val domain = node.bindingDomainOrCreate()
+        val binding = domain.token()
         val attach = attachDomain.token()
         val theme = if (resources) themeDomain.token() else null
         val localResource = if (resources) resourceDomain.token() else null
@@ -275,9 +543,10 @@ class UiSession(
         if (previous != null) {
             val captured = previous.current as Capture
             if (captured.binding === binding && captured.attach === attach && captured.theme === theme &&
-                captured.localResource === localResource && captured.upstream === upstream) return previous
+                captured.localResource === localResource && captured.upstream === upstream
+            ) return previous
         }
-        val token = BindingToken(Capture(shared, node.binding, binding, attach, theme, localResource, upstream))
+        val token = BindingToken(Capture(shared, domain, binding, attach, theme, localResource, upstream))
         if (resources) node.resourceToken = token else node.plainToken = token
         return token
     }
@@ -285,9 +554,15 @@ class UiSession(
     fun <V : View, T> bind(ref: ViewRef<V>, property: PropertySpec<V, T>): PropertyBinding<V, T> {
         requireActive()
         val node = nodeOf(ref)
-        check(node.properties.add(property.id)) { "Property already owned: ${property.id}" }
-        val binding = PropertyBinding(ref, property) { nodes[ref.identity]?.properties?.remove(property.id) }
-        node.cleanup += { binding.close() }
+        check(node.addProperty(property.id)) { "Property already owned: ${property.id}" }
+        var cleanupEntry: CleanupEntry? = null
+        val binding = PropertyBinding(ref, property) {
+            val entry = cleanupEntry
+            cleanupEntry = null
+            entry?.unlink()
+            nodes[ref.identity]?.removeProperty(property.id)
+        }
+        cleanupEntry = node.addCleanup { binding.close() }
         return binding
     }
 
@@ -295,36 +570,86 @@ class UiSession(
     fun <V : View> reserveProperties(ref: ViewRef<V>, ids: Set<String>): AutoCloseable {
         requireActive()
         val node = nodeOf(ref)
-        check(ids.none { it in node.properties }) { "Conflicting visual property owner" }
-        node.properties.addAll(ids)
+        val snapshot = if (ids.isEmpty()) emptySet() else ids.toSet()
+        for (id in snapshot) {
+            check(!node.hasProperty(id)) { "Conflicting visual property owner" }
+        }
+        for (id in snapshot) node.addProperty(id)
         var closed = false
-        val release = { assertOwner(); if (!closed) { closed = true; nodes[ref.identity]?.properties?.removeAll(ids) }; Unit }
-        node.cleanup += release
+        var cleanupEntry: CleanupEntry? = null
+        val release = {
+            assertOwner()
+            if (!closed) {
+                closed = true
+                val entry = cleanupEntry
+                cleanupEntry = null
+                entry?.unlink()
+                val current = nodes[ref.identity]
+                if (current != null) {
+                    for (id in snapshot) current.removeProperty(id)
+                }
+            }
+            Unit
+        }
+        cleanupEntry = node.addCleanup(release)
         return AutoCloseable(release)
     }
 
-    fun <V : View> onRelease(ref: ViewRef<V>, cleanup: () -> Unit) { requireActive(); nodeOf(ref).cleanup += cleanup }
+    fun <V : View> onRelease(ref: ViewRef<V>, cleanup: () -> Unit) {
+        requireActive()
+        nodeOf(ref).addCleanup(cleanup)
+    }
+
     fun onClose(cleanup: () -> Unit) { requireActive(); sessionCleanup += cleanup }
 
     /** Caller explicitly grants this listener slot. Externally replaced listeners must revoke first. */
     fun <V : View> click(ref: ViewRef<V>, action: (V) -> Unit): AutoCloseable {
-        val ownership = reserveProperties(ref, setOf("event:click"))
-        var view: V? = ref.get()
-        val binding = nodeOf(ref).binding.token()
-        view!!.setOnClickListener {
-            if (state == SessionState.ACTIVE && !closeRequested.get() && nodes[ref.identity]?.binding?.token() == binding) action(ref.get())
-        }
+        requireActive()
+        val node = nodeOf(ref)
+        val resolvedView = requireNotNull(ref.component.viewClass.cast(node.view))
+        check(node.addProperty(SessionSupport.CLICK_PROPERTY_ID)) { "Conflicting visual property owner" }
+        val binding = node.bindingDomainOrCreate().token()
+        var view: V? = resolvedView
         var closed = false
-        val release = { assertOwner(); if (!closed) { closed = true; val target = view; view = null; target?.setOnClickListener(null); ownership.close() }; Unit }
-        onRelease(ref, release)
+        var cleanupEntry: CleanupEntry? = null
+        val release = {
+            assertOwner()
+            if (!closed) {
+                closed = true
+                val entry = cleanupEntry
+                cleanupEntry = null
+                entry?.unlink()
+                val target = view
+                view = null
+                try {
+                    target?.setOnClickListener(null)
+                } finally {
+                    nodes[ref.identity]?.removeProperty(SessionSupport.CLICK_PROPERTY_ID)
+                }
+            }
+            Unit
+        }
+        try {
+            resolvedView.setOnClickListener {
+                if (!closed && state == SessionState.ACTIVE && !closeRequested.get() &&
+                    nodes[ref.identity]?.bindingDomainOrNull()?.token() === binding
+                ) {
+                    action(ref.get())
+                }
+            }
+            cleanupEntry = node.addCleanup(release)
+        } catch (failure: Throwable) {
+            node.removeProperty(SessionSupport.CLICK_PROPERTY_ID)
+            throw failure
+        }
         return AutoCloseable(release)
     }
 
     fun rebind(ref: ViewRef<*>) {
         requireActive()
         val node = nodeOf(ref)
-        node.binding.advance()
-        try { batchedDiscard { runCleanup(node.cleanup) } } finally { node.properties.clear(); scheduler.discardInvalid() }
+        node.advanceBindingIfAllocated()
+        try { batchedDiscard { runNodeCleanup(node) } } finally { node.clearProperties(); scheduler.discardInvalid() }
     }
 
     fun detach() {
@@ -332,7 +657,16 @@ class UiSession(
         if (state == SessionState.DETACHED) return
         state = SessionState.DETACHED; attachDomain.advance(); scheduler.pause()
     }
-    fun reattach() { assertOwner(); check(state == SessionState.DETACHED); attachDomain.advance(); state = SessionState.ACTIVE; scheduler.resume() }
+
+    fun reattach() {
+        assertOwner()
+        check(state == SessionState.DETACHED)
+        check(scheduler.state == SchedulerState.PAUSED) { "Only a paused scheduler can resume" }
+        scheduler.resume()
+        attachDomain.advance()
+        state = SessionState.ACTIVE
+    }
+
     fun invalidateTheme() { requireActive(); themeDomain.advance() }
     fun invalidateResources() { requireActive(); check(environment.resourceAuthority == null) { "Invalidate the upstream resource authority" }; resourceDomain.advance() }
 
@@ -342,41 +676,59 @@ class UiSession(
         // queue, so only the outermost release runs it. Children are covered by that scan.
         releaseDepth++
         try {
-            releaseNode(ref)
+            releaseNode(ref.identity)
         } finally {
             releaseDepth--
         }
     }
 
-    private fun releaseNode(ref: ViewRef<*>) {
-        val node = nodes[ref.identity] ?: return
-        val childIds = children.remove(node.view) ?: emptySet()
-        val failures = mutableListOf<Throwable>()
-        childIds.forEach { id -> nodes[id]?.let { child -> try { releaseNode(ViewRef(this, id, child.key, child.component)) } catch (t: Throwable) { failures += t } } }
-        nodes.remove(ref.identity)
-        node.binding.advance()
-        // Closing the bindings is what invalidates their queued work, so the batch scan has to run
-        // after the cleanup; doing it before forced every PropertyBinding.close to scan again.
-        try { batchedDiscard { runCleanup(node.cleanup) } } catch (t: Throwable) { failures += t }
-        if (releaseDepth == 1) scheduler.discardInvalid()
+    private fun releaseNode(identity: Long) {
+        val node = nodes[identity] ?: return
+        // Detach this node from session indexes before recursing or running user callbacks so
+        // onRelease can legitimately re-mount the same key or re-borrow the view, and an Error in
+        // cleanup or discardInvalid can never leave leaked index entries behind.
+        nodes.remove(identity)
         views.remove(node.view)
-        node.parent?.let { parent ->
+        node.advanceBindingIfAllocated()
+        val parent = node.parent
+        if (parent != null) {
             unreserve(parent, node.key)
-            children[parent]?.remove(ref.identity)
-            if (node.ownership != NativeOwnership.BORROWED && node.view.parent === parent) {
-                try { parent.removeView(node.view) } catch (t: Throwable) { failures += t }
+            removeChild(parent, identity)
+        } else {
+            rootKeys?.remove(node.key.value)
+        }
+        var failures: MutableList<Throwable>? = null
+        fun record(t: Throwable) {
+            val list = failures ?: mutableListOf<Throwable>().also { failures = it }
+            list.add(t)
+        }
+        while (true) {
+            val childIds = children.remove(node.view) ?: break
+            for (i in 0 until childIds.size) {
+                val childId = childIds[i]
+                if (nodes[childId] != null) {
+                    try { releaseNode(childId) } catch (t: Throwable) { record(t) }
+                }
             }
         }
-        throwCombined(failures)
+        // Closing the bindings is what invalidates their queued work, so the batch scan has to run
+        // after the cleanup; doing it before forced every PropertyBinding.close to scan again.
+        try { batchedDiscard { runNodeCleanup(node) } } catch (t: Throwable) { record(t) }
+        node.clearProperties()
+        if (releaseDepth == 1) {
+            try { scheduler.discardInvalid() } catch (t: Throwable) { record(t) }
+        }
+        if (parent != null && node.ownership != NativeOwnership.BORROWED && node.view.parent === parent) {
+            try { parent.removeView(node.view) } catch (t: Throwable) { record(t) }
+        }
+        failures?.let(::throwCombined)
     }
 
     /** accepted is observable immediately; completed only after owner cleanup finishes. */
     fun requestClose(): CloseRequest {
         if (closeRequested.compareAndSet(false, true)) {
-            if (Looper.myLooper() === Looper.getMainLooper()) close()
-            else if (!handler.post { try { close() } catch (_: Throwable) { /* failure is retained in the receipt */ } }) {
-                closeReceipt.failure = IllegalStateException("Owner looper rejected close")
-            }
+            if (Thread.currentThread() === ownerThread) close()
+            else SessionSupport.postClose(ownerDispatcher, closeReceipt, ::close)
         }
         return closeReceipt
     }
@@ -390,36 +742,77 @@ class UiSession(
      * See [UiScheduler.submitStateAsync] for the rejection contract.
      */
     fun submitStateAsync(slot: Any, isValid: () -> Boolean = { true }, action: () -> Unit): SubmitResult =
-        scheduler.submitStateAsync(slot, isValid, action)
+        if (closeRequested.get()) SessionSupport.REJECTED_CLOSED else scheduler.submitStateAsync(slot, isValid, action)
 
     /** Non-blocking command submission from any thread; see [submitStateAsync]. */
     fun submitCommandAsync(isValid: () -> Boolean = { true }, action: () -> Unit): SubmitResult =
-        scheduler.submitCommandAsync(isValid, action)
+        if (closeRequested.get()) SessionSupport.REJECTED_CLOSED else scheduler.submitCommandAsync(isValid, action)
 
     override fun close() {
         assertOwner()
         if (state == SessionState.DISPOSED) return
         closeRequested.set(true); state = SessionState.DISPOSED; attachDomain.advance()
-        val failures = mutableListOf<Throwable>()
-        try { scheduler.close() } catch (t: Throwable) { failures += t }
-        val identities = LongArray(nodes.size()) { nodes.keyAt(it) }
-        for (index in identities.indices.reversed()) {
-            val id = identities[index]
-            nodes[id]?.let { node -> try { release(ViewRef(this, id, node.key, node.component)) } catch (t: Throwable) { failures += t } }
+        var failures: MutableList<Throwable>? = null
+        fun record(t: Throwable) {
+            val list = failures ?: mutableListOf<Throwable>().also { failures = it }
+            list.add(t)
         }
-        try { runCleanup(sessionCleanup) } catch (t: Throwable) { failures += t }
-        nodes.clear(); parentKeys.clear(); views.clear(); children.clear(); environmentValue = null; shared.authority = null
-        closeReceipt.completed = true
-        if (failures.isNotEmpty()) { closeReceipt.failure = failures.first(); throwCombined(failures) }
+        try { scheduler.close() } catch (t: Throwable) { record(t) }
+        val nodeCount = nodes.size()
+        if (nodeCount > 0) {
+            val identities = LongArray(nodeCount) { nodes.keyAt(it) }
+            releaseDepth++
+            try {
+                for (index in identities.indices.reversed()) {
+                    val id = identities[index]
+                    if (nodes[id] != null) {
+                        try { releaseNode(id) } catch (t: Throwable) { record(t) }
+                    }
+                }
+            } finally {
+                releaseDepth--
+            }
+        }
+        try { runCleanup(sessionCleanup) } catch (t: Throwable) { record(t) }
+        nodes.clear(); parentKeys.clear(); views.clear(); children.clear(); rootKeys?.clear(); rootKeys = null
+        environmentValue = null; shared.authority = null
+        val recorded = failures
+        if (recorded != null) {
+            // Publish failure BEFORE volatile completed=true so off-thread pollers never observe
+            // completed==true with a stale null failure.
+            closeReceipt.failure = recorded.firstOrNull(SessionSupport::isFatal) ?: recorded[0]
+            closeReceipt.completed = true
+            throwCombined(recorded)
+        } else {
+            closeReceipt.completed = true
+        }
+    }
+
+    private fun runNodeCleanup(node: Node) {
+        val failures = node.cleanup?.drain() ?: return
+        throwCombined(failures)
     }
 
     private fun runCleanup(actions: MutableList<() -> Unit>) {
+        if (actions.isEmpty()) return
         val pending = actions.toList().asReversed(); actions.clear()
-        val failures = mutableListOf<Throwable>()
-        pending.forEach { try { it() } catch (t: Throwable) { failures += t } }
-        throwCombined(failures)
+        var failures: MutableList<Throwable>? = null
+        for (i in pending.indices) {
+            try { pending[i]() } catch (t: Throwable) {
+                if (failures == null) failures = mutableListOf()
+                failures.add(t)
+            }
+        }
+        failures?.let(::throwCombined)
     }
+
     private fun throwCombined(failures: List<Throwable>) {
-        if (failures.isNotEmpty()) { val first = failures.first(); failures.drop(1).forEach(first::addSuppressed); throw first }
+        if (failures.isEmpty()) return
+        val primary = failures.firstOrNull(SessionSupport::isFatal) ?: failures[0]
+        for (i in failures.indices) {
+            val failure = failures[i]
+            if (failure !== primary) primary.addSuppressed(failure)
+        }
+        throw primary
     }
 }

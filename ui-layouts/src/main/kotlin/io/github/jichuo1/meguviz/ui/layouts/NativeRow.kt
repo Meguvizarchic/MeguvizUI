@@ -15,6 +15,8 @@ import io.github.jichuo1.meguviz.ui.ViewRef
 import io.github.jichuo1.meguviz.ui.widgets.LinearScope
 import io.github.jichuo1.meguviz.ui.widgets.ParentScope
 
+private val DEFAULT_CONSTRAINTS = NativeRowConstraints()
+
 /** Limits the initial native child set; later raw View mutations remain caller-owned. */
 data class NativeRowConstraints(val maxChildren: Int = 8) {
     init { require(maxChildren in 1..32) { "A row must allow between 1 and 32 children" } }
@@ -30,7 +32,7 @@ data class NativeRowConstraints(val maxChildren: Int = 8) {
 fun <P : ViewGroup, LP : ViewGroup.LayoutParams> ParentScope<P, LP>.nativeRow(
     key: ViewKey,
     params: LP,
-    constraints: NativeRowConstraints = NativeRowConstraints(),
+    constraints: NativeRowConstraints = DEFAULT_CONSTRAINTS,
     configure: LinearLayout.() -> Unit = {},
     children: LinearScope.() -> Unit,
 ): ViewRef<LinearLayout> = linear(key, params, configure = {

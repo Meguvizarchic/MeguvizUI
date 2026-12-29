@@ -344,4 +344,73 @@ class SharedFrameDriverTest {
         assertTrue("root cause must survive: ${driver.lastFailure}",
             driver.lastFailure?.contains("root cause") == true)
     }
+
+    @Test fun rotatesStartCursorAcrossMultiClientFrames() {
+        val source = FakeSource()
+        val driver = SharedFrameDriver(source, ownerCheck = {})
+        val frames = mutableListOf<List<Int>>()
+        repeat(4) {
+            val seen = mutableListOf<Int>()
+            repeat(3) { client -> driver.requestFrame { seen += client } }
+            source.emit()
+            frames += seen
+        }
+        assertEquals(
+            listOf(listOf(0, 1, 2), listOf(1, 2, 0), listOf(2, 0, 1), listOf(0, 1, 2)),
+            frames,
+        )
+    }
+
+    @Test fun compactionPreservesOrderAndAllowsCancellingShiftedRequests() {
+        val source = FakeSource()
+        val driver = SharedFrameDriver(source, ownerCheck = {})
+        val seen = mutableListOf<Int>()
+        val tickets = (0 until 8).map { id -> driver.requestFrame { seen += id } }
+        // Cancel the first 6 so activeSize == 8 while activeLive == 2, then add 4 to trigger compaction.
+        for (i in 0 until 6) tickets[i].cancel()
+        assertEquals(2, driver.pendingCount)
+        val extra = (8 until 12).map { id -> driver.requestFrame { seen += id } }
+        assertEquals(6, driver.pendingCount)
+        // Cancel a shifted entry using its pre-compaction ticket (forces binary-search path).
+        tickets[7].cancel()
+        extra[1].cancel()
+        assertEquals(4, driver.pendingCount)
+        source.emit()
+        assertEquals(listOf(6, 8, 10, 11), seen)
+        assertEquals(0, driver.pendingCount)
+    }
+
+    @Test fun deliverAndPendingCountEnforceOwnerCheck() {
+        val source = FakeSource()
+        var allowOwner = true
+        val driver = SharedFrameDriver(source, ownerCheck = { check(allowOwner) { "wrong thread" } })
+        driver.requestFrame { }
+        allowOwner = false
+        assertThrows(IllegalStateException::class.java) { driver.pendingCount }
+        assertThrows(IllegalStateException::class.java) { source.emit() }
+    }
+
+    @Test fun sameErrorThrownByClientAndRearmDoesNotSelfSuppress() {
+        val sharedError = AssertionError("shared fatal")
+        var failRearm = false
+        var pending: ((FrameBudget) -> Unit)? = null
+        val source = object : FrameSource {
+            override fun requestFrame(callback: (FrameBudget) -> Unit): FrameTicket {
+                if (failRearm) throw sharedError
+                pending = callback
+                return FrameTicket { pending = null }
+            }
+        }
+        val driver = SharedFrameDriver(source, ownerCheck = {})
+        driver.requestFrame {
+            driver.requestFrame { }
+            failRearm = true
+            throw sharedError
+        }
+        val thrown = assertThrows(AssertionError::class.java) {
+            checkNotNull(pending).invoke(FrameBudget(0))
+        }
+        assertSame(sharedError, thrown)
+        assertEquals(0, thrown.suppressed.size)
+    }
 }

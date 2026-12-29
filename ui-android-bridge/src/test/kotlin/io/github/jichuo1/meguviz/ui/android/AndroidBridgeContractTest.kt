@@ -306,13 +306,13 @@ class AndroidBridgeContractTest {
         }
 
         var offThread: Throwable? = null
-        Thread { try { authority.capture() } catch (failure: Throwable) { offThread = failure } }.apply { start(); join() }
+        Thread { try { checkNotNull(authority.capture()) } catch (failure: Throwable) { offThread = failure } }.apply { start(); join() }
         assertTrue(offThread is IllegalStateException)
         assertSame(previous, authority.capture())
 
         state.close()
         assertFalse(authority.isCurrent(previous))
-        val closedCapture = assertThrows(IllegalStateException::class.java) { authority.capture() }
+        val closedCapture = assertThrows(IllegalStateException::class.java) { checkNotNull(authority.capture()) }
         val closedToken = assertThrows(IllegalStateException::class.java) { state.token(ResourceState.ALL) }
         assertEquals(closedToken.message, closedCapture.message)
     }

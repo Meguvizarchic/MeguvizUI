@@ -19,9 +19,6 @@ dependencyResolutionManagement {
         }
         google()
         mavenCentral()
-        maven("https://jitpack.io") {
-            content { includeGroup("com.github.jichuo1.LumenCoacervationEngine") }
-        }
     }
 }
 

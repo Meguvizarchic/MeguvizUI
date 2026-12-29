@@ -21,7 +21,20 @@ data class ViewPresentation(val focused: Boolean, val scrollX: Int, val scrollY:
 class RestorationSnapshot(ids: Map<NodeIdentity, Int>, presentation: Map<NodeIdentity, ViewPresentation>) {
     val ids = ids.toMap()
     val presentation = presentation.toMap()
-    init { StableIdStore(ids); require(presentation.keys.all { it in ids }) }
+    init {
+        val seenIds = HashSet<Int>(this.ids.size * 2 + 1)
+        val seenPaths = HashSet<String>(this.ids.size * 2 + 1)
+        for ((identity, id) in this.ids) {
+            require(id in 1..0x00ffffff) { "Stable IDs must be in the generated-ID range" }
+            if (!seenIds.add(id)) {
+                throw IllegalArgumentException(
+                    "Duplicate native ID: ${this.ids.entries.groupBy({ it.value }, { it.key.path }).filterValues { it.size > 1 }} (id -> stable paths). Every stable path needs its own id."
+                )
+            }
+            require(seenPaths.add(identity.path)) { "Duplicate stable path" }
+        }
+        require(this.presentation.keys.all { it in this.ids })
+    }
 
     fun toBundle(): Bundle = Bundle().apply {
         putInt("schema", 1)
@@ -43,7 +56,10 @@ class RestorationSnapshot(ids: Map<NodeIdentity, Int>, presentation: Map<NodeIde
             val presentation = linkedMapOf<NodeIdentity, ViewPresentation>()
             val nodes = requireNotNull(bundle.getParcelableArrayList<Bundle>("nodes"))
             require(nodes.size <= 10000) { "Restoration node limit exceeded" }
-            nodes.forEach { node ->
+            for (i in 0 until nodes.size) {
+                val raw: Any? = nodes[i]
+                require(raw is Bundle) { "Invalid restoration node" }
+                val node = raw
                 val identity = NodeIdentity(requireNotNull(node.getString("path")), requireNotNull(node.getString("component")), node.getInt("componentSchema"))
                 require(ids.put(identity, node.getInt("id")) == null) { "Duplicate restoration node" }
                 if (node.getBoolean("presentation")) presentation[identity] = ViewPresentation(
@@ -60,8 +76,11 @@ class RestorationSnapshot(ids: Map<NodeIdentity, Int>, presentation: Map<NodeIde
 /** Apply the authoritative model before register/restoreAfterLayout. Text never comes from UI snapshots. */
 class ViewRestoration(private val session: UiSession, restored: RestorationSnapshot? = null) : AutoCloseable {
     private val ids = StableIdStore(restored?.ids.orEmpty())
+    private val assignedIds = HashMap<NodeIdentity, Int>(restored?.ids.orEmpty())
     private var saved = restored?.presentation.orEmpty()
     private val refs = linkedMapOf<NodeIdentity, ViewRef<*>>()
+    private val registeredPaths = HashSet<String>()
+    private val occupiedScratch = HashSet<Int>()
     private var interactionRevision = 0L
     private var closed = false
     private val callbacks = mutableListOf<() -> Unit>()
@@ -73,17 +92,35 @@ class ViewRestoration(private val session: UiSession, restored: RestorationSnaps
     fun register(path: String, ref: ViewRef<*>, root: View) {
         session.assertOwner(); check(!closed)
         val identity = NodeIdentity(path, ref.component.id, ref.component.schema)
-        check(refs.keys.none { it.path == path }) { "Duplicate restore path" }
+        check(path !in registeredPaths) { "Duplicate restore path" }
         val view = ref.get()
-        val occupied = mutableSetOf<Int>()
-        fun collect(node: View) {
-            if (node !== view && node.id != View.NO_ID) occupied += node.id
-            if (node is ViewGroup) for (index in 0 until node.childCount) collect(node.getChildAt(index))
+        check(view.id == View.NO_ID || assignedIds[identity] == view.id) { "Explicit native ID must be managed by the caller's hierarchy restoration" }
+        val occupied = occupiedScratch
+        occupied.clear()
+        try {
+            collectOccupiedIds(root, view, occupied)
+            val assigned = ids.idFor(identity, occupied)
+            view.id = assigned
+            assignedIds[identity] = assigned
+            registeredPaths.add(path)
+            refs[identity] = ref
+            session.onRelease(ref) {
+                if (refs[identity] === ref) {
+                    refs.remove(identity)
+                    registeredPaths.remove(path)
+                }
+            }
+        } finally {
+            occupied.clear()
         }
-        collect(root)
-        check(view.id == View.NO_ID || ids.snapshot()[identity] == view.id) { "Explicit native ID must be managed by the caller's hierarchy restoration" }
-        view.id = ids.idFor(identity, occupied)
-        refs[identity] = ref
+    }
+
+    private fun collectOccupiedIds(node: View, target: View, occupied: MutableSet<Int>) {
+        if (node !== target && node.id != View.NO_ID) occupied.add(node.id)
+        if (node is ViewGroup) {
+            val count = node.childCount
+            for (index in 0 until count) collectOccupiedIds(node.getChildAt(index), target, occupied)
+        }
     }
 
     fun snapshot(): RestorationSnapshot {
@@ -99,27 +136,45 @@ class ViewRestoration(private val session: UiSession, restored: RestorationSnaps
         session.assertOwner(); check(!closed); cancelPending()
         val expectedInput = interactionRevision
         val pending = refs.map { (identity, ref) -> Triple(ref, ref.token(resources = true), saved[identity]) }
-        val observer = root.viewTreeObserver
+        val initialObserver = root.viewTreeObserver
+        val attachObserver = AttachObserver()
         lateinit var listener: ViewTreeObserver.OnGlobalLayoutListener
         var canceled = false
         val cancel = {
             if (!canceled) {
                 canceled = true
-                if (observer.isAlive) observer.removeOnGlobalLayoutListener(listener)
-                else root.viewTreeObserver.removeOnGlobalLayoutListener(listener)
+                attachObserver.canceled = true
+                root.removeOnAttachStateChangeListener(attachObserver)
+                if (initialObserver.isAlive) initialObserver.removeOnGlobalLayoutListener(listener)
+                val merged = attachObserver.mergedObserver
+                attachObserver.mergedObserver = null
+                if (merged != null && merged !== initialObserver && merged.isAlive) {
+                    merged.removeOnGlobalLayoutListener(listener)
+                }
+                val current = root.viewTreeObserver
+                if (current !== initialObserver && current !== merged && current.isAlive) {
+                    current.removeOnGlobalLayoutListener(listener)
+                }
             }
         }
+        if (root.isAttachedToWindow) attachObserver.mergedObserver = initialObserver
         listener = ViewTreeObserver.OnGlobalLayoutListener {
             if (root.isLaidOut) {
                 cancel()
-                if (!closed && interactionRevision == expectedInput) pending.forEach { (ref, token, state) ->
+                for (i in pending.indices) {
+                    if (closed || interactionRevision != expectedInput) break
+                    val (ref, token, state) = pending[i]
                     if (state != null && token.isCurrent()) {
                         val view = ref.get()
                         view.scrollTo(state.scrollX, state.scrollY)
+                        if (closed || interactionRevision != expectedInput) break
                         if (view is EditText && state.selectionStart != null && state.selectionEnd != null) {
-                            val length = view.text.length
-                            if (state.selectionStart in 0..length && state.selectionEnd in 0..length) view.setSelection(state.selectionStart, state.selectionEnd)
+                            val length = view.text?.length ?: 0
+                            if (state.selectionStart in 0..length && state.selectionEnd in 0..length) {
+                                view.setSelection(state.selectionStart, state.selectionEnd)
+                            }
                         }
+                        if (closed || interactionRevision != expectedInput) break
                         if (state.focused) view.requestFocus()
                     }
                 }
@@ -127,14 +182,38 @@ class ViewRestoration(private val session: UiSession, restored: RestorationSnaps
             }
         }
         callbacks += cancel
-        observer.addOnGlobalLayoutListener(listener)
+        root.addOnAttachStateChangeListener(attachObserver)
+        initialObserver.addOnGlobalLayoutListener(listener)
         root.requestLayout()
     }
 
-    private fun cancelPending() { callbacks.toList().forEach { it() }; callbacks.clear() }
+    private class AttachObserver : View.OnAttachStateChangeListener {
+        var mergedObserver: ViewTreeObserver? = null
+        var canceled: Boolean = false
+
+        override fun onViewAttachedToWindow(view: View) {
+            if (!canceled) mergedObserver = view.viewTreeObserver
+        }
+
+        override fun onViewDetachedFromWindow(view: View) {
+            // Capture the still-live window VTO before Android swaps root to a fresh floating VTO.
+            if (!canceled) {
+                val live = view.viewTreeObserver
+                if (live.isAlive) mergedObserver = live
+            }
+        }
+    }
+
+    private fun cancelPending() {
+        if (callbacks.isEmpty()) return
+        val active = callbacks.toList()
+        callbacks.clear()
+        for (i in active.indices) active[i]()
+    }
+
     override fun close() {
         session.assertOwner()
         if (closed) return
-        closed = true; cancelPending(); refs.clear(); saved = emptyMap()
+        closed = true; cancelPending(); refs.clear(); registeredPaths.clear(); saved = emptyMap()
     }
 }

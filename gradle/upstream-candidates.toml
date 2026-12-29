@@ -1,23 +1,23 @@
 [candidates.meguviz-ref-core]
 version = "1.2.0"
 packaging = "jar"
-sha256 = "5933e5955b9711a73baf7bc97f18a0c4b01f12a00c98fec05d574e9e1dd8779c"
+sha256 = "1e54b0510cec9b783f00ac28e0aa71ca0c2ae5e98ce084bce268515f535fabcf"
 [candidates.meguviz-ref-core.files]
 "meguviz-ref-core-1.2.0.pom" = "ef464886f4ac8c2d52be0b85e2aec2fa6603d55ba95d641a97c01ff8cb3510e2"
-"meguviz-ref-core-1.2.0.module" = "231d54599a7b6b83c5c04dbedfd02413bdd999b2a240049b45f7982d72ea6c82"
+"meguviz-ref-core-1.2.0.module" = "2114d394864f68607330fcbffc932beeba97ea1c613c82d79669bbd64790797b"
 
 [candidates.meguviz-android-runtime]
 version = "1.2.0"
 packaging = "aar"
-sha256 = "a37b19835a6f459145b878a7936ebf46f13aafc99e45442980a6d59192cfab3c"
+sha256 = "f8a8cc1f08550e64b1409b41463689a24551dcc4b984b19845ff1e2a482b46f2"
 [candidates.meguviz-android-runtime.files]
-"meguviz-android-runtime-1.2.0.pom" = "cf678f2b72d4d880dbd3a928f3f7effdd0482bfa11cb7870791b72cc879583c6"
-"meguviz-android-runtime-1.2.0.module" = "abd259348be6dc10151ee45f0d2609fc9004c478a4377cbbc69fefad077372d4"
+"meguviz-android-runtime-1.2.0.pom" = "f6e3ecd7fccc7533e363194844b85d2a897d2be0b865b52562e039829e40f4bf"
+"meguviz-android-runtime-1.2.0.module" = "f0857ba99c59da1eefec493a1ed3ea94d17c6dd8c518198491e98b2eba8103e2"
 
 [candidates.meguviz-android-window]
 version = "1.2.0"
 packaging = "aar"
-sha256 = "4638ff0d9d421f16ec0f1e0af58ec38da23b1981d503e79ee6646461630cb5f4"
+sha256 = "6231180f52bfd4f8cfdb27c7cb4492cc7779a24c7f6ae01bb7f94119078de507"
 [candidates.meguviz-android-window.files]
-"meguviz-android-window-1.2.0.pom" = "993a6cd298688ec516c972e5de5b6a744e85557e427dc0b0704a55cc3e428c66"
-"meguviz-android-window-1.2.0.module" = "c4f517143a3ba9949cbf1568af2674b89b4478a9b08ab66f52f73bf1680d5b27"
+"meguviz-android-window-1.2.0.pom" = "0800ddcd7c5bd7681d488f62d7700e73887f78aca83c581e3b826fba36706acd"
+"meguviz-android-window-1.2.0.module" = "4de0de13315d6fa8b11c28f65290f5f55a87394ea1e34c7463c90c04dbe5a31a"

@@ -417,6 +417,9 @@ public final class io.github.jichuo1.meguviz.ui.SessionState extends java.lang.E
 }
 
 public final class io.github.jichuo1.meguviz.ui.UiSession implements java.lang.AutoCloseable {
+  public io.github.jichuo1.meguviz.ui.UiSession(io.github.jichuo1.meguviz.ui.CreationEnvironment, io.github.jichuo1.meguviz.ui.scheduler.UiFrameDriver, io.github.jichuo1.meguviz.ui.scheduler.OwnerThreadDispatcher);
+    descriptor: (Lio/github/jichuo1/meguviz/ui/CreationEnvironment;Lio/github/jichuo1/meguviz/ui/scheduler/UiFrameDriver;Lio/github/jichuo1/meguviz/ui/scheduler/OwnerThreadDispatcher;)V
+
   public io.github.jichuo1.meguviz.ui.UiSession(io.github.jichuo1.meguviz.ui.CreationEnvironment, io.github.jichuo1.meguviz.ui.scheduler.UiFrameDriver);
     descriptor: (Lio/github/jichuo1/meguviz/ui/CreationEnvironment;Lio/github/jichuo1/meguviz/ui/scheduler/UiFrameDriver;)V
 
@@ -1107,6 +1110,9 @@ public final class io.github.jichuo1.meguviz.ui.scheduler.UiScheduler implements
   public static io.github.jichuo1.meguviz.ui.scheduler.SubmitResult submitState$default(io.github.jichuo1.meguviz.ui.scheduler.UiScheduler, java.lang.Object, kotlin.jvm.functions.Function0, kotlin.jvm.functions.Function0, int, java.lang.Object);
     descriptor: (Lio/github/jichuo1/meguviz/ui/scheduler/UiScheduler;Ljava/lang/Object;Lkotlin/jvm/functions/Function0;Lkotlin/jvm/functions/Function0;ILjava/lang/Object;)Lio/github/jichuo1/meguviz/ui/scheduler/SubmitResult;
 
+  public final <T> io.github.jichuo1.meguviz.ui.scheduler.SubmitResult submitStateWithValue$ui_core(java.lang.Object, kotlin.jvm.functions.Function0<java.lang.Boolean>, T, kotlin.jvm.functions.Function1<? super T, kotlin.Unit>);
+    descriptor: (Ljava/lang/Object;Lkotlin/jvm/functions/Function0;Ljava/lang/Object;Lkotlin/jvm/functions/Function1;)Lio/github/jichuo1/meguviz/ui/scheduler/SubmitResult;
+
   public final io.github.jichuo1.meguviz.ui.scheduler.SubmitResult submitStates(java.util.List<io.github.jichuo1.meguviz.ui.scheduler.StateUpdate>);
     descriptor: (Ljava/util/List;)Lio/github/jichuo1/meguviz/ui/scheduler/SubmitResult;
 
@@ -1386,6 +1392,15 @@ public final class io.github.jichuo1.meguviz.ui.state.StateValue$Record implemen
 
   public final java.util.Map<java.lang.String, io.github.jichuo1.meguviz.ui.state.StateValue> getValues();
     descriptor: ()Ljava/util/Map;
+
+  public boolean equals(java.lang.Object);
+    descriptor: (Ljava/lang/Object;)Z
+
+  public int hashCode();
+    descriptor: ()I
+
+  public java.lang.String toString();
+    descriptor: ()Ljava/lang/String;
 }
 
 public final class io.github.jichuo1.meguviz.ui.state.StateValue$Sequence implements io.github.jichuo1.meguviz.ui.state.StateValue {
@@ -1394,6 +1409,15 @@ public final class io.github.jichuo1.meguviz.ui.state.StateValue$Sequence implem
 
   public final java.util.List<io.github.jichuo1.meguviz.ui.state.StateValue> getValues();
     descriptor: ()Ljava/util/List;
+
+  public boolean equals(java.lang.Object);
+    descriptor: (Ljava/lang/Object;)Z
+
+  public int hashCode();
+    descriptor: ()I
+
+  public java.lang.String toString();
+    descriptor: ()Ljava/lang/String;
 }
 
 public final class io.github.jichuo1.meguviz.ui.state.StateValue$Text implements io.github.jichuo1.meguviz.ui.state.StateValue {
@@ -1699,29 +1723,6 @@ public final class io.github.jichuo1.meguviz.ui.widgets.UiScope implements java.
 public final class io.github.jichuo1.meguviz.ui.widgets.UiScopeKt {
   public static final io.github.jichuo1.meguviz.ui.widgets.UiScope openMeguvizUi(android.app.Activity);
     descriptor: (Landroid/app/Activity;)Lio/github/jichuo1/meguviz/ui/widgets/UiScope;
-}
-
-public final class io.github.jichuo1.meguviz.ui.widgets.UiScopeKt$openMeguvizUi$4 implements android.app.Application$ActivityLifecycleCallbacks {
-  public void onActivityDestroyed(android.app.Activity);
-    descriptor: (Landroid/app/Activity;)V
-
-  public void onActivityCreated(android.app.Activity, android.os.Bundle);
-    descriptor: (Landroid/app/Activity;Landroid/os/Bundle;)V
-
-  public void onActivityStarted(android.app.Activity);
-    descriptor: (Landroid/app/Activity;)V
-
-  public void onActivityResumed(android.app.Activity);
-    descriptor: (Landroid/app/Activity;)V
-
-  public void onActivityPaused(android.app.Activity);
-    descriptor: (Landroid/app/Activity;)V
-
-  public void onActivityStopped(android.app.Activity);
-    descriptor: (Landroid/app/Activity;)V
-
-  public void onActivitySaveInstanceState(android.app.Activity, android.os.Bundle);
-    descriptor: (Landroid/app/Activity;Landroid/os/Bundle;)V
 }
 
 public final class io.github.jichuo1.meguviz.ui.widgets.WidgetsKt {

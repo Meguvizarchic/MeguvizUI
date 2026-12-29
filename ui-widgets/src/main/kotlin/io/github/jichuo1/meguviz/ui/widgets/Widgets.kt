@@ -80,12 +80,18 @@ open class ParentScope<P : ViewGroup, LP : ViewGroup.LayoutParams>(
 
     fun linear(key: ViewKey, params: LP, configure: LinearLayout.() -> Unit = {}, children: LinearScope.() -> Unit): ViewRef<LinearLayout> {
         val ref = view(key, Framework.linear, params, Framework.linearFactory, configure)
-        try { LinearScope(session, ref.get()).children() } catch (failure: Throwable) { session.release(ref); throw failure }
+        try { LinearScope(session, ref.get()).children() } catch (failure: Throwable) {
+            try { session.release(ref) } catch (cleanup: Throwable) { if (cleanup !== failure) failure.addSuppressed(cleanup) }
+            throw failure
+        }
         return ref
     }
     fun frame(key: ViewKey, params: LP, configure: FrameLayout.() -> Unit = {}, children: FrameScope.() -> Unit): ViewRef<FrameLayout> {
         val ref = view(key, Framework.frame, params, Framework.frameFactory, configure)
-        try { FrameScope(session, ref.get()).children() } catch (failure: Throwable) { session.release(ref); throw failure }
+        try { FrameScope(session, ref.get()).children() } catch (failure: Throwable) {
+            try { session.release(ref) } catch (cleanup: Throwable) { if (cleanup !== failure) failure.addSuppressed(cleanup) }
+            throw failure
+        }
         return ref
     }
 

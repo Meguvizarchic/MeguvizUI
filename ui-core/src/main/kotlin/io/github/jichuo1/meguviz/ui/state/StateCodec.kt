@@ -15,8 +15,18 @@ sealed interface StateValue {
     data class Decimal(val value: Double) : StateValue
     data class Flag(val value: Boolean) : StateValue
     data object Empty : StateValue
-    class Sequence(values: List<StateValue>) : StateValue { val values: List<StateValue> = java.util.Collections.unmodifiableList(values.toList()) }
-    class Record(values: Map<String, StateValue>) : StateValue { val values: Map<String, StateValue> = java.util.Collections.unmodifiableMap(values.toMap()) }
+    class Sequence(values: List<StateValue>) : StateValue {
+        val values: List<StateValue> = java.util.Collections.unmodifiableList(values.toList())
+        override fun equals(other: Any?): Boolean = this === other || (other is Sequence && values == other.values)
+        override fun hashCode(): Int = values.hashCode()
+        override fun toString(): String = "Sequence(values=$values)"
+    }
+    class Record(values: Map<String, StateValue>) : StateValue {
+        val values: Map<String, StateValue> = java.util.Collections.unmodifiableMap(values.toMap())
+        override fun equals(other: Any?): Boolean = this === other || (other is Record && values == other.values)
+        override fun hashCode(): Int = values.hashCode()
+        override fun toString(): String = "Record(values=$values)"
+    }
 }
 
 interface StateCodec<S> {
@@ -41,29 +51,50 @@ data class NodeIdentity(val path: String, val component: String, val schema: Int
     init { require(path.isNotBlank()); require(component.isNotBlank()); require(schema > 0) }
 }
 
+private const val MAX_STABLE_ID = 0x00ffffff
+
 /** Persist the table. Sequential IDs are checked against both the table and the native tree. */
 class StableIdStore(restored: Map<NodeIdentity, Int> = emptyMap()) {
     private val ids = restored.toMutableMap()
+    private val byPath = HashMap<String, NodeIdentity>(ids.size * 2 + 1)
+    private val usedIds = HashSet<Int>(ids.size * 2 + 1)
     private var nextId = 1
+
     init {
-        require(ids.values.all { it in 1..0x00ffffff }) { "Stable IDs must be in the generated-ID range" }
-        require(ids.values.distinct().size == ids.size) { "Duplicate native ID: ${ids.entries.groupBy({ it.value }, { it.key.path }).filterValues { it.size > 1 }} (id -> stable paths). Every stable path needs its own id." }
-        require(ids.keys.map { it.path }.distinct().size == ids.size) { "Duplicate stable path" }
+        for ((identity, id) in ids) {
+            require(id in 1..MAX_STABLE_ID) { "Stable IDs must be in the generated-ID range" }
+            if (!usedIds.add(id)) {
+                throw IllegalArgumentException(
+                    "Duplicate native ID: ${ids.entries.groupBy({ it.value }, { it.key.path }).filterValues { it.size > 1 }} (id -> stable paths). Every stable path needs its own id."
+                )
+            }
+            require(byPath.put(identity.path, identity) == null) { "Duplicate stable path" }
+        }
     }
 
     fun idFor(identity: NodeIdentity, occupied: Set<Int> = emptySet()): Int {
-        val oldIdentity = ids.keys.firstOrNull { it.path == identity.path }
+        val oldIdentity = byPath[identity.path]
         require(oldIdentity == null || oldIdentity == identity) { "Component type/schema changed; explicitly rebuild its saved identity" }
         ids[identity]?.let { require(it !in occupied) { "Restored ID conflicts with native View" }; return it }
-        val used = ids.values.toHashSet()
-        while (nextId in used || nextId in occupied) {
-            check(nextId < 0x00ffffff) { "Stable View IDs exhausted" }
-            nextId++
+        var candidate = if (nextId > MAX_STABLE_ID) 1 else nextId
+        var scanned = 0
+        while (candidate in usedIds || candidate in occupied) {
+            scanned++
+            check(scanned < MAX_STABLE_ID) { "Stable View IDs exhausted" }
+            candidate = if (candidate >= MAX_STABLE_ID) 1 else candidate + 1
         }
-        check(nextId <= 0x00ffffff)
-        return nextId.also { ids[identity] = it; nextId++ }
+        ids[identity] = candidate
+        byPath[identity.path] = identity
+        usedIds.add(candidate)
+        nextId = if (candidate >= MAX_STABLE_ID) 1 else candidate + 1
+        return candidate
     }
 
-    fun rebuild(path: String) { ids.keys.removeAll { it.path == path } }
+    fun rebuild(path: String) {
+        val removedIdentity = byPath.remove(path) ?: return
+        val removedId = ids.remove(removedIdentity)
+        if (removedId != null) usedIds.remove(removedId)
+    }
+
     fun snapshot(): Map<NodeIdentity, Int> = ids.toMap()
 }

@@ -465,6 +465,8 @@ internal class LegacyUiScheduler(
         return SubmitResult.Rejected(RejectionReason.CLOSED)
     }
 
+    private var handoffHadLeftover = false
+
     /**
      * Owner thread only. Discards everything staged and folds the producer counters in, exactly
      * like the owner queues are cleared.
@@ -479,6 +481,7 @@ internal class LegacyUiScheduler(
             handoffCoalesced = 0L
             handoffAccepted = 0L
             handoffRejected = 0L
+            handoffHadLeftover = false
         }
     }
 
@@ -494,22 +497,31 @@ internal class LegacyUiScheduler(
     }
 
     /**
-     * Owner thread only. Merges the handoff into the owner queues using the same rules as
-     * [submitState]/[submitCommand]. Updates that do not fit stay staged: a queue at capacity
-     * always has work pending, so a frame is coming and a later merge will find room.
-     *
-     * While the scheduler is not ACTIVE the handoff is left untouched: [resume] and [recover] merge
-     * it, and [close] clears it. That keeps a paused/faulted/closed scheduler from accepting work
-     * the synchronous entry points would have rejected.
+     * Owner thread only. Mirrors UiScheduler's P0 ghost-frame and leftover-recovery contract so
+     * [DiscardInvalidEquivalenceTest] isolates the data-structure and discardInvalid sweep.
      */
-    private fun mergeHandoff() {
+    private fun mergeHandoff(requestFrame: Boolean = true) {
         handoffDispatchPending.set(false)
         assertOwner()
         var mergedAny = false
         synchronized(handoffLock) {
-            if (state != SchedulerState.ACTIVE) return
+            if (state != SchedulerState.ACTIVE) {
+                if (state == SchedulerState.CLOSED || state == SchedulerState.FAULTED) {
+                    released += handoffStates.size + handoffCommands.size + handoffCoalesced
+                    accepted += handoffAccepted
+                    rejected += handoffRejected
+                    handoffStates.clear()
+                    handoffCommands.clear()
+                    handoffCoalesced = 0L
+                    handoffAccepted = 0L
+                    handoffRejected = 0L
+                    handoffHadLeftover = false
+                }
+                return
+            }
             if (handoffStates.isEmpty() && handoffCommands.isEmpty()) {
                 foldHandoffCounters()
+                handoffHadLeftover = false
                 return
             }
             val stagedStates = handoffStates.entries.toList()
@@ -528,9 +540,10 @@ internal class LegacyUiScheduler(
                 pendingCommands++
             }
             foldHandoffCounters()
+            handoffHadLeftover = handoffStates.isNotEmpty() || handoffCommands.isNotEmpty()
             mergedAny = true
         }
-        if (mergedAny) requestIfNeeded()
+        if (mergedAny && requestFrame) requestIfNeeded()
     }
 
     fun submitCommand(isValid: () -> Boolean = { true }, action: () -> Unit): SubmitResult {
@@ -661,6 +674,13 @@ internal class LegacyUiScheduler(
             val groups = (states.keys + (frameStates?.keys ?: emptySet())).map(::stateGroup).toSet()
             nextStateGroups.removeAll { it !in groups }
             frameGroups?.removeAll { it !in groups }
+            if (state == SchedulerState.ACTIVE && handoffHadLeftover) {
+                mergeHandoff(requestFrame = !draining)
+            }
+        } else if (states.isEmpty() && frameStates.isNullOrEmpty() && pendingCommands == 0 &&
+            state == SchedulerState.ACTIVE && handoffHadLeftover
+        ) {
+            mergeHandoff(requestFrame = !draining)
         }
         if (pendingStateCount == 0 && pendingCommandCount == 0) cancelFrame()
     }
@@ -723,9 +743,13 @@ internal class LegacyUiScheduler(
 
     private fun drain(budget: FrameBudget) {
         check(!draining) { "Nested frame delivery is not supported" }
-        // Staged background work joins this frame instead of waiting for another dispatch.
-        mergeHandoff()
         draining = true
+        try {
+            mergeHandoff(requestFrame = false)
+        } catch (failure: Throwable) {
+            draining = false
+            throw failure
+        }
         drained++
         frameStates = states
         frameCommands = commands
@@ -749,7 +773,7 @@ internal class LegacyUiScheduler(
         val started = nanoTime()
         // A real platform deadline caps the work budget by the time left before it, minus a tail
         // reserved for traversal/draw. An estimated or unknown deadline keeps the fixed budget.
-        val reservedTailNanos = 1_000_000L // traversal/draw tail; see docs/scheduling.md
+        val reservedTailNanos = 1_000_000L // traversal/draw tail; see docs/guides/scheduler.md
         val deadline = if (budget.estimated) null else budget.deadlineNanos
         val workBudgetNanos = if (deadline == null) maxFrameWorkNanos
         else (deadline - started - reservedTailNanos).coerceIn(0L, maxFrameWorkNanos)
@@ -808,6 +832,9 @@ internal class LegacyUiScheduler(
             frameIndex = null
             overlappingStates = 0
             draining = false
+            if (state == SchedulerState.ACTIVE && handoffHadLeftover) {
+                mergeHandoff(requestFrame = false)
+            }
             requestIfNeeded()
         }
     }
