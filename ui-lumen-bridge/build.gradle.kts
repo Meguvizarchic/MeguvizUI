@@ -15,6 +15,7 @@ kotlin { compilerOptions { jvmTarget = org.jetbrains.kotlin.gradle.dsl.JvmTarget
 dependencies {
     api(project(":ui-core"))
     api(libs.lumen.engine)
+    testImplementation(libs.junit)
 }
 dependencyLocking { lockAllConfigurations() }
 publishing {

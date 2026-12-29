@@ -69,6 +69,17 @@ fun interface OwnerThreadDispatcher {
     fun post(callback: Runnable): Boolean
 }
 
+private object SchedulerSupport {
+    val SYSTEM_NANO_TIME: () -> Long = System::nanoTime
+    val REJECTED_RESULTS: Array<SubmitResult.Rejected> =
+        Array(RejectionReason.entries.size) { SubmitResult.Rejected(RejectionReason.entries[it]) }
+
+    fun rejectedResult(reason: RejectionReason): SubmitResult.Rejected =
+        REJECTED_RESULTS[reason.ordinal]
+
+    fun mixHash(hash: Int): Int = hash xor (hash ushr 16)
+}
+
 /**
  * Owner-thread-only bounded scheduler. States coalesce by slot; commands and batches use FIFO.
  * Channels have no total order. Reentrant work never enters the current frame snapshot.
@@ -85,7 +96,7 @@ class UiScheduler(
     val commandCapacity: Int = 256,
     val maxOperationsPerFrame: Int = 64,
     val maxFrameWorkNanos: Long = 2_000_000,
-    private val nanoTime: () -> Long = System::nanoTime,
+    private val nanoTime: () -> Long = SchedulerSupport.SYSTEM_NANO_TIME,
     private val dispatcher: OwnerThreadDispatcher? = null,
 ) : AutoCloseable {
 
@@ -110,22 +121,8 @@ class UiScheduler(
         commandCapacity: Int = 256,
         maxOperationsPerFrame: Int = 64,
         maxFrameWorkNanos: Long = 2_000_000,
-        nanoTime: () -> Long = System::nanoTime,
+        nanoTime: () -> Long = SchedulerSupport.SYSTEM_NANO_TIME,
     ) : this(driver, assertOwner, stateCapacity, commandCapacity, maxOperationsPerFrame, maxFrameWorkNanos, nanoTime, null)
-
-    /**
-     * A single queued command. Always created by the scheduler itself (never a caller object), so
-     * one instance is queued at most once and [queued] is an exact "still in a command queue"
-     * marker: it is cleared on every path that takes the entry out (apply, discard, clear).
-     *
-     * [discardInvalid] relies on it instead of `ArrayDeque.contains`, which was O(C) per stale
-     * command. Like the old `contains`, the flag is visible across nested scheduler calls made
-     * from a validator, so a reentrant `close()`/`pause()`/`discardInvalid()` that already took the
-     * entry out keeps the outer sweep from counting it twice.
-     */
-    private class CommandEntry(val isValid: () -> Boolean, val action: () -> Unit) {
-        var queued = true
-    }
 
     private class Batch(val operations: Array<ScheduledOperation?>) {
         var applied = 0
@@ -145,20 +142,463 @@ class UiScheduler(
     }
 
     /**
-     * Mutable value stored in the state queues.
+     * Flat open-addressing insertion-ordered state table backed by parallel primitive/reference
+     * arrays. Replaces `LinkedHashMap<Any, StateEntry>` to eliminate per-slot `Entry` + `StateEntry`
+     * heap allocations on steady-state frames while preserving exact insertion order and in-place
+     * coalescing semantics.
      *
-     * One entry object per slot is reused across coalescing submissions, so the common "the same
-     * property is submitted again before the frame" path allocates nothing and keeps the slot's
-     * original queue position. An entry is owned by exactly one queue at a time: [states] and
-     * [frameStates] are distinct maps holding distinct entries, so mutating the queued entry can
-     * never leak into the frame snapshot being drained.
+     * Also stores an optional inline payload + value-consumer (`valueActions`/`payloads`) so
+     * [io.github.jichuo1.meguviz.ui.PropertyBinding] submits coalescible snapshots with zero
+     * closure allocation and guaranteed physical release on `discardInvalid`/`pause`/`close`.
      */
-    private class StateEntry(
-        var isValid: () -> Boolean,
-        var action: () -> Unit,
-    ) {
-        /** Incremented on every producer coalesce; a refused submission only rolls back its own revision. */
-        var revision: Long = 0L
+    private class StateTable(initialCapacity: Int = 16) {
+        private var table: IntArray = IntArray(initialCapacity)
+        private var tableMask: Int = initialCapacity - 1
+        var slots: Array<Any?> = arrayOfNulls(initialCapacity)
+        var valids: Array<(() -> Boolean)?> = arrayOfNulls(initialCapacity)
+        var actions: Array<(() -> Unit)?> = arrayOfNulls(initialCapacity)
+        var valueActions: Array<((Any?) -> Unit)?> = arrayOfNulls(initialCapacity)
+        var payloads: Array<Any?> = arrayOfNulls(initialCapacity)
+        private var hashes: IntArray = IntArray(initialCapacity)
+        var entryIds: LongArray = LongArray(initialCapacity)
+        var revisions: LongArray = LongArray(initialCapacity)
+        // Tracks the highest revision rolled back on a live entry so a later-unwinding coalesced
+        // producer never resurrects an already-rejected earlier value.
+        var abandonedBelow: LongArray = LongArray(initialCapacity)
+        private var orderPrev: IntArray = IntArray(initialCapacity)
+        private var orderNext: IntArray = IntArray(initialCapacity)
+        var size: Int = 0
+            private set
+        private var usedEntries: Int = 0
+        private var freeHead: Int = -1
+        var orderHead: Int = -1
+            private set
+        private var orderTail: Int = -1
+
+        fun isEmpty(): Boolean = size == 0
+        fun isNotEmpty(): Boolean = size > 0
+        fun nextOf(idx: Int): Int = orderNext[idx]
+
+        fun containsKey(slot: Any): Boolean = findIndex(slot) >= 0
+
+        fun findIndex(slot: Any): Int {
+            if (size == 0) return -1
+            return findIndexWithHash(slot, SchedulerSupport.mixHash(slot.hashCode()))
+        }
+
+        fun findIndexWithHash(slot: Any, hash: Int): Int {
+            if (size == 0) return -1
+            var bucket = hash and tableMask
+            while (true) {
+                val encoded = table[bucket]
+                if (encoded == 0) return -1
+                val idx = encoded - 1
+                if (hashes[idx] == hash && slots[idx] == slot) return idx
+                bucket = (bucket + 1) and tableMask
+            }
+        }
+
+        fun isAliveAt(idx: Int, slot: Any): Boolean =
+            idx in 0 until slots.size && slots[idx] == slot
+
+        fun updateExisting(idx: Int, isValid: () -> Boolean, action: () -> Unit): Long {
+            valids[idx] = isValid
+            actions[idx] = action
+            valueActions[idx] = null
+            payloads[idx] = null
+            val rev = revisions[idx] + 1L
+            revisions[idx] = rev
+            return rev
+        }
+
+        fun updateExistingWithValue(
+            idx: Int,
+            isValid: () -> Boolean,
+            value: Any?,
+            valueAction: (Any?) -> Unit,
+        ): Long {
+            valids[idx] = isValid
+            actions[idx] = null
+            valueActions[idx] = valueAction
+            payloads[idx] = value
+            val rev = revisions[idx] + 1L
+            revisions[idx] = rev
+            return rev
+        }
+
+        fun restoreExisting(idx: Int, isValid: () -> Boolean, action: () -> Unit, previousRevision: Long) {
+            valids[idx] = isValid
+            actions[idx] = action
+            valueActions[idx] = null
+            payloads[idx] = null
+            revisions[idx] = previousRevision
+        }
+
+        fun insertNewWithHash(
+            slot: Any,
+            hash: Int,
+            isValid: () -> Boolean,
+            action: (() -> Unit)?,
+            value: Any?,
+            valueAction: ((Any?) -> Unit)?,
+            entryId: Long,
+        ): Int {
+            if (size >= (table.size ushr 1) + (table.size ushr 2)) growTable()
+            var bucket = hash and tableMask
+            while (table[bucket] != 0) bucket = (bucket + 1) and tableMask
+            val idx = allocateEntry()
+            slots[idx] = slot
+            valids[idx] = isValid
+            actions[idx] = action
+            valueActions[idx] = valueAction
+            payloads[idx] = value
+            hashes[idx] = hash
+            entryIds[idx] = entryId
+            revisions[idx] = 1L
+            abandonedBelow[idx] = 0L
+            val tail = orderTail
+            orderPrev[idx] = tail
+            orderNext[idx] = -1
+            if (tail >= 0) orderNext[tail] = idx else orderHead = idx
+            orderTail = idx
+            table[bucket] = idx + 1
+            size++
+            return idx
+        }
+
+        /**
+         * Inserts or replaces [slot], keeping [entryId] on overwrite so reentrant overwrite replaces
+         * the mapped entry identity just like `LinkedHashMap.put`. Returns `true` if coalesced.
+         */
+        fun putReplacing(
+            slot: Any,
+            isValid: () -> Boolean,
+            action: (() -> Unit)?,
+            value: Any?,
+            valueAction: ((Any?) -> Unit)?,
+            entryId: Long,
+        ): Boolean {
+            val hash = SchedulerSupport.mixHash(slot.hashCode())
+            val existing = findIndexWithHash(slot, hash)
+            if (existing >= 0) {
+                valids[existing] = isValid
+                actions[existing] = action
+                valueActions[existing] = valueAction
+                payloads[existing] = value
+                entryIds[existing] = entryId
+                revisions[existing]++
+                abandonedBelow[existing] = 0L
+                return true
+            }
+            insertNewWithHash(slot, hash, isValid, action, value, valueAction, entryId)
+            return false
+        }
+
+        fun removeIndex(idx: Int) {
+            val target = idx + 1
+            var bucket = hashes[idx] and tableMask
+            while (true) {
+                val encoded = table[bucket]
+                if (encoded == target) {
+                    removeAtBucket(bucket)
+                    break
+                }
+                if (encoded == 0) return
+                bucket = (bucket + 1) and tableMask
+            }
+            val prev = orderPrev[idx]
+            val next = orderNext[idx]
+            if (prev >= 0) orderNext[prev] = next else orderHead = next
+            if (next >= 0) orderPrev[next] = prev else orderTail = prev
+            slots[idx] = null
+            valids[idx] = null
+            actions[idx] = null
+            valueActions[idx] = null
+            payloads[idx] = null
+            entryIds[idx] = 0L
+            revisions[idx] = 0L
+            abandonedBelow[idx] = 0L
+            orderPrev[idx] = -1
+            orderNext[idx] = freeHead
+            freeHead = idx
+            size--
+        }
+
+        fun copyKeysInto(dest: Array<Any?>) {
+            var out = 0
+            var cur = orderHead
+            while (cur >= 0) {
+                dest[out++] = slots[cur]
+                cur = orderNext[cur]
+            }
+        }
+
+        fun clear() {
+            if (size == 0) return
+            var cur = orderHead
+            while (cur >= 0) {
+                val next = orderNext[cur]
+                slots[cur] = null
+                valids[cur] = null
+                actions[cur] = null
+                valueActions[cur] = null
+                payloads[cur] = null
+                entryIds[cur] = 0L
+                revisions[cur] = 0L
+                abandonedBelow[cur] = 0L
+                cur = next
+            }
+            table.fill(0)
+            size = 0
+            usedEntries = 0
+            freeHead = -1
+            orderHead = -1
+            orderTail = -1
+        }
+
+        private fun removeAtBucket(removeBucket: Int) {
+            var hole = removeBucket
+            var scan = (hole + 1) and tableMask
+            while (true) {
+                val encoded = table[scan]
+                if (encoded == 0) {
+                    table[hole] = 0
+                    return
+                }
+                val ideal = hashes[encoded - 1] and tableMask
+                if (((hole - ideal) and tableMask) < ((scan - ideal) and tableMask)) {
+                    table[hole] = encoded
+                    hole = scan
+                }
+                scan = (scan + 1) and tableMask
+            }
+        }
+
+        private fun allocateEntry(): Int {
+            val free = freeHead
+            if (free >= 0) {
+                freeHead = orderNext[free]
+                return free
+            }
+            val idx = usedEntries
+            if (idx == slots.size) growEntries()
+            usedEntries = idx + 1
+            return idx
+        }
+
+        private fun growEntries() {
+            val newCap = slots.size shl 1
+            check(newCap > 0) { "State table entry capacity overflow" }
+            slots = slots.copyOf(newCap)
+            valids = valids.copyOf(newCap)
+            actions = actions.copyOf(newCap)
+            valueActions = valueActions.copyOf(newCap)
+            payloads = payloads.copyOf(newCap)
+            hashes = hashes.copyOf(newCap)
+            entryIds = entryIds.copyOf(newCap)
+            revisions = revisions.copyOf(newCap)
+            abandonedBelow = abandonedBelow.copyOf(newCap)
+            orderPrev = orderPrev.copyOf(newCap)
+            orderNext = orderNext.copyOf(newCap)
+        }
+
+        private fun growTable() {
+            val newCap = table.size shl 1
+            check(newCap > 0) { "State table hash capacity overflow" }
+            val newTable = IntArray(newCap)
+            val newMask = newCap - 1
+            var cur = orderHead
+            while (cur >= 0) {
+                var bucket = hashes[cur] and newMask
+                while (newTable[bucket] != 0) bucket = (bucket + 1) and newMask
+                newTable[bucket] = cur + 1
+                cur = orderNext[cur]
+            }
+            table = newTable
+            tableMask = newMask
+        }
+    }
+
+    /**
+     * Circular parallel-array FIFO command queue storing either a single command
+     * (`valids[pos] != null`, `actions[pos]` is `() -> Unit`, `tokens[pos] != 0L`) or a [Batch]
+     * (`valids[pos] == null`, `actions[pos]` is [Batch], `tokens[pos] == 0L`). Eliminates
+     * per-command wrapper object allocation while preserving O(1) logical discard + O(C) compaction.
+     */
+    private class CommandQueue(initialCapacity: Int = 16) {
+        var valids: Array<(() -> Boolean)?> = arrayOfNulls(initialCapacity)
+        var actions: Array<Any?> = arrayOfNulls(initialCapacity)
+        var tokens: LongArray = LongArray(initialCapacity)
+        var head: Int = 0
+            private set
+        var size: Int = 0
+            private set
+        var mask: Int = initialCapacity - 1
+            private set
+        var modCount: Int = 0
+            private set
+
+        fun isEmpty(): Boolean = size == 0
+        fun isNotEmpty(): Boolean = size > 0
+
+        fun addCommand(isValid: () -> Boolean, action: () -> Unit, token: Long) {
+            if (size == actions.size) grow()
+            val pos = (head + size) and mask
+            valids[pos] = isValid
+            actions[pos] = action
+            tokens[pos] = token
+            size++
+        }
+
+        fun addBatch(batch: Batch) {
+            if (size == actions.size) grow()
+            val pos = (head + size) and mask
+            valids[pos] = null
+            actions[pos] = batch
+            tokens[pos] = 0L
+            size++
+        }
+
+        fun addAllFrom(other: CommandQueue) {
+            val otherSize = other.size
+            if (otherSize == 0) return
+            ensureCapacity(size + otherSize)
+            val otherHead = other.head
+            val otherMask = other.mask
+            for (i in 0 until otherSize) {
+                val src = (otherHead + i) and otherMask
+                val action = other.actions[src] ?: continue
+                val dst = (head + size) and mask
+                valids[dst] = other.valids[src]
+                actions[dst] = action
+                tokens[dst] = other.tokens[src]
+                size++
+            }
+        }
+
+        fun peekFirstAction(): Any? = if (size == 0) null else actions[head]
+        fun peekFirstValid(): (() -> Boolean)? = valids[head]
+
+        fun removeFirst() {
+            val h = head
+            valids[h] = null
+            actions[h] = null
+            tokens[h] = 0L
+            head = (h + 1) and mask
+            size--
+            modCount++
+        }
+
+        fun discardToken(token: Long, hintPos: Int, savedMod: Int): Boolean {
+            if (modCount == savedMod && hintPos in 0 until actions.size &&
+                tokens[hintPos] == token && actions[hintPos] != null
+            ) {
+                valids[hintPos] = null
+                actions[hintPos] = null
+                tokens[hintPos] = 0L
+                return true
+            }
+            for (i in 0 until size) {
+                val pos = (head + i) and mask
+                if (tokens[pos] == token && actions[pos] != null) {
+                    valids[pos] = null
+                    actions[pos] = null
+                    tokens[pos] = 0L
+                    return true
+                }
+            }
+            return false
+        }
+
+        fun removeByToken(token: Long): Boolean {
+            for (i in size - 1 downTo 0) {
+                val pos = (head + i) and mask
+                if (tokens[pos] == token && actions[pos] != null) {
+                    valids[pos] = null
+                    actions[pos] = null
+                    tokens[pos] = 0L
+                    compact()
+                    return true
+                }
+            }
+            return false
+        }
+
+        /** One O(n) in-place pass that drops logically released entries and emptied batches. */
+        fun compact() {
+            val count = size
+            if (count == 0) return
+            var write = 0
+            for (read in 0 until count) {
+                val src = (head + read) and mask
+                val action = actions[src] ?: continue
+                if (action is Batch && action.remaining <= 0) continue
+                if (write != read) {
+                    val dst = (head + write) and mask
+                    valids[dst] = valids[src]
+                    actions[dst] = action
+                    tokens[dst] = tokens[src]
+                }
+                write++
+            }
+            for (clear in write until count) {
+                val pos = (head + clear) and mask
+                valids[pos] = null
+                actions[pos] = null
+                tokens[pos] = 0L
+            }
+            size = write
+            modCount++
+        }
+
+        fun clearAll() {
+            if (size == 0) return
+            for (i in 0 until size) {
+                val pos = (head + i) and mask
+                val action = actions[pos]
+                if (action is Batch) action.clear()
+                valids[pos] = null
+                actions[pos] = null
+                tokens[pos] = 0L
+            }
+            head = 0
+            size = 0
+            modCount++
+        }
+
+        private fun ensureCapacity(needed: Int) {
+            if (needed <= actions.size) return
+            var newCap = actions.size
+            while (newCap < needed) {
+                newCap = newCap shl 1
+                check(newCap > 0) { "Command queue capacity overflow" }
+            }
+            resize(newCap)
+        }
+
+        private fun grow() {
+            val newCap = actions.size shl 1
+            check(newCap > 0) { "Command queue capacity overflow" }
+            resize(newCap)
+        }
+
+        private fun resize(newCap: Int) {
+            val newValids = arrayOfNulls<(() -> Boolean)>(newCap)
+            val newActions = arrayOfNulls<Any>(newCap)
+            val newTokens = LongArray(newCap)
+            for (i in 0 until size) {
+                val src = (head + i) and mask
+                newValids[i] = valids[src]
+                newActions[i] = actions[src]
+                newTokens[i] = tokens[src]
+            }
+            valids = newValids
+            actions = newActions
+            tokens = newTokens
+            head = 0
+            mask = newCap - 1
+            modCount++
+        }
     }
 
     /**
@@ -208,7 +648,7 @@ class UiScheduler(
             while (probes++ < capacity) {
                 val existing = keys[index]
                 if (existing == null) {
-                    if (size * 4 >= capacity * 3) {
+                    if (size >= (capacity ushr 1) + (capacity ushr 2)) {
                         grow()
                         return groupIdOrInsert(key)
                     }
@@ -230,7 +670,7 @@ class UiScheduler(
         fun keyAt(id: Int): Any = groupKeys[id]!!
 
         private fun grow() {
-            val newCapacity = capacity * 2
+            val newCapacity = capacity shl 1
             if (newCapacity <= 0 || newCapacity > maxCapacity) throw IllegalStateException("group table exceeded its bound")
             val oldKeys = keys
             val oldIds = ids
@@ -265,65 +705,65 @@ class UiScheduler(
         var slots: Array<Any?>,
         var next: IntArray,
         var groups: GroupTable,
+        var entryIndices: IntArray = IntArray(slots.size),
+        var usedSlots: Int = 0,
     )
 
-    private var states = linkedMapOf<Any, StateEntry>()
+    private val useSystemClock: Boolean =
+        nanoTime === SchedulerSupport.SYSTEM_NANO_TIME || nanoTime == SchedulerSupport.SYSTEM_NANO_TIME
+
+    private var states = StateTable()
     private var driver: UiFrameDriver? = driver
-    // Command queue entries are either a single CommandEntry (submitCommand fast path, no
-    // Batch/array allocation) or a Batch (submitBatch).
-    private var commands = ArrayDeque<Any>()
-    private var frameStates: LinkedHashMap<Any, StateEntry>? = null
-    private var frameCommands: ArrayDeque<Any>? = null
+    private var commands = CommandQueue()
+    private var frameStates: StateTable? = null
+    private var frameCommands: CommandQueue? = null
     private var frameGroups: ArrayDeque<Any>? = null
     private var frameIndex: StateIndex? = null
     private var spareIndex: StateIndex? = null
-    private var spareStates: LinkedHashMap<Any, StateEntry>? = null
-    private var spareCommands: ArrayDeque<Any>? = null
+    private var spareStates: StateTable? = null
+    private var spareCommands: CommandQueue? = null
     private var spareGroupSet: MutableSet<Any>? = null
     private var spareGroupList: MutableList<Any>? = null
+    // Reusable outermost discardInvalid snapshot buffers (cleared in finally).
+    private var scratchStateSlots: Array<Any?> = emptyArray()
+    private var scratchCmdItems: Array<Any?> = emptyArray()
+    private var scratchCmdTokens: LongArray = LongArray(0)
+    private var scratchCmdPositions: IntArray = IntArray(0)
+
     // --- Asynchronous submission handoff ---------------------------------------------
     // Producers append here under `handoffLock` from any thread; the owner merges everything into
-    // the queues in [mergeHandoff]. Keeping the two structures separate leaves the owner fast path
-    // (submitState/submitCommand/applyState) completely lock-free.
+    // the queues in [mergeHandoff]. Buffers are lazily allocated on first async use so synchronous
+    // sessions allocate nothing and pay zero monitor traffic during drain/close.
     private val handoffLock = Any()
-    // Swapped (never reallocated) by mergeHandoff's fast path; only ever touched under the lock
-    // while installed here. The spares are owner-only and always empty between merges.
-    private var handoffStates = linkedMapOf<Any, StateEntry>()
-    private var handoffCommands = ArrayDeque<CommandEntry>()
-    private var spareHandoffStates = linkedMapOf<Any, StateEntry>()
-    private var spareHandoffCommands = ArrayDeque<CommandEntry>()
-
-    // Producer-side counters, guarded by `handoffLock` and folded into the owner-side counters on
-    // the owner thread. Keeping them separate is what lets the owner fast path stay lock-free while
-    // the plain Long counters are never written from two threads.
-    /** Coalescing performed by producers; folded into [coalesced]/[released] on the owner. */
+    private var handoffStates: StateTable? = null
+    private var handoffCommands: CommandQueue? = null
+    private var spareHandoffStates: StateTable? = null
+    private var spareHandoffCommands: CommandQueue? = null
+    @Volatile
+    private var handoffActive = false
+    @Volatile
+    private var handoffHasData = false
+    private var handoffHadLeftover = false
     private var handoffCoalesced = 0L
-    /** Producer acceptances; folded into [accepted] on the owner. */
     private var handoffAccepted = 0L
-    /** Producer-side rejections; folded into [rejected] on the owner. */
     private var handoffRejected = 0L
-    /**
-     * Guarded by `handoffLock`; incremented each time [mergeHandoff] takes staged entries. A producer
-     * records the value it saw when it staged. If the value differs when its dispatch turns out to
-     * be refused, the owner has already taken the entry (the fast path moves the entry object into
-     * the owner queue, where it may even have run), so the submission can no longer be rolled back
-     * and is reported as accepted instead of rejected-but-executed.
-     */
     private var handoffMergeEpoch = 0L
+    private var handoffCommandSeq = 0L
     private val handoffDispatchPending = AtomicBoolean(false)
-    private val handoffDrain = Runnable { mergeHandoff() }
-    private var nextStateGroups = ArrayDeque<Any>(stateCapacity)
+    private val handoffDrain = Runnable { mergeHandoff(fromDispatch = true, requestFrame = true) }
+
+    // Lazily sized deque instead of eagerly allocating O(stateCapacity) upfront.
+    private var nextStateGroups = ArrayDeque<Any>()
+    private var stateEntrySeq = 0L
+    private var commandTokenSeq = 0L
     private var overlappingStates = 0
     private var pendingCommands = 0
     private var pendingTicket: FrameTicket? = null
     private var frameIdentity = 0L
     private var frameSequence = 0L
     private var requestingFrame = false
-    /**
-     * Number of [discardInvalid] command sweeps on the stack. While non-zero the command deques may
-     * still hold released entries awaiting compaction; [drain] compacts before snapshotting so a
-     * frame delivered from inside a validator never sees them.
-     */
+    private val frameCallback: (FrameBudget) -> Unit = { budget -> onFrameDelivered(budget) }
+    private var stateSweeps = 0
     private var commandSweeps = 0
     private var draining = false
     private var preferState = true
@@ -354,6 +794,8 @@ class UiScheduler(
         require(maxOperationsPerFrame > 0 && maxFrameWorkNanos > 0)
     }
 
+    private fun currentNanos(): Long = if (useSystemClock) System.nanoTime() else nanoTime()
+
     val pendingStateCount: Int
         get() {
             assertOwner()
@@ -383,36 +825,68 @@ class UiScheduler(
     }
 
     /**
-     * Queues one state entry on the owner thread. Returns null when the queue is full for this new
-     * slot, in which case nothing was queued; otherwise the usual [SubmitResult.Accepted] /
-     * [SubmitResult.Coalesced] verdict.
-     *
-     * Does not touch [accepted]: the synchronous caller counts its own submission, while the
-     * asynchronous merge is counted by the producer through [handoffAccepted].
+     * Internal coalescible payload entry used by [io.github.jichuo1.meguviz.ui.PropertyBinding] so
+     * the pending snapshot lives exclusively in [StateTable.payloads] (zero per-submit closure
+     * allocation and guaranteed physical release on `discardInvalid`, `pause(true)`, `fault`, or
+     * `close`).
      */
-    private fun enqueueState(slot: Any, isValid: () -> Boolean, action: () -> Unit): SubmitResult? =
-        enqueueState(slot, isValid, action, null)
+    @Suppress("UNCHECKED_CAST")
+    internal fun <T> submitStateWithValue(
+        slot: Any,
+        isValid: () -> Boolean,
+        value: T,
+        action: (T) -> Unit,
+    ): SubmitResult {
+        assertOwner()
+        rejectionForState()?.let { return reject(it) }
+        val result = enqueueStateWithValue(slot, isValid, value, action as (Any?) -> Unit)
+            ?: return reject(RejectionReason.STATE_CAPACITY)
+        accepted++
+        requestIfNeeded()
+        return result
+    }
 
-    /** As above, but a new slot adopts [staged] instead of allocating; [staged] must be unowned. */
-    private fun enqueueState(slot: Any, staged: StateEntry): SubmitResult? =
-        enqueueState(slot, staged.isValid, staged.action, staged)
-
-    private fun enqueueState(slot: Any, isValid: () -> Boolean, action: () -> Unit, staged: StateEntry?): SubmitResult? {
-        // Coalescing fast path: the slot is already queued, so overwrite its entry in place. No
-        // allocation, and the slot keeps the queue position that preserves group round-robin.
-        val queued = states[slot]
-        if (queued != null) {
-            queued.isValid = isValid
-            queued.action = action
+    /**
+     * Queues one state entry on the owner thread. Returns null when the queue is full for this new
+     * slot, in which case nothing was queued; otherwise [SubmitResult.Accepted] or
+     * [SubmitResult.Coalesced].
+     */
+    private fun enqueueState(slot: Any, isValid: () -> Boolean, action: () -> Unit): SubmitResult? {
+        val hash = SchedulerSupport.mixHash(slot.hashCode())
+        val queuedIdx = states.findIndexWithHash(slot, hash)
+        if (queuedIdx >= 0) {
+            states.updateExisting(queuedIdx, isValid, action)
             coalesced++
             released++
             return SubmitResult.Coalesced
         }
-        // A brand-new slot is the only case that can hit the bound; an overlapping slot already
-        // counted in pendingStateCount stays admissible.
-        if (pendingStateCount >= stateCapacity && frameStates?.containsKey(slot) != true) return null
-        states[slot] = staged ?: StateEntry(isValid, action)
-        if (frameStates?.containsKey(slot) == true) overlappingStates++
+        val frameQueue = frameStates
+        val overlaps = frameQueue != null && frameQueue.findIndexWithHash(slot, hash) >= 0
+        if (pendingStateCount >= stateCapacity && !overlaps) return null
+        states.insertNewWithHash(slot, hash, isValid, action, null, null, ++stateEntrySeq)
+        if (overlaps) overlappingStates++
+        return SubmitResult.Accepted
+    }
+
+    private fun enqueueStateWithValue(
+        slot: Any,
+        isValid: () -> Boolean,
+        value: Any?,
+        valueAction: (Any?) -> Unit,
+    ): SubmitResult? {
+        val hash = SchedulerSupport.mixHash(slot.hashCode())
+        val queuedIdx = states.findIndexWithHash(slot, hash)
+        if (queuedIdx >= 0) {
+            states.updateExistingWithValue(queuedIdx, isValid, value, valueAction)
+            coalesced++
+            released++
+            return SubmitResult.Coalesced
+        }
+        val frameQueue = frameStates
+        val overlaps = frameQueue != null && frameQueue.findIndexWithHash(slot, hash) >= 0
+        if (pendingStateCount >= stateCapacity && !overlaps) return null
+        states.insertNewWithHash(slot, hash, isValid, null, value, valueAction, ++stateEntrySeq)
+        if (overlaps) overlappingStates++
         return SubmitResult.Accepted
     }
 
@@ -431,26 +905,15 @@ class UiScheduler(
         rejectionForState()?.let { return reject(it) }
         if (updates.isEmpty()) return reject(RejectionReason.EMPTY_BATCH)
         var queuedNewSlot = false
-        for (update in updates) {
-            val queued = states[update.slot]
-            if (queued != null) {
-                queued.isValid = update.isValid
-                queued.action = update.action
-                coalesced++
-                released++
-                accepted++
-                continue
-            }
-            if (pendingStateCount >= stateCapacity && frameStates?.containsKey(update.slot) != true) {
-                // Entries admitted before the rejection are already queued, so they still need a
-                // frame; requestIfNeeded() is a no-op when one is already pending.
+        for (i in updates.indices) {
+            val update = updates[i]
+            val result = enqueueState(update.slot, update.isValid, update.action)
+            if (result == null) {
                 requestIfNeeded()
                 return reject(RejectionReason.STATE_CAPACITY)
             }
-            states[update.slot] = StateEntry(update.isValid, update.action)
-            if (frameStates?.containsKey(update.slot) == true) overlappingStates++
             accepted++
-            queuedNewSlot = true
+            if (result === SubmitResult.Accepted) queuedNewSlot = true
         }
         requestIfNeeded()
         return if (queuedNewSlot) SubmitResult.Accepted else SubmitResult.Coalesced
@@ -463,61 +926,59 @@ class UiScheduler(
      * thread, where updates for the same slot posted in the meantime have already collapsed into a
      * single entry. One owner dispatch serves any number of staged updates, so a background producer
      * does not need its own `Handler.post` per update and does not cause extra frame requests.
-     *
-     * Rejection matches [submitState] for the scheduler-level conditions (PAUSED / FAULTED /
-     * CLOSED, plus CLOSED when no [dispatcher] was supplied). Capacity is checked against the
-     * handoff, whose bound is [stateCapacity]; an accepted update that finds the owner queue full at
-     * merge time stays staged and is retried on a later frame — it is never dropped.
      */
     fun submitStateAsync(slot: Any, isValid: () -> Boolean = { true }, action: () -> Unit): SubmitResult {
         val dispatcher = dispatcher ?: return handoffReject(RejectionReason.CLOSED)
-        var coalesced = false
-        var rollback: (() -> Unit)? = null
+        var wasCoalesced = false
+        var entryIdx = -1
+        var prevIsValid: (() -> Boolean)? = null
+        var prevAction: (() -> Unit)? = null
+        var prevRevision = 0L
+        var revision = 0L
         var epoch = 0L
         synchronized(handoffLock) {
             rejectionForState()?.let { return handoffReject(it) }
-            val existing = handoffStates[slot]
-            if (existing != null) {
-                // Same in-place reuse as the owner fast path: a burst for one hot slot allocates
-                // nothing, and the slot keeps its staged position.
-                val previousIsValid = existing.isValid
-                val previousAction = existing.action
-                val revision = ++existing.revision
-                existing.isValid = isValid
-                existing.action = action
+            val staged = handoffStates ?: StateTable().also {
+                handoffStates = it
+                if (spareHandoffStates == null) spareHandoffStates = StateTable()
+            }
+            val hash = SchedulerSupport.mixHash(slot.hashCode())
+            val existingIdx = staged.findIndexWithHash(slot, hash)
+            if (existingIdx >= 0) {
+                prevIsValid = staged.valids[existingIdx]
+                prevAction = staged.actions[existingIdx]
+                prevRevision = staged.revisions[existingIdx]
+                revision = staged.updateExisting(existingIdx, isValid, action)
+                entryIdx = existingIdx
                 handoffCoalesced++
-                coalesced = true
-                rollback = {
-                    // Another producer may have coalesced into this entry while `post` was in
-                    // flight; restoring the old value then would erase its accepted update.
-                    if (existing.revision == revision) {
-                        existing.isValid = previousIsValid
-                        existing.action = previousAction
-                    }
-                    if (handoffCoalesced > 0L) handoffCoalesced--
-                }
+                wasCoalesced = true
             } else {
-                if (handoffStates.size >= stateCapacity) {
+                if (staged.size >= stateCapacity) {
                     return handoffReject(RejectionReason.STATE_CAPACITY)
                 }
-                val entry = StateEntry(isValid, action)
-                entry.revision = 1L
-                handoffStates[slot] = entry
-                val revision = entry.revision
-                // A later producer may coalesce into the very entry this call created. Removing the
-                // slot unconditionally on rollback would then also erase its accepted value.
-                rollback = {
-                    if (handoffStates[slot] === entry && entry.revision == revision) {
-                        handoffStates.remove(slot)
-                    }
-                }
+                entryIdx = staged.insertNewWithHash(slot, hash, isValid, action, null, null, 0L)
+                revision = 1L
             }
             handoffAccepted++
+            handoffActive = true
+            handoffHasData = true
             epoch = handoffMergeEpoch
         }
-        val verdict = if (coalesced) SubmitResult.Coalesced else SubmitResult.Accepted
-        if (!scheduleHandoffDispatch(dispatcher)) {
-            return unwindRefusedDispatch(checkNotNull(rollback), dispatcher, epoch, verdict)
+        val verdict = if (wasCoalesced) SubmitResult.Coalesced else SubmitResult.Accepted
+        val posted = try {
+            scheduleHandoffDispatch(dispatcher)
+        } catch (failure: Throwable) {
+            unwindRefusedState(
+                slot, entryIdx, wasCoalesced, prevIsValid, prevAction, prevRevision, revision,
+                dispatcher, epoch, verdict, retryDispatch = false,
+            )
+            throw failure
+        }
+        if (!posted) {
+            return unwindRefusedState(
+                slot, entryIdx, wasCoalesced, prevIsValid, prevAction, prevRevision, revision,
+                dispatcher, epoch, verdict, retryDispatch = true,
+            )
         }
         return verdict
     }
@@ -525,98 +986,168 @@ class UiScheduler(
     /** Non-blocking command submission from any thread; see [submitStateAsync]. */
     fun submitCommandAsync(isValid: () -> Boolean = { true }, action: () -> Unit): SubmitResult {
         val dispatcher = dispatcher ?: return handoffReject(RejectionReason.CLOSED)
-        var rollback: (() -> Unit)? = null
+        var token = 0L
         var epoch = 0L
         synchronized(handoffLock) {
             rejectionForState()?.let { return handoffReject(it) }
-            if (handoffCommands.size >= commandCapacity) {
+            val staged = handoffCommands ?: CommandQueue().also {
+                handoffCommands = it
+                if (spareHandoffCommands == null) spareHandoffCommands = CommandQueue()
+            }
+            if (staged.size >= commandCapacity) {
                 return handoffReject(RejectionReason.COMMAND_CAPACITY)
             }
-            val entry = CommandEntry(isValid, action)
-            handoffCommands.addLast(entry)
-            rollback = { handoffCommands.remove(entry) }
+            token = ++handoffCommandSeq
+            staged.addCommand(isValid, action, token)
             handoffAccepted++
+            handoffActive = true
+            handoffHasData = true
             epoch = handoffMergeEpoch
         }
-        if (!scheduleHandoffDispatch(dispatcher)) {
-            return unwindRefusedDispatch(checkNotNull(rollback), dispatcher, epoch, SubmitResult.Accepted)
+        val posted = try {
+            scheduleHandoffDispatch(dispatcher)
+        } catch (failure: Throwable) {
+            unwindRefusedCommand(token, dispatcher, epoch, retryDispatch = false)
+            throw failure
+        }
+        if (!posted) {
+            return unwindRefusedCommand(token, dispatcher, epoch, retryDispatch = true)
         }
         return SubmitResult.Accepted
     }
 
-    /**
-     * Counts a producer-side rejection under [handoffLock]. The owner-side [reject] counter is never
-     * written from a producer thread, so the two can never race. Callers may already hold the lock:
-     * JVM monitors are reentrant.
-     */
     private fun handoffReject(reason: RejectionReason): SubmitResult.Rejected {
-        synchronized(handoffLock) { handoffRejected++ }
-        return SubmitResult.Rejected(reason)
+        synchronized(handoffLock) {
+            handoffRejected++
+            handoffActive = true
+            handoffHasData = true
+        }
+        return SchedulerSupport.rejectedResult(reason)
     }
 
-    /**
-     * Posts [handoffDrain] once for any number of pending updates. Returns false when the owner
-     * refused the dispatch, leaving the handoff untouched for the caller to unwind.
-     */
     private fun scheduleHandoffDispatch(dispatcher: OwnerThreadDispatcher): Boolean {
         if (!handoffDispatchPending.compareAndSet(false, true)) return true
-        if (dispatcher.post(handoffDrain)) return true
+        val posted = try {
+            dispatcher.post(handoffDrain)
+        } catch (failure: Throwable) {
+            handoffDispatchPending.set(false)
+            throw failure
+        }
+        if (posted) return true
         handoffDispatchPending.set(false)
         return false
     }
 
-    /**
-     * Producer side. Rolls back **only** this submission: another producer may have staged work
-     * while `post` was in flight and has already been told "Accepted". Diagnostics are adjusted
-     * incrementally, so other producers' acceptances, coalescences and rejections are preserved.
-     *
-     * The failed `post` cleared [handoffDispatchPending], so a replacement dispatch is requested
-     * for whatever remains staged. If that post is refused too, the staged entries are kept rather
-     * than silently discarded: the next successful post, or the next owner frame ([drain] calls
-     * [mergeHandoff]), merges them. There is deliberately no permanent terminal flag: a dispatcher
-     * may recover, and a hidden state that silently turns every later async submission into CLOSED
-     * would be unobservable to callers.
-     *
-     * If the owner merged the handoff after this submission was staged ([handoffMergeEpoch] moved),
-     * the entry now lives in the owner queue and may already have run: it can neither be taken back
-     * nor safely mutated from this thread. The refusal is then moot (the owner is demonstrably
-     * draining) and the submission keeps [accepted] as its verdict; nothing is rolled back.
-     */
-    private fun unwindRefusedDispatch(
-        rollback: () -> Unit,
+    private fun unwindRefusedState(
+        slot: Any,
+        entryIdx: Int,
+        wasCoalesced: Boolean,
+        prevIsValid: (() -> Boolean)?,
+        prevAction: (() -> Unit)?,
+        prevRevision: Long,
+        revision: Long,
         dispatcher: OwnerThreadDispatcher,
         epoch: Long,
-        accepted: SubmitResult,
+        acceptedVerdict: SubmitResult,
+        retryDispatch: Boolean,
     ): SubmitResult {
         val merged: Boolean
         val hasRemaining: Boolean
         synchronized(handoffLock) {
             merged = handoffMergeEpoch != epoch
             if (!merged) {
-                rollback()
+                val staged = handoffStates
+                if (staged != null && staged.isAliveAt(entryIdx, slot)) {
+                    if (wasCoalesced) {
+                        if (staged.revisions[entryIdx] == revision) {
+                            if (prevRevision <= staged.abandonedBelow[entryIdx]) {
+                                // The earlier creator/coalescer already rolled back; remove the slot
+                                // instead of resurrecting an already-rejected value.
+                                staged.removeIndex(entryIdx)
+                            } else {
+                                staged.restoreExisting(entryIdx, prevIsValid!!, prevAction!!, prevRevision)
+                            }
+                        } else if (revision > staged.abandonedBelow[entryIdx]) {
+                            staged.abandonedBelow[entryIdx] = revision
+                        }
+                        if (handoffCoalesced > 0L) handoffCoalesced--
+                    } else {
+                        if (staged.revisions[entryIdx] == revision) {
+                            staged.removeIndex(entryIdx)
+                        } else {
+                            // Another producer coalesced onto our staged slot while post was in
+                            // flight; mark our revision abandoned so if that coalescer also rolls
+                            // back it removes the slot instead of resurrecting our rejected value.
+                            if (revision > staged.abandonedBelow[entryIdx]) {
+                                staged.abandonedBelow[entryIdx] = revision
+                            }
+                            if (handoffCoalesced > 0L) handoffCoalesced--
+                        }
+                    }
+                } else if (wasCoalesced && handoffCoalesced > 0L) {
+                    handoffCoalesced--
+                }
                 if (handoffAccepted > 0L) handoffAccepted--
                 handoffRejected++
             }
-            hasRemaining = handoffStates.isNotEmpty() || handoffCommands.isNotEmpty()
+            hasRemaining = (handoffStates?.isNotEmpty() == true) || (handoffCommands?.isNotEmpty() == true)
+            handoffHasData = hasRemaining || handoffAccepted > 0L || handoffRejected > 0L || handoffCoalesced > 0L
         }
-        if (hasRemaining) scheduleHandoffDispatch(dispatcher)
-        return if (merged) accepted else SubmitResult.Rejected(RejectionReason.CLOSED)
+        if (retryDispatch && hasRemaining) scheduleHandoffDispatch(dispatcher)
+        return if (merged) acceptedVerdict else SchedulerSupport.rejectedResult(RejectionReason.CLOSED)
     }
 
-    /**
-     * Owner thread only. Discards everything staged and folds the producer counters in, exactly
-     * like the owner queues are cleared.
-     */
-    private fun dropHandoff() {
+    private fun unwindRefusedCommand(
+        token: Long,
+        dispatcher: OwnerThreadDispatcher,
+        epoch: Long,
+        retryDispatch: Boolean,
+    ): SubmitResult {
+        val merged: Boolean
+        val hasRemaining: Boolean
         synchronized(handoffLock) {
-            released += handoffStates.size + handoffCommands.size + handoffCoalesced
+            merged = handoffMergeEpoch != epoch
+            if (!merged) {
+                handoffCommands?.removeByToken(token)
+                if (handoffAccepted > 0L) handoffAccepted--
+                handoffRejected++
+            }
+            hasRemaining = (handoffStates?.isNotEmpty() == true) || (handoffCommands?.isNotEmpty() == true)
+            handoffHasData = hasRemaining || handoffAccepted > 0L || handoffRejected > 0L || handoffCoalesced > 0L
+        }
+        if (retryDispatch && hasRemaining) scheduleHandoffDispatch(dispatcher)
+        return if (merged) SubmitResult.Accepted else SchedulerSupport.rejectedResult(RejectionReason.CLOSED)
+    }
+
+    /** Discards and folds everything currently staged under [handoffLock]. Caller holds [handoffLock]. */
+    private fun clearHandoffLocked() {
+        val stateCount = handoffStates?.size ?: 0
+        val cmdCount = handoffCommands?.size ?: 0
+        if (stateCount > 0 || cmdCount > 0 || handoffAccepted > 0L || handoffRejected > 0L || handoffCoalesced > 0L) {
+            handoffMergeEpoch++
+            released += stateCount + cmdCount + handoffCoalesced
             accepted += handoffAccepted
             rejected += handoffRejected
-            handoffStates.clear()
-            handoffCommands.clear()
+            handoffStates?.clear()
+            handoffCommands?.clearAll()
             handoffCoalesced = 0L
             handoffAccepted = 0L
             handoffRejected = 0L
+        }
+        handoffHadLeftover = false
+        handoffHasData = false
+    }
+
+    /**
+     * Owner thread only. Discards everything staged and folds the producer counters in, advancing
+     * [handoffMergeEpoch] so any concurrently unwinding producer sees the drop as already accounted
+     * for. Always acquires [handoffLock] when a [dispatcher] is present to prevent a Dekker race
+     * against a first-time async producer holding the lock.
+     */
+    private fun dropHandoff() {
+        if (dispatcher == null) return
+        synchronized(handoffLock) {
+            clearHandoffLocked()
         }
     }
 
@@ -631,90 +1162,142 @@ class UiScheduler(
         }
     }
 
-    /**
-     * Owner thread only. Merges the handoff into the owner queues using the same rules as
-     * [submitState]/[submitCommand]. Updates that do not fit stay staged: a queue at capacity
-     * always has work pending, so a frame is coming and a later merge will find room.
-     *
-     * While the scheduler is not ACTIVE the handoff is left untouched: [resume] and [recover] merge
-     * it, and [close] clears it. That keeps a paused/faulted/closed scheduler from accepting work
-     * the synchronous entry points would have rejected.
-     */
-    private fun mergeHandoff() {
-        handoffDispatchPending.set(false)
-        assertOwner()
-        val stagedStates: LinkedHashMap<Any, StateEntry>
-        val stagedCommands: ArrayDeque<CommandEntry>
+    private fun mergeHandoff(fromDispatch: Boolean, requestFrame: Boolean) {
+        if (fromDispatch) {
+            handoffDispatchPending.set(false)
+            assertOwner()
+            if (!handoffHasData) return
+        } else {
+            assertOwner()
+            if (!handoffActive) return
+            handoffDispatchPending.set(false)
+            if (!handoffHasData) return
+        }
+        var stagedStates: StateTable? = null
+        var stagedCommands: CommandQueue? = null
         synchronized(handoffLock) {
-            if (state != SchedulerState.ACTIVE) return
-            if (handoffStates.isEmpty() && handoffCommands.isEmpty()) {
-                foldHandoffCounters()
+            if (state != SchedulerState.ACTIVE) {
+                if (state == SchedulerState.CLOSED || state == SchedulerState.FAULTED) {
+                    clearHandoffLocked()
+                }
                 return
             }
-            // From here on the staged entries belong to the owner (or are re-staged as leftovers
-            // that the owner is responsible for): producers that staged earlier can no longer roll back.
-            handoffMergeEpoch++
-            if (pendingStateCount + handoffStates.size > stateCapacity ||
-                pendingCommands + handoffCommands.size > commandCapacity) {
-                // Something may not fit: keep the exact original merge under the lock, so the
-                // leftovers go back ahead of anything a producer stages afterwards and keep
-                // counting against the handoff bound.
-                mergeHandoffLocked()
-                stagedStates = spareHandoffStates
-                stagedCommands = spareHandoffCommands
-            } else {
-                // Fast path: everything is guaranteed to fit (each staged state adds at most one
-                // pending slot, each command exactly one), so no entry can come back. Swap the
-                // buffers and merge outside the lock: the producer-blocking window is O(1)
-                // instead of O(staged), and nothing is copied.
-                stagedStates = handoffStates
-                stagedCommands = handoffCommands
-                handoffStates = spareHandoffStates
-                handoffCommands = spareHandoffCommands
+            val hs = handoffStates
+            val hc = handoffCommands
+            val stateCount = hs?.size ?: 0
+            val cmdCount = hc?.size ?: 0
+            if (stateCount == 0 && cmdCount == 0) {
                 foldHandoffCounters()
+                handoffHadLeftover = false
+                handoffHasData = false
+                return
+            }
+            handoffMergeEpoch++
+            if (pendingStateCount.toLong() + stateCount > stateCapacity.toLong() ||
+                pendingCommands.toLong() + cmdCount > commandCapacity.toLong()
+            ) {
+                mergeHandoffLocked()
+                handoffHadLeftover = (handoffStates?.isNotEmpty() == true) || (handoffCommands?.isNotEmpty() == true)
+                handoffHasData = handoffHadLeftover
+            } else {
+                if (stateCount > 0) {
+                    stagedStates = hs
+                    handoffStates = spareHandoffStates ?: StateTable()
+                    spareHandoffStates = null
+                }
+                if (cmdCount > 0) {
+                    stagedCommands = hc
+                    handoffCommands = spareHandoffCommands ?: CommandQueue()
+                    spareHandoffCommands = null
+                }
+                foldHandoffCounters()
+                handoffHadLeftover = false
+                handoffHasData = false
             }
         }
+        val drainedStates = stagedStates
+        val drainedCommands = stagedCommands
         try {
-            if (stagedStates.isNotEmpty()) {
-                for ((slot, entry) in stagedStates) {
-                    // The staged entry object itself moves into the owner queue (no copy); the
-                    // staged map is cleared below, so the entry stays owned by exactly one queue.
-                    checkNotNull(enqueueState(slot, entry)) { "handoff fast path admitted beyond capacity" }
+            if (drainedStates != null) {
+                var cur = drainedStates.orderHead
+                while (cur >= 0) {
+                    val next = drainedStates.nextOf(cur)
+                    val slot = drainedStates.slots[cur]!!
+                    val valid = drainedStates.valids[cur]!!
+                    val action = drainedStates.actions[cur]!!
+                    checkNotNull(enqueueState(slot, valid, action)) { "handoff fast path admitted beyond capacity" }
+                    cur = next
                 }
-                stagedStates.clear()
             }
-            while (stagedCommands.isNotEmpty()) {
-                commands.addLast(stagedCommands.pollFirst())
-                pendingCommands++
+            if (drainedCommands != null) {
+                val count = drainedCommands.size
+                val head = drainedCommands.head
+                val mask = drainedCommands.mask
+                for (i in 0 until count) {
+                    val pos = (head + i) and mask
+                    val valid = drainedCommands.valids[pos] ?: continue
+                    @Suppress("UNCHECKED_CAST")
+                    val action = drainedCommands.actions[pos] as (() -> Unit)
+                    commands.addCommand(valid, action, ++commandTokenSeq)
+                    pendingCommands++
+                }
             }
         } finally {
-            // Always return *empty* buffers to the spare pair. If an invariant check throws after
-            // the fast-path swap, `handoffStates` and `spareHandoffStates` would otherwise stay
-            // aliased forever and every later swap would hand live entries to the spare side.
-            stagedStates.clear()
-            stagedCommands.clear()
-            spareHandoffStates = stagedStates
-            spareHandoffCommands = stagedCommands
-            requestIfNeeded()
+            if (drainedStates != null || drainedCommands != null) {
+                drainedStates?.clear()
+                drainedCommands?.clearAll()
+                synchronized(handoffLock) {
+                    if (drainedStates != null && spareHandoffStates == null) spareHandoffStates = drainedStates
+                    if (drainedCommands != null && spareHandoffCommands == null) spareHandoffCommands = drainedCommands
+                }
+            }
+            if (requestFrame) requestIfNeeded()
         }
     }
 
-    /** The pre-swap merge, used when the owner queues may not take everything. Holds the lock. */
+    /** Pre-swap merge used when owner queues may not take everything. Caller holds [handoffLock]. */
     private fun mergeHandoffLocked() {
-        val stagedStates = handoffStates.entries.toList()
-        handoffStates.clear()
-        val stagedCommands = handoffCommands.toList()
-        handoffCommands.clear()
-        for ((slot, entry) in stagedStates) {
-            if (enqueueState(slot, entry.isValid, entry.action) == null) handoffStates[slot] = entry
-        }
-        for (operation in stagedCommands) {
-            if (pendingCommands >= commandCapacity) {
-                handoffCommands.addLast(operation)
-                continue
+        val hs = handoffStates
+        if (hs != null && hs.isNotEmpty()) {
+            val leftovers = spareHandoffStates ?: StateTable()
+            leftovers.clear()
+            var cur = hs.orderHead
+            while (cur >= 0) {
+                val next = hs.nextOf(cur)
+                val slot = hs.slots[cur]!!
+                val valid = hs.valids[cur]!!
+                val action = hs.actions[cur]!!
+                if (enqueueState(slot, valid, action) == null) {
+                    leftovers.insertNewWithHash(slot, SchedulerSupport.mixHash(slot.hashCode()), valid, action, null, null, 0L)
+                }
+                cur = next
             }
-            commands.addLast(operation)
-            pendingCommands++
+            hs.clear()
+            handoffStates = leftovers
+            spareHandoffStates = hs
+        }
+        val hc = handoffCommands
+        if (hc != null && hc.isNotEmpty()) {
+            val leftovers = spareHandoffCommands ?: CommandQueue()
+            leftovers.clearAll()
+            val count = hc.size
+            val head = hc.head
+            val mask = hc.mask
+            for (i in 0 until count) {
+                val pos = (head + i) and mask
+                val valid = hc.valids[pos] ?: continue
+                @Suppress("UNCHECKED_CAST")
+                val action = hc.actions[pos] as (() -> Unit)
+                if (pendingCommands >= commandCapacity) {
+                    leftovers.addCommand(valid, action, hc.tokens[pos])
+                } else {
+                    commands.addCommand(valid, action, ++commandTokenSeq)
+                    pendingCommands++
+                }
+            }
+            hc.clearAll()
+            handoffCommands = leftovers
+            spareHandoffCommands = hc
         }
         foldHandoffCounters()
     }
@@ -722,13 +1305,12 @@ class UiScheduler(
     fun submitCommand(isValid: () -> Boolean = { true }, action: () -> Unit): SubmitResult {
         assertOwner()
         rejectionForState()?.let { return reject(it) }
-        return enqueueCommand(isValid, action) ?: reject(RejectionReason.COMMAND_CAPACITY)
-    }
-
-    /** Owner-thread counterpart of [enqueueState]; null means the command queue is full. */
-    private fun enqueueCommand(isValid: () -> Boolean, action: () -> Unit): SubmitResult? {
-        if (pendingCommands >= commandCapacity) return null
-        return enqueue(CommandEntry(isValid, action))
+        if (pendingCommands >= commandCapacity) return reject(RejectionReason.COMMAND_CAPACITY)
+        commands.addCommand(isValid, action, ++commandTokenSeq)
+        pendingCommands++
+        accepted++
+        requestIfNeeded()
+        return SubmitResult.Accepted
     }
 
     /** Entire batch admission is atomic; applying the admitted batch is deliberately not a transaction. */
@@ -737,7 +1319,7 @@ class UiScheduler(
         rejectionForState()?.let { return reject(it) }
         if (operations.isEmpty()) return reject(RejectionReason.EMPTY_BATCH)
         if (operations.size > commandCapacity - pendingCommands) return reject(RejectionReason.COMMAND_CAPACITY)
-        return enqueue(Batch(operations.toTypedArray<ScheduledOperation?>()))
+        return enqueueBatch(Batch(operations.toTypedArray<ScheduledOperation?>()))
     }
 
     /** Convenience overload with the same admission, snapshot and FIFO contract as the list form. */
@@ -748,12 +1330,12 @@ class UiScheduler(
         if (operations.size > commandCapacity - pendingCommands) return reject(RejectionReason.COMMAND_CAPACITY)
         val snapshot = arrayOfNulls<ScheduledOperation>(operations.size)
         operations.copyInto(snapshot)
-        return enqueue(Batch(snapshot))
+        return enqueueBatch(Batch(snapshot))
     }
 
-    private fun enqueue(entry: Any): SubmitResult {
-        commands.addLast(entry)
-        pendingCommands += if (entry is Batch) entry.remaining else 1
+    private fun enqueueBatch(batch: Batch): SubmitResult {
+        commands.addBatch(batch)
+        pendingCommands += batch.remaining
         accepted++
         requestIfNeeded()
         return SubmitResult.Accepted
@@ -773,7 +1355,7 @@ class UiScheduler(
         check(state == SchedulerState.PAUSED) { "Only a paused scheduler can resume" }
         state = SchedulerState.ACTIVE
         // Work staged before the pause was deliberately left queued; bring it in now.
-        mergeHandoff()
+        mergeHandoff(fromDispatch = false, requestFrame = false)
         requestIfNeeded()
     }
 
@@ -783,96 +1365,225 @@ class UiScheduler(
         check(state == SchedulerState.FAULTED) { "Only a faulted scheduler can recover" }
         failure = null
         state = SchedulerState.ACTIVE
-        mergeHandoff()
+        mergeHandoff(fromDispatch = false, requestFrame = true)
     }
 
     /** Physically releases invalid pending work after rebind/release, without executing actions. */
     fun discardInvalid() {
         assertOwner()
         if (state == SchedulerState.CLOSED || state == SchedulerState.FAULTED) return
-        var removedAny = false
-        val stateQueues = listOfNotNull(states, frameStates)
-        for (queue in stateQueues) {
-            // Key snapshot, not a map copy: a validator may re-enter the scheduler, so the queue
-            // must not be iterated directly. Keys cost one reference each; a toMap() copy would
-            // allocate a full entry per slot on every rebind/release.
-            for (slot in queue.keys.toList()) {
-                if (state == SchedulerState.CLOSED || state == SchedulerState.FAULTED) return
-                val entry = queue[slot] ?: continue
-                val valid = checkPending("state", entry.isValid, 0, 0) ?: return
-                if (!valid && queue[slot] === entry) {
-                    val other = if (queue === states) frameStates else states
-                    if (other?.containsKey(slot) == true) overlappingStates--
-                    queue.remove(slot)
-                    removedAny = true
-                    stale++
-                    released++
+        // Fast O(1) empty-queue shortcut: avoids any scan or buffer touches on the common teardown path.
+        if (states.isEmpty() && (frameStates == null || frameStates!!.isEmpty()) && pendingCommands == 0) {
+            if (state == SchedulerState.ACTIVE && handoffHadLeftover) {
+                mergeHandoff(fromDispatch = false, requestFrame = !draining)
+            }
+            if (pendingStateCount == 0 && pendingCommandCount == 0 && frameIdentity != 0L) cancelFrame()
+            return
+        }
+        var removedState = false
+        stateSweeps++
+        try {
+            if (states.isNotEmpty()) {
+                if (sweepStateQueue(states, frameStates)) removedState = true
+            }
+            val activeFrameStates = frameStates
+            if (activeFrameStates != null && activeFrameStates.isNotEmpty() &&
+                state != SchedulerState.CLOSED && state != SchedulerState.FAULTED
+            ) {
+                if (sweepStateQueue(activeFrameStates, states)) removedState = true
+            }
+        } finally {
+            stateSweeps--
+        }
+        if (state == SchedulerState.CLOSED || state == SchedulerState.FAULTED) return
+
+        var removedCommand = false
+        if (commands.isNotEmpty() || (frameCommands != null && frameCommands!!.isNotEmpty())) {
+            commandSweeps++
+            try {
+                if (commands.isNotEmpty()) {
+                    if (sweepCommandQueue(commands)) removedCommand = true
+                }
+                val activeFrameCommands = frameCommands
+                if (activeFrameCommands != null && activeFrameCommands.isNotEmpty() &&
+                    state != SchedulerState.CLOSED && state != SchedulerState.FAULTED
+                ) {
+                    if (sweepCommandQueue(activeFrameCommands)) removedCommand = true
+                }
+            } finally {
+                commandSweeps--
+                if (removedCommand) {
+                    commands.compact()
+                    frameCommands?.compact()
                 }
             }
         }
-        // Stale commands are released logically (CommandEntry.queued / Batch slot nulled) and the
-        // queues are compacted once at the end, so C stale commands cost O(C) instead of the O(C^2)
-        // of a linear ArrayDeque.contains/remove per entry. A nested call compacts too; this outer
-        // sweep iterates its own snapshot, so that never disturbs it.
-        var removedCommand = false
-        commandSweeps++
+        if (state == SchedulerState.CLOSED || state == SchedulerState.FAULTED) return
+
+        if (removedState) {
+            pruneGroupOrder()
+        }
+        // If discarding freed capacity while async leftovers waited behind a full queue, pull them
+        // in now before possibly cancelling the pending frame.
+        if ((removedState || removedCommand) && state == SchedulerState.ACTIVE && handoffHadLeftover) {
+            mergeHandoff(fromDispatch = false, requestFrame = !draining)
+        }
+        if (pendingStateCount == 0 && pendingCommandCount == 0) cancelFrame()
+    }
+
+    private fun sweepStateQueue(queue: StateTable, other: StateTable?): Boolean {
+        val count = queue.size
+        if (count == 0) return false
+        val useScratch = stateSweeps == 1
+        val snapshot: Array<Any?> = if (useScratch) {
+            if (scratchStateSlots.size < count) scratchStateSlots = arrayOfNulls(count)
+            scratchStateSlots
+        } else {
+            arrayOfNulls(count)
+        }
+        queue.copyKeysInto(snapshot)
+        var removed = false
         try {
-            for (queue in listOfNotNull(commands, frameCommands)) {
-                // Snapshot only entries still queued: the legacy sweep copied the deque after
-                // enclosing sweeps had physically removed their stale entries, so a released entry
-                // awaiting compaction must not have its validator run again. Released entries can
-                // only exist while an enclosing sweep is on the stack (every sweep compacts on
-                // exit), so the outermost sweep keeps the plain array copy.
-                val snapshot = if (commandSweeps > 1) liveSnapshot(queue) else queue.toList()
-                for (entry in snapshot) {
-                    if (entry is Batch) {
-                        for (index in entry.cursor until entry.operations.size) {
-                            if (state == SchedulerState.CLOSED || state == SchedulerState.FAULTED) return
-                            val operation = entry.operations[index] ?: continue
-                            val valid = checkPending(operation.label, operation.isValid, index, entry.applied) ?: return
-                            // A batch leaves a queue only once every slot is null (applied, discarded
-                            // or cleared), so the slot identity check alone says "still queued".
-                            if (!valid && entry.operations[index] === operation) {
-                                entry.remove(index)
-                                pendingCommands--
-                                removedAny = true
-                                removedCommand = true
-                                stale++
-                                released++
-                            }
-                        }
-                        if (entry.remaining == 0) removedCommand = true
-                    } else {
-                        if (state == SchedulerState.CLOSED || state == SchedulerState.FAULTED) return
-                        val command = entry as? CommandEntry
-                            ?: error("unexpected command entry: ${entry::class.java.name}")
-                        val valid = checkPending("command", command.isValid, 0, 0) ?: return
-                        if (!valid && command.queued) {
-                            command.queued = false
-                            pendingCommands--
-                            removedAny = true
-                            removedCommand = true
-                            stale++
-                            released++
-                        }
+            for (i in 0 until count) {
+                if (state == SchedulerState.CLOSED || state == SchedulerState.FAULTED) return removed
+                val slot = snapshot[i]!!
+                val idx = queue.findIndex(slot)
+                if (idx < 0) continue
+                val entryId = queue.entryIds[idx]
+                val valid = checkPending("state", queue.valids[idx]!!, 0, 0) ?: return removed
+                if (!valid) {
+                    val afterIdx = queue.findIndex(slot)
+                    if (afterIdx >= 0 && queue.entryIds[afterIdx] == entryId) {
+                        if (other != null && other.containsKey(slot)) overlappingStates--
+                        queue.removeIndex(afterIdx)
+                        removed = true
+                        stale++
+                        released++
                     }
                 }
             }
         } finally {
-            commandSweeps--
-            if (removedCommand) {
-                compactCommands(commands)
-                frameCommands?.let(::compactCommands)
+            if (useScratch) snapshot.fill(null, 0, count)
+        }
+        return removed
+    }
+
+    private fun sweepCommandQueue(queue: CommandQueue): Boolean {
+        val qSize = queue.size
+        if (qSize == 0) return false
+        val useScratch = commandSweeps == 1
+        val items: Array<Any?>
+        val tokens: LongArray
+        val positions: IntArray
+        if (useScratch) {
+            if (scratchCmdItems.size < qSize) {
+                scratchCmdItems = arrayOfNulls(qSize)
+                scratchCmdTokens = LongArray(qSize)
+                scratchCmdPositions = IntArray(qSize)
+            }
+            items = scratchCmdItems
+            tokens = scratchCmdTokens
+            positions = scratchCmdPositions
+        } else {
+            items = arrayOfNulls(qSize)
+            tokens = LongArray(qSize)
+            positions = IntArray(qSize)
+        }
+        val savedMod = queue.modCount
+        var count = 0
+        val head = queue.head
+        val mask = queue.mask
+        for (i in 0 until qSize) {
+            val pos = (head + i) and mask
+            val action = queue.actions[pos] ?: continue
+            if (action is Batch) {
+                items[count] = action
+                tokens[count] = 0L
+                positions[count] = pos
+                count++
+            } else {
+                items[count] = queue.valids[pos]
+                tokens[count] = queue.tokens[pos]
+                positions[count] = pos
+                count++
             }
         }
-        // Group order only goes stale when a group loses its last slot. A pure rescan (the common
-        // rebind/release case) keeps every group, so rebuilding the set would be pure allocation.
-        if (removedAny) {
-            val groups = (states.keys + (frameStates?.keys ?: emptySet())).map(::stateGroup).toSet()
-            nextStateGroups.removeAll { it !in groups }
-            frameGroups?.removeAll { it !in groups }
+        var removed = false
+        try {
+            for (i in 0 until count) {
+                val token = tokens[i]
+                if (token == 0L) {
+                    val entry = items[i] as Batch
+                    for (index in entry.cursor until entry.operations.size) {
+                        if (state == SchedulerState.CLOSED || state == SchedulerState.FAULTED) return removed
+                        val operation = entry.operations[index] ?: continue
+                        val valid = checkPending(operation.label, operation.isValid, index, entry.applied) ?: return removed
+                        if (!valid && entry.operations[index] === operation) {
+                            entry.remove(index)
+                            pendingCommands--
+                            removed = true
+                            stale++
+                            released++
+                        }
+                    }
+                    if (entry.remaining == 0) removed = true
+                } else {
+                    if (state == SchedulerState.CLOSED || state == SchedulerState.FAULTED) return removed
+                    @Suppress("UNCHECKED_CAST")
+                    val isValid = items[i] as () -> Boolean
+                    val valid = checkPending("command", isValid, 0, 0) ?: return removed
+                    if (!valid && queue.discardToken(token, positions[i], savedMod)) {
+                        pendingCommands--
+                        removed = true
+                        stale++
+                        released++
+                    }
+                }
+            }
+        } finally {
+            if (useScratch) items.fill(null, 0, count)
         }
-        if (pendingStateCount == 0 && pendingCommandCount == 0) cancelFrame()
+        return removed
+    }
+
+    private fun pruneGroupOrder() {
+        val activeFrameStates = frameStates
+        if (states.isEmpty() && (activeFrameStates == null || activeFrameStates.isEmpty())) {
+            nextStateGroups.clear()
+            frameGroups?.clear()
+            return
+        }
+        val liveGroups = spareGroupSet ?: linkedSetOf()
+        spareGroupSet = null
+        liveGroups.clear()
+        collectStateGroups(states, liveGroups)
+        if (activeFrameStates != null) collectStateGroups(activeFrameStates, liveGroups)
+        retainLiveGroups(nextStateGroups, liveGroups)
+        frameGroups?.let { retainLiveGroups(it, liveGroups) }
+        liveGroups.clear()
+        spareGroupSet = liveGroups
+    }
+
+    private fun collectStateGroups(table: StateTable, target: MutableSet<Any>) {
+        var cur = table.orderHead
+        while (cur >= 0) {
+            target.add(stateGroup(table.slots[cur]!!))
+            cur = table.nextOf(cur)
+        }
+    }
+
+    private fun retainLiveGroups(deque: ArrayDeque<Any>, liveGroups: Set<Any>) {
+        if (deque.isEmpty()) return
+        val surviving = spareGroupList ?: arrayListOf()
+        spareGroupList = null
+        surviving.clear()
+        for (group in deque) {
+            if (group in liveGroups) surviving.add(group)
+        }
+        deque.clear()
+        for (i in surviving.indices) deque.addLast(surviving[i])
+        surviving.clear()
+        spareGroupList = surviving
     }
 
     private fun checkPending(label: String, isValid: () -> Boolean, index: Int, appliedInBatch: Int): Boolean? = try {
@@ -881,22 +1592,6 @@ class UiScheduler(
         fault(label, index, appliedInBatch, "validation", error)
         if (error is Error) throw error
         null
-    }
-
-    /** Exactly-sized copy of the entries still queued (same cost as the former `toList()`). */
-    private fun liveSnapshot(queue: ArrayDeque<Any>): ArrayList<Any> {
-        val snapshot = ArrayList<Any>(queue.size)
-        for (entry in queue) if (entry is Batch || (entry as CommandEntry).queued) snapshot.add(entry)
-        return snapshot
-    }
-
-    /** One O(n) pass that physically drops released commands and emptied batches, keeping order. */
-    private fun compactCommands(queue: ArrayDeque<Any>) {
-        repeat(queue.size) {
-            val entry = queue.pollFirst()
-            val live = if (entry is Batch) entry.remaining > 0 else (entry as CommandEntry).queued
-            if (live) queue.addLast(entry)
-        }
     }
 
     override fun close() {
@@ -909,6 +1604,8 @@ class UiScheduler(
         }
     }
 
+    // Keep the `when` form: the compiler emits UiScheduler$WhenMappings for it, which is
+    // part of the published 1.0.0 API baseline.
     private fun rejectionForState(): RejectionReason? = when (state) {
         SchedulerState.ACTIVE -> null
         SchedulerState.PAUSED -> RejectionReason.PAUSED
@@ -918,29 +1615,39 @@ class UiScheduler(
 
     private fun reject(reason: RejectionReason): SubmitResult.Rejected {
         rejected++
-        return SubmitResult.Rejected(reason)
+        return SchedulerSupport.rejectedResult(reason)
+    }
+
+    private fun onFrameDelivered(budget: FrameBudget) {
+        assertOwner()
+        check(!requestingFrame) { "UiFrameDriver must not invoke a requested callback synchronously" }
+        if (frameIdentity == 0L || state != SchedulerState.ACTIVE) return
+        frameIdentity = 0L
+        pendingTicket = null
+        drain(budget)
     }
 
     private fun requestIfNeeded() {
         // pendingCommands rather than commands.isEmpty(): outside a drain they agree, except that a
         // discardInvalid sweep may still hold released entries awaiting compaction.
         if (state != SchedulerState.ACTIVE || draining || frameIdentity != 0L ||
-            (states.isEmpty() && pendingCommands == 0)) return
-        // A monotonically increasing serial avoids allocating an identity object per frame.
+            (states.isEmpty() && pendingCommands == 0)
+        ) return
         val identity = ++frameSequence
         frameIdentity = identity
         requestingFrame = true
         requested++
         try {
-            val ticket = checkNotNull(driver).requestFrame { budget ->
-                assertOwner()
-                check(!requestingFrame) { "UiFrameDriver must not invoke a requested callback synchronously" }
-                if (frameIdentity != identity || state != SchedulerState.ACTIVE) return@requestFrame
-                frameIdentity = 0L
-                pendingTicket = null
-                drain(budget)
+            val ticket = checkNotNull(driver).requestFrame(frameCallback)
+            if (frameIdentity == identity) {
+                pendingTicket = ticket
+            } else {
+                try {
+                    ticket.cancel()
+                } catch (error: Exception) {
+                    cancellationFailure = "${error.javaClass.name}: ${error.message}"
+                }
             }
-            if (frameIdentity == identity) pendingTicket = ticket else ticket.cancel()
         } catch (error: Throwable) {
             fault("frame-request", -1, 0, "driver", error)
             if (error is Error) throw error
@@ -951,14 +1658,19 @@ class UiScheduler(
 
     private fun drain(budget: FrameBudget) {
         check(!draining) { "Nested frame delivery is not supported" }
-        // Staged background work joins this frame instead of waiting for another dispatch.
-        mergeHandoff()
+        // Set draining BEFORE merging handoff so mergeHandoff never requests a ghost frame for
+        // work that is about to drain in this very frame.
         draining = true
+        try {
+            mergeHandoff(fromDispatch = false, requestFrame = false)
+        } catch (failure: Throwable) {
+            draining = false
+            throw failure
+        }
         drained++
-        if (commandSweeps > 0) compactCommands(commands)
+        if (commandSweeps > 0) commands.compact()
         frameStates = states
         frameCommands = commands
-        // A command-only frame has no snapshot to index; skip the state index entirely.
         val index = if (states.isEmpty()) null else indexStates(states)
         frameIndex = index
         val previousGroups = nextStateGroups
@@ -969,67 +1681,104 @@ class UiScheduler(
             orderedGroups(previousGroups, index)
         }
         frameGroups = ordered
-        val incomingStates = spareStates ?: linkedMapOf()
+        val incomingStates = spareStates ?: StateTable()
         spareStates = null
-        val incomingCommands = spareCommands ?: ArrayDeque()
+        val incomingCommands = spareCommands ?: CommandQueue()
         spareCommands = null
         states = incomingStates
         commands = incomingCommands
-        val started = nanoTime()
+        val started = currentNanos()
         // A real platform deadline caps the work budget by the time left before it, minus a tail
         // reserved for traversal/draw. An estimated or unknown deadline keeps the fixed budget.
-        val reservedTailNanos = 1_000_000L // traversal/draw tail; see docs/scheduling.md
+        val reservedTailNanos = 1_000_000L // traversal/draw tail; see docs/guides/scheduler.md
         val deadline = if (budget.estimated) null else budget.deadlineNanos
-        val workBudgetNanos = if (deadline == null) maxFrameWorkNanos
-        else (deadline - started - reservedTailNanos).coerceIn(0L, maxFrameWorkNanos)
+        val workBudgetNanos = if (deadline == null) {
+            maxFrameWorkNanos
+        } else {
+            val remaining = deadline - started
+            if (remaining <= reservedTailNanos) 0L
+            else minOf(remaining - reservedTailNanos, maxFrameWorkNanos)
+        }
         var operationCount = 0
         try {
-            while (state == SchedulerState.ACTIVE && operationCount < maxOperationsPerFrame) {
-                val now = nanoTime()
-                if (now - started >= workBudgetNanos) break
-                val stateWork = frameStates!!.isNotEmpty()
-                val commandWork = frameCommands!!.isNotEmpty()
-                if (!stateWork && !commandWork) break
-                val takeState = stateWork && (!commandWork || preferState)
-                preferState = !takeState
-                if (takeState) applyState() else applyCommand()
-                operationCount++
+            if (workBudgetNanos > 0L) {
+                while (state == SchedulerState.ACTIVE && operationCount < maxOperationsPerFrame) {
+                    val stateWork = frameStates!!.isNotEmpty()
+                    val commandWork = frameCommands!!.isNotEmpty()
+                    if (!stateWork && !commandWork) break
+                    val now = currentNanos()
+                    if (now - started >= workBudgetNanos) break
+                    val takeState = stateWork && (!commandWork || preferState)
+                    preferState = !takeState
+                    if (takeState) applyState() else applyCommand()
+                    operationCount++
+                }
             }
         } finally {
-            if (state == SchedulerState.ACTIVE || state == SchedulerState.PAUSED) {
+            var recycledStates = incomingStates
+            var recycledCommands = incomingCommands
+            val keepSpares = state == SchedulerState.ACTIVE || state == SchedulerState.PAUSED
+            if (keepSpares) {
                 val remainingStates = frameStates!!
-                incomingStates.forEach { (key, operation) ->
-                    if (remainingStates.put(key, operation) != null) {
-                        coalesced++
-                        released++
+                if (remainingStates.isEmpty() && stateSweeps == 0) {
+                    states = incomingStates
+                    recycledStates = remainingStates
+                } else {
+                    if (incomingStates.isNotEmpty()) {
+                        var cur = incomingStates.orderHead
+                        while (cur >= 0) {
+                            val next = incomingStates.nextOf(cur)
+                            val key = incomingStates.slots[cur]!!
+                            val valid = incomingStates.valids[cur]!!
+                            val action = incomingStates.actions[cur]
+                            val valueAction = incomingStates.valueActions[cur]
+                            val payload = incomingStates.payloads[cur]
+                            val id = incomingStates.entryIds[cur]
+                            if (remainingStates.putReplacing(key, valid, action, payload, valueAction, id)) {
+                                coalesced++
+                                released++
+                            }
+                            cur = next
+                        }
                     }
+                    states = remainingStates
                 }
-                states = remainingStates
-                // Reuse one scratch set across frames; orderedGroups consumes it, so it is
-                // cleared on the next frame before being filled again.
-                val remainingGroups = spareGroupSet ?: linkedSetOf()
-                spareGroupSet = null
-                remainingGroups.clear()
-                // Guard the iteration: keySet().iterator() allocates even when the map is empty.
-                if (states.isNotEmpty()) states.keys.mapTo(remainingGroups, ::stateGroup)
-                nextStateGroups = orderedGroups(frameGroups!!, remainingGroups)
-                spareGroupSet = remainingGroups
+                if (states.isEmpty()) {
+                    frameGroups!!.clear()
+                    nextStateGroups = frameGroups!!
+                } else {
+                    val remainingGroups = spareGroupSet ?: linkedSetOf()
+                    spareGroupSet = null
+                    remainingGroups.clear()
+                    collectStateGroups(states, remainingGroups)
+                    nextStateGroups = orderedGroups(frameGroups!!, remainingGroups)
+                    remainingGroups.clear()
+                    spareGroupSet = remainingGroups
+                }
                 val remainingCommands = frameCommands!!
-                remainingCommands.addAll(incomingCommands)
-                commands = remainingCommands
+                if (remainingCommands.isEmpty() && commandSweeps == 0) {
+                    commands = incomingCommands
+                    recycledCommands = remainingCommands
+                } else {
+                    if (incomingCommands.isNotEmpty()) remainingCommands.addAllFrom(incomingCommands)
+                    commands = remainingCommands
+                }
             } else {
-                states = frameStates ?: linkedMapOf()
-                commands = frameCommands ?: ArrayDeque()
+                states = frameStates ?: StateTable()
+                commands = frameCommands ?: CommandQueue()
             }
-            incomingStates.clear()
-            incomingCommands.clear()
-            spareStates = incomingStates
-            spareCommands = incomingCommands
+            recycledStates.clear()
+            recycledCommands.clearAll()
             if (index != null) {
-                // Drop object references; only the primitive capacities are retained.
-                index.slots.fill(null)
+                // Drop object references; only retain primitive buffers while ACTIVE/PAUSED.
+                index.slots.fill(null, 0, index.usedSlots)
+                index.usedSlots = 0
                 index.groups.clear()
-                spareIndex = index
+            }
+            if (keepSpares) {
+                spareStates = recycledStates
+                spareCommands = recycledCommands
+                if (index != null) spareIndex = index
             }
             frameStates = null
             frameCommands = null
@@ -1037,6 +1786,11 @@ class UiScheduler(
             frameIndex = null
             overlappingStates = 0
             draining = false
+            // If handoff leftovers stayed behind a previously full owner queue, pull them in now
+            // that this drain freed capacity, before deciding whether another frame is needed.
+            if (state == SchedulerState.ACTIVE && handoffHadLeftover) {
+                mergeHandoff(fromDispatch = false, requestFrame = false)
+            }
             requestIfNeeded()
         }
     }
@@ -1050,16 +1804,25 @@ class UiScheduler(
             val id = index.groups.groupId(group)
             if (id < 0) continue
             var head = index.groups.head[id]
-            while (head >= 0 && !queue.containsKey(index.slots[head]!!)) head = index.next[head]
+            while (head >= 0 && queue.slots[index.entryIndices[head]] == null) head = index.next[head]
             if (head < 0) continue
+            val entryIdx = index.entryIndices[head]
             val slot = index.slots[head]!!
+            val isValid = queue.valids[entryIdx]!!
+            val action = queue.actions[entryIdx]
+            val valueAction = queue.valueActions[entryIdx]
+            val payload = queue.payloads[entryIdx]
             index.groups.head[id] = index.next[head]
-            val entry = queue.remove(slot)!!
-            if (states.containsKey(slot)) overlappingStates--
+            queue.removeIndex(entryIdx)
+            if (overlappingStates > 0 && states.containsKey(slot)) overlappingStates--
             head = index.groups.head[id]
-            while (head >= 0 && !queue.containsKey(index.slots[head]!!)) head = index.next[head]
+            while (head >= 0 && queue.slots[index.entryIndices[head]] == null) head = index.next[head]
             if (head >= 0) groups.addLast(group)
-            apply("state", entry.isValid, entry.action, 0, 0)
+            if (valueAction != null) {
+                applyWithValue("state", isValid, payload, valueAction)
+            } else {
+                apply("state", isValid, action!!, 0, 0)
+            }
             return
         }
     }
@@ -1068,34 +1831,40 @@ class UiScheduler(
 
     /** Smallest power-of-two capacity that keeps the table below 75% load for [stateCapacity] groups. */
     private fun groupTableBound(): Int {
-        val required = (stateCapacity.toLong() + stateCapacity / 3 + 1).coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
+        val required = (stateCapacity.toLong() + (stateCapacity.toLong() / 3L) + 1L)
+            .coerceAtMost((1 shl 30).toLong()).toInt()
         var bound = 16
         while (bound < required && bound < (1 shl 30)) bound = bound shl 1
         return bound
     }
 
-    private fun indexStates(queue: Map<Any, StateEntry>): StateIndex {
+    private fun indexStates(queue: StateTable): StateIndex {
         val index = spareIndex ?: StateIndex(emptyArray(), IntArray(0), GroupTable(16, groupTableBound()))
         spareIndex = null
         val count = queue.size
         if (index.slots.size < count) {
             index.slots = arrayOfNulls(count)
             index.next = IntArray(count) { -1 }
+            index.entryIndices = IntArray(count)
         } else {
             index.next.fill(-1, 0, count)
-            if (index.slots.size > count) index.slots.fill(null, count, index.slots.size)
         }
         index.groups.clear()
         var slotIndex = 0
-        for (slot in queue.keys) {
+        var cur = queue.orderHead
+        while (cur >= 0) {
+            val slot = queue.slots[cur]!!
             index.slots[slotIndex] = slot
+            index.entryIndices[slotIndex] = cur
             val group = stateGroup(slot)
             val id = index.groups.groupIdOrInsert(group)
             if (index.groups.head[id] < 0) index.groups.head[id] = slotIndex
             else index.next[index.groups.tail[id]] = slotIndex
             index.groups.tail[id] = slotIndex
             slotIndex++
+            cur = queue.nextOf(cur)
         }
+        index.usedSlots = slotIndex
         return index
     }
 
@@ -1109,8 +1878,6 @@ class UiScheduler(
             for (id in 0 until groupCount) previous.addLast(index.groups.keyAt(id))
             return previous
         }
-        // Rebuild in place: keep the surviving groups in order, then append new groups. A
-        // reusable list avoids O(k*n) ArrayDeque.delete shifts when many groups drop at once.
         val marked = index.groups.mark
         val surviving = spareGroupList ?: arrayListOf()
         spareGroupList = null
@@ -1123,7 +1890,8 @@ class UiScheduler(
             }
         }
         previous.clear()
-        previous.addAll(surviving)
+        for (i in surviving.indices) previous.addLast(surviving[i])
+        surviving.clear()
         spareGroupList = surviving
         for (id in 0 until groupCount) {
             if (marked[id]) marked[id] = false else previous.addLast(index.groups.keyAt(id))
@@ -1133,8 +1901,7 @@ class UiScheduler(
 
     /**
      * Rebuilds [previous] in place and returns it. When [previous] is non-empty, [current] is
-     * consumed as scratch and left holding only the groups absent from [previous]; the
-     * [previous].isEmpty() early return does not consume it.
+     * consumed as scratch and left holding only the groups absent from [previous].
      */
     private fun orderedGroups(previous: ArrayDeque<Any>, current: MutableSet<Any>): ArrayDeque<Any> {
         if (current.isEmpty()) {
@@ -1145,7 +1912,6 @@ class UiScheduler(
             previous.addAll(current)
             return previous
         }
-        // Rebuild in place: keep the previous order for surviving groups, then append new ones.
         val surviving = spareGroupList ?: arrayListOf()
         spareGroupList = null
         surviving.clear()
@@ -1153,15 +1919,16 @@ class UiScheduler(
             if (current.remove(group)) surviving.add(group)
         }
         previous.clear()
-        previous.addAll(surviving)
-        previous.addAll(current)
+        for (i in surviving.indices) previous.addLast(surviving[i])
+        surviving.clear()
         spareGroupList = surviving
+        previous.addAll(current)
         return previous
     }
 
     private fun applyCommand() {
         val queue = frameCommands!!
-        val entry = queue.first
+        val entry = queue.peekFirstAction()!!
         if (entry is Batch) {
             while (entry.operations[entry.cursor] == null) entry.cursor++
             val index = entry.cursor++
@@ -1171,12 +1938,12 @@ class UiScheduler(
             if (entry.remaining == 0) queue.removeFirst()
             if (apply(operation.label, operation.isValid, operation.action, index, entry.applied)) entry.applied++
         } else {
-            val command = entry as? CommandEntry
-                ?: error("unexpected command entry: ${entry::class.java.name}")
+            val isValid = queue.peekFirstValid()!!
+            @Suppress("UNCHECKED_CAST")
+            val action = entry as () -> Unit
             queue.removeFirst()
-            command.queued = false
             pendingCommands--
-            apply("command", command.isValid, command.action, 0, 0)
+            apply("command", isValid, action, 0, 0)
         }
     }
 
@@ -1203,9 +1970,34 @@ class UiScheduler(
         }
     }
 
+    private fun applyWithValue(label: String, isValid: () -> Boolean, value: Any?, action: (Any?) -> Unit): Boolean {
+        var phase = "validation"
+        return try {
+            if (!isValid()) {
+                stale++
+                false
+            } else if (state != SchedulerState.ACTIVE) {
+                false
+            } else {
+                phase = "action"
+                action(value)
+                applied++
+                true
+            }
+        } catch (error: Throwable) {
+            fault(label, 0, 0, phase, error)
+            if (error is Error) throw error
+            false
+        } finally {
+            released++
+        }
+    }
+
     private fun fault(label: String, index: Int, appliedInBatch: Int, phase: String, error: Throwable) {
-        failure = SchedulerFailure(label, index, appliedInBatch, phase, error.javaClass.name, error.message)
-        if (state != SchedulerState.CLOSED) state = SchedulerState.FAULTED
+        if (state != SchedulerState.CLOSED) {
+            failure = SchedulerFailure(label, index, appliedInBatch, phase, error.javaClass.name, error.message)
+            state = SchedulerState.FAULTED
+        }
         try { cancelFrame() } finally { clearQueues() }
     }
 
@@ -1220,19 +2012,13 @@ class UiScheduler(
         }
     }
 
-    private fun releaseCommand(entry: Any) {
-        if (entry is Batch) entry.clear() else (entry as CommandEntry).queued = false
-    }
-
     private fun clearQueues() {
         released += states.size + (frameStates?.size ?: 0) + pendingCommands
         dropHandoff()
         states.clear()
-        commands.forEach(::releaseCommand)
-        commands.clear()
+        commands.clearAll()
         frameStates?.clear()
-        frameCommands?.forEach(::releaseCommand)
-        frameCommands?.clear()
+        frameCommands?.clearAll()
         frameGroups?.clear()
         frameIndex = null
         nextStateGroups.clear()
@@ -1240,13 +2026,16 @@ class UiScheduler(
         pendingCommands = 0
         spareStates?.clear()
         spareStates = null
-        spareCommands?.forEach(::releaseCommand)
-        spareCommands?.clear()
+        spareCommands?.clearAll()
         spareCommands = null
         spareIndex = null
         spareGroupSet?.clear()
         spareGroupSet = null
         spareGroupList?.clear()
         spareGroupList = null
+        scratchStateSlots = emptyArray()
+        scratchCmdItems = emptyArray()
+        scratchCmdTokens = LongArray(0)
+        scratchCmdPositions = IntArray(0)
     }
 }

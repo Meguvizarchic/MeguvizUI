@@ -92,6 +92,11 @@ class RecyclerInstrumentation : Instrumentation() {
                 adapter.onViewRecycled(holder)
                 check(!second())
                 adapter.onBindViewHolder(holder, 0, mutableListOf())
+                val failedRecycleToken = adapter.lastToken
+                val cleanupsBeforeFailedRecycle = adapter.cleanups
+                check(!adapter.onFailedToRecycleView(holder))
+                check(!failedRecycleToken() && adapter.cleanups == cleanupsBeforeFailedRecycle + 1)
+                adapter.onBindViewHolder(holder, 0, mutableListOf())
                 check(runCatching { adapter.close() }.isFailure)
             }
             main { adapter.submitList(listOf(Item(1, "after move"), Item(2, "moved"))) }

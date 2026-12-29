@@ -66,11 +66,40 @@ def main() -> int:
         pom = ET.parse(pom_paths[0]).getroot()
         ns = {"m": "http://maven.apache.org/POM/4.0.0"}
         for dependency in pom.findall("m:dependencies/m:dependency", ns):
+            if dependency.findtext("m:scope", namespaces=ns) == "test" or dependency.findtext("m:optional", namespaces=ns) == "true":
+                continue
             values = [dependency.findtext(f"m:{field}", namespaces=ns) for field in ("groupId", "artifactId", "version")]
+            if not all(values):
+                continue
             dependency_jar = jar(*values)
             if dependency_jar not in compiler_jars:
                 compiler_jars.append(dependency_jar)
-        compiler_jars.append(jar("org.jetbrains", "annotations", "13.0"))
+
+        def resolve_annotations_jar() -> Path:
+            for existing in compiler_jars:
+                if existing.name.startswith("annotations-") and existing.parent.parent.parent.name == "annotations":
+                    return existing
+            stdlib_poms = list(stdlib.parent.glob("*.pom")) or sorted((cache / "org.jetbrains.kotlin/kotlin-stdlib" / kotlin).glob("*/*.pom"))
+            for stdlib_pom_path in stdlib_poms:
+                stdlib_pom = ET.parse(stdlib_pom_path).getroot()
+                for dep in stdlib_pom.findall("m:dependencies/m:dependency", ns):
+                    if dep.findtext("m:groupId", namespaces=ns) == "org.jetbrains" and dep.findtext("m:artifactId", namespaces=ns) == "annotations":
+                        ann_version = dep.findtext("m:version", namespaces=ns)
+                        if ann_version and "${" not in ann_version:
+                            return jar("org.jetbrains", "annotations", ann_version)
+            ann_root = cache / "org.jetbrains" / "annotations"
+            if ann_root.is_dir():
+                def ver_key(path: Path) -> tuple[int, ...]:
+                    return tuple(int(part) for part in re.findall(r"\d+", path.name))
+                for ver_dir in sorted((p for p in ann_root.iterdir() if p.is_dir()), key=ver_key, reverse=True):
+                    matches = sorted(ver_dir.glob(f"*/annotations-{ver_dir.name}.jar"))
+                    if len(matches) == 1:
+                        return matches[0]
+            raise RuntimeError("Expected cached org.jetbrains:annotations jar from kotlin-stdlib POM or Gradle cache")
+
+        annotations_jar = resolve_annotations_jar()
+        if annotations_jar not in compiler_jars:
+            compiler_jars.append(annotations_jar)
 
         android_jar = args.android_jar
         if android_jar is None:

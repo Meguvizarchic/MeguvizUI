@@ -22,11 +22,9 @@ class AndroidFrameDriver(
     identity: Any,
 ) : UiFrameDriver, AutoCloseable {
     override val owner: String = "meguviz-android.runtime"
-    private class Request(var callback: ((FrameBudget) -> Unit)?, var generation: Long = 0)
-    private val request = Request(null)
-    private var requestGeneration = 0L
-    private var pending: Request? = null
+    private val slot = FrameRequestSlot(dispatcher, owner)
     private var channel: FrameScheduler.FrameChannel? = null
+    private val cancelUpstream = Runnable { channel?.cancelPending() }
     private var closeAction: (() -> Unit)? = null
     var isClosed: Boolean = false
         private set
@@ -34,10 +32,6 @@ class AndroidFrameDriver(
     private var frameSequence = 0L
     private var frameDelivered = false
     val lastFrameSequence: Long? get() = if (frameDelivered) frameSequence else null
-    // Invariant: source == "$owner:$upstreamSource". The upstream label rarely changes, so the
-    // joined string is rebuilt only when it does instead of once per frame.
-    private var upstreamSource: String? = "unknown"
-    private var source = "$owner:unknown"
 
     init {
         dispatcher.checkOwner()
@@ -56,56 +50,34 @@ class AndroidFrameDriver(
     override fun requestFrame(callback: (FrameBudget) -> Unit): FrameTicket {
         dispatcher.checkOwner()
         check(!isClosed) { "Android frame channel closed" }
-        check(pending == null) { "A UI session may have only one pending frame request" }
-        // One reusable request slot: a session never has two pending requests, and the
-        // generation keeps a stale ticket from clearing its replacement.
-        val generation = ++requestGeneration
-        request.callback = callback
-        request.generation = generation
-        pending = request
-        try { checkNotNull(channel).requestFrame() }
-        catch (failure: Throwable) {
-            if (pending === request) pending = null
-            request.callback = null
+        check(!slot.hasPending()) { "A UI session may have only one pending frame request" }
+        val generation = slot.beginRequest(callback)
+        try {
+            checkNotNull(channel).requestFrame()
+        } catch (failure: Throwable) {
+            slot.rollbackRequest(generation)
             throw failure
         }
-        return FrameTicket {
-            dispatcher.checkOwner()
-            if (request.generation == generation && pending === request) {
-                request.callback = null
-                pending = null
-                channel?.cancelPending()
-            }
-        }
+        return slot.createTicket(generation, cancelUpstream)
     }
 
     private fun deliver(tick: FrameTick): Int {
         dispatcher.checkOwner()
-        val request = pending ?: return 0
-        pending = null
-        val callback = request.callback
-        request.callback = null
-        if (isClosed || callback == null) return 0
+        if (isClosed) {
+            slot.clear()
+            return 0
+        }
+        val callback = slot.takePending() ?: return 0
         frameSequence = tick.sequence()
         frameDelivered = true
         // One upstream work unit is one bounded UI drain, not an unbounded second mailbox.
-        callback(tick.toUiBudget(sourceOf(tick)))
+        callback.invoke(tick.toUiBudget(slot.sourceOf(tick)))
         return 1
-    }
-
-    private fun sourceOf(tick: FrameTick): String {
-        val upstream = tick.budgetSource()
-        if (upstream != upstreamSource) {
-            source = "$owner:$upstream"
-            upstreamSource = upstream
-        }
-        return source
     }
 
     private fun closedByUpstream() {
         isClosed = true
-        pending?.callback = null
-        pending = null
+        slot.clear()
         channel = null
         val action = closeAction
         closeAction = null
@@ -115,8 +87,7 @@ class AndroidFrameDriver(
     override fun close() {
         dispatcher.checkOwner()
         if (isClosed) return
-        pending?.callback = null
-        pending = null
+        slot.clear()
         val registered = channel
         channel = null
         try { registered?.close() }

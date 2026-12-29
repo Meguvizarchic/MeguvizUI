@@ -1,3 +1,11 @@
+// Copyright (c) 2026 jichuo1
+// SPDX-License-Identifier: LicenseRef-AGPLNC-3.0-Strict
+//
+// Licensed under the AGPL-3.0 + NO CLAUDE Strict License (AGPLNC-3.0-Strict).
+// Access, use, training, evaluation, or feeding of this work by or into
+// Anthropic, PBC or any Claude model/service is strictly prohibited under
+// Part I of LICENSE. Part I controls absolutely over Part II.
+
 plugins {
     alias(libs.plugins.android.library)
     `maven-publish`
@@ -42,24 +50,51 @@ if (runtimeCandidate.isPresent) afterEvaluate {
     val drawableCandidate = providers.gradleProperty("drawableCandidateJar")
     if (drawableCandidate.isPresent) {
         val drawable = rootProject.file(drawableCandidate.get())
+        val drawableBridge = providers.gradleProperty("drawableBridgeClasses").orNull?.let { rootProject.file(it) }
         val compileJointProbe = tasks.register<JavaCompile>("compileJointPipelineProbe") {
             dependsOn(candidateTests)
             source(rootProject.file("scripts/performance/JointPipelineProbe.java"))
-            classpath = files(candidate, drawable, regularTests.map { it.classpath })
+            classpath = if (drawableBridge != null) {
+                files(candidate, drawable, drawableBridge, regularTests.map { it.classpath })
+            } else {
+                files(candidate, drawable, regularTests.map { it.classpath })
+            }
             destinationDirectory.set(layout.buildDirectory.dir("joint-probe/classes"))
             sourceCompatibility = "17"
             targetCompatibility = "17"
-            doFirst { check(drawable.isFile && drawable.extension == "jar") { "drawableCandidateJar must name the core candidate jar" } }
+            options.compilerArgs.addAll(listOf("-Xlint:all,-options", "-Werror"))
+            doFirst {
+                check(drawable.isFile && drawable.extension == "jar") { "drawableCandidateJar must name the core candidate jar" }
+                if (drawableBridge != null) {
+                    check(drawableBridge.isFile && drawableBridge.extension == "jar") {
+                        "drawableBridgeClasses must name an extracted classes.jar"
+                    }
+                }
+            }
         }
         tasks.register<JavaExec>("jointPipelineProbe") {
             group = "verification"
-            description = "Opt-in host contract for Drawable preparation, UI coalescing and one Android frame source."
+            description = "Opt-in host contract and steady-state allocation probe for Drawable preparation, UI coalescing, optional Drawable-Android bridge gating, and one Android frame source."
             dependsOn(compileJointProbe)
-            classpath = files(compileJointProbe.flatMap { it.destinationDirectory }, candidate, drawable,
-                regularTests.map { it.classpath })
+            classpath = if (drawableBridge != null) {
+                files(compileJointProbe.flatMap { it.destinationDirectory }, candidate, drawable, drawableBridge,
+                    regularTests.map { it.classpath })
+            } else {
+                files(compileJointProbe.flatMap { it.destinationDirectory }, candidate, drawable,
+                    regularTests.map { it.classpath })
+            }
             mainClass.set("JointPipelineProbe")
             systemProperty("meguviz.runtime.candidate.uri", candidate.toURI().toURL().toExternalForm())
             systemProperty("meguviz.drawable.candidate.uri", drawable.toURI().toURL().toExternalForm())
+            systemProperty("meguviz.ui.root.uri", rootProject.projectDir.toURI().toURL().toExternalForm())
+            if (drawableBridge != null) {
+                systemProperty("meguviz.drawable.bridge.uri", drawableBridge.toURI().toURL().toExternalForm())
+            }
+            providers.gradleProperty("jointProbeWarmup").orNull?.let { systemProperty("meguviz.joint.warmup", it) }
+            providers.gradleProperty("jointProbeRounds").orNull?.let { systemProperty("meguviz.joint.rounds", it) }
+            providers.gradleProperty("jointProbeMaxBytesPerFrame").orNull?.let {
+                systemProperty("meguviz.joint.maxBytesPerFrame", it)
+            }
         }
     }
 }

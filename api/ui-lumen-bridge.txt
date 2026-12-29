@@ -13,11 +13,55 @@ public final class io.github.jichuo1.meguviz.ui.lumen.LumenUiBridge implements j
   public static io.github.jichuo1.meguviz.ui.lumen.SurfaceRegistration bind$default(io.github.jichuo1.meguviz.ui.lumen.LumenUiBridge, io.github.jichuo1.meguviz.ui.ViewRef, com.lumen.coacervation.engine.host.LumenSurfaceOptions, android.view.View, int, java.lang.Object);
     descriptor: (Lio/github/jichuo1/meguviz/ui/lumen/LumenUiBridge;Lio/github/jichuo1/meguviz/ui/ViewRef;Lcom/lumen/coacervation/engine/host/LumenSurfaceOptions;Landroid/view/View;ILjava/lang/Object;)Lio/github/jichuo1/meguviz/ui/lumen/SurfaceRegistration;
 
+  public final <V extends android.view.View> io.github.jichuo1.meguviz.ui.lumen.SurfaceRegistration bind(io.github.jichuo1.meguviz.ui.ViewRef<V>, com.lumen.coacervation.engine.host.LumenSurfaceOptions, android.view.View, com.lumen.coacervation.engine.host.LumenSurfaceEnhancements);
+    descriptor: (Lio/github/jichuo1/meguviz/ui/ViewRef;Lcom/lumen/coacervation/engine/host/LumenSurfaceOptions;Landroid/view/View;Lcom/lumen/coacervation/engine/host/LumenSurfaceEnhancements;)Lio/github/jichuo1/meguviz/ui/lumen/SurfaceRegistration;
+
+  public final <V extends android.view.View> io.github.jichuo1.meguviz.ui.lumen.SurfaceRegistration bindSource(io.github.jichuo1.meguviz.ui.ViewRef<V>, com.lumen.coacervation.engine.host.LumenSurfaceOptions, com.lumen.coacervation.engine.host.LumenContentSource);
+    descriptor: (Lio/github/jichuo1/meguviz/ui/ViewRef;Lcom/lumen/coacervation/engine/host/LumenSurfaceOptions;Lcom/lumen/coacervation/engine/host/LumenContentSource;)Lio/github/jichuo1/meguviz/ui/lumen/SurfaceRegistration;
+
+  public final <V extends android.view.View> io.github.jichuo1.meguviz.ui.lumen.SurfaceRegistration bindSource(io.github.jichuo1.meguviz.ui.ViewRef<V>, com.lumen.coacervation.engine.host.LumenSurfaceOptions, com.lumen.coacervation.engine.host.LumenContentSource, com.lumen.coacervation.engine.host.LumenSurfaceEnhancements);
+    descriptor: (Lio/github/jichuo1/meguviz/ui/ViewRef;Lcom/lumen/coacervation/engine/host/LumenSurfaceOptions;Lcom/lumen/coacervation/engine/host/LumenContentSource;Lcom/lumen/coacervation/engine/host/LumenSurfaceEnhancements;)Lio/github/jichuo1/meguviz/ui/lumen/SurfaceRegistration;
+
+  public final <V extends android.view.View> io.github.jichuo1.meguviz.ui.lumen.PrismRegistration bindPrism(io.github.jichuo1.meguviz.ui.ViewRef<V>, com.lumen.coacervation.engine.model.LumenPalette, com.lumen.coacervation.engine.host.LumenPrismOptions, android.view.View);
+    descriptor: (Lio/github/jichuo1/meguviz/ui/ViewRef;Lcom/lumen/coacervation/engine/model/LumenPalette;Lcom/lumen/coacervation/engine/host/LumenPrismOptions;Landroid/view/View;)Lio/github/jichuo1/meguviz/ui/lumen/PrismRegistration;
+
+  public static io.github.jichuo1.meguviz.ui.lumen.PrismRegistration bindPrism$default(io.github.jichuo1.meguviz.ui.lumen.LumenUiBridge, io.github.jichuo1.meguviz.ui.ViewRef, com.lumen.coacervation.engine.model.LumenPalette, com.lumen.coacervation.engine.host.LumenPrismOptions, android.view.View, int, java.lang.Object);
+    descriptor: (Lio/github/jichuo1/meguviz/ui/lumen/LumenUiBridge;Lio/github/jichuo1/meguviz/ui/ViewRef;Lcom/lumen/coacervation/engine/model/LumenPalette;Lcom/lumen/coacervation/engine/host/LumenPrismOptions;Landroid/view/View;ILjava/lang/Object;)Lio/github/jichuo1/meguviz/ui/lumen/PrismRegistration;
+
   public final void pause();
     descriptor: ()V
 
   public final void resume();
     descriptor: ()V
+
+  public void close();
+    descriptor: ()V
+}
+
+public final class io.github.jichuo1.meguviz.ui.lumen.PrismRegistration implements java.lang.AutoCloseable {
+  public io.github.jichuo1.meguviz.ui.lumen.PrismRegistration(io.github.jichuo1.meguviz.ui.UiSession, com.lumen.coacervation.engine.host.LumenPrismGlass, java.lang.AutoCloseable, kotlin.jvm.functions.Function1<? super io.github.jichuo1.meguviz.ui.lumen.PrismRegistration, kotlin.Unit>);
+    descriptor: (Lio/github/jichuo1/meguviz/ui/UiSession;Lcom/lumen/coacervation/engine/host/LumenPrismGlass;Ljava/lang/AutoCloseable;Lkotlin/jvm/functions/Function1;)V
+
+  public final boolean isClosed();
+    descriptor: ()Z
+
+  public final void update(com.lumen.coacervation.engine.host.LumenPrismOptions);
+    descriptor: (Lcom/lumen/coacervation/engine/host/LumenPrismOptions;)V
+
+  public final void updatePalette(com.lumen.coacervation.engine.model.LumenPalette);
+    descriptor: (Lcom/lumen/coacervation/engine/model/LumenPalette;)V
+
+  public final void notifyPositionChanged();
+    descriptor: ()V
+
+  public final void setMaterialOpacity(float);
+    descriptor: (F)V
+
+  public final void setMaterialOpacity(float, com.lumen.coacervation.engine.host.LumenMaterialLegibility);
+    descriptor: (FLcom/lumen/coacervation/engine/host/LumenMaterialLegibility;)V
+
+  public final com.lumen.coacervation.engine.host.LumenPrismDiagnostics diagnostics();
+    descriptor: ()Lcom/lumen/coacervation/engine/host/LumenPrismDiagnostics;
 
   public void close();
     descriptor: ()V
@@ -29,6 +73,15 @@ public final class io.github.jichuo1.meguviz.ui.lumen.SurfaceRegistration implem
 
   public final void update(com.lumen.coacervation.engine.host.LumenSurfaceOptions);
     descriptor: (Lcom/lumen/coacervation/engine/host/LumenSurfaceOptions;)V
+
+  public final void updateEnhancements(com.lumen.coacervation.engine.host.LumenSurfaceEnhancements);
+    descriptor: (Lcom/lumen/coacervation/engine/host/LumenSurfaceEnhancements;)V
+
+  public final void setQualityPressure(float);
+    descriptor: (F)V
+
+  public final void notifyPositionChanged();
+    descriptor: ()V
 
   public void close();
     descriptor: ()V

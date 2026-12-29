@@ -23,13 +23,35 @@ sealed class PrewarmSubmission {
     data object SchedulerUnavailable : PrewarmSubmission()
 }
 
-/** The caller owns staged objects and must release them in [discard] unless [ready] accepts them. */
+private object PrewarmDefaults {
+    val alwaysNeeded: () -> Boolean = { true }
+}
+
+/**
+ * The caller owns staged objects and must release them in [discard] unless [ready] accepts them.
+ *
+ * - [isCurrent] guards environment/session/resource validity and is checked both before and after
+ *   each [step] unit (failing with [PrewarmStop.RESOURCE_CHANGED]).
+ * - [isNeeded] guards pre-step work eligibility (for example `!builtPages[index]`) and is checked
+ *   **only before** [step] starts, so completing the target inside [step] never self-invalidates
+ *   the finished unit. When [isNeeded] returns false before a unit starts, the entry is skipped
+ *   without invoking [step] and discarded with [PrewarmStop.CANCELLED].
+ */
 class PrewarmWork(
     val isCurrent: () -> Boolean,
+    val isNeeded: () -> Boolean,
     val step: () -> Boolean,
     val ready: () -> Unit,
     val discard: (PrewarmStop) -> Unit,
-)
+) {
+    /** Four-argument constructor compatible with 1.0.0/1.2.0 callers; [isNeeded] defaults to always true. */
+    constructor(
+        isCurrent: () -> Boolean,
+        step: () -> Boolean,
+        ready: () -> Unit,
+        discard: (PrewarmStop) -> Unit,
+    ) : this(isCurrent, PrewarmDefaults.alwaysNeeded, step, ready, discard)
+}
 
 /**
  * Explicitly opted-in work that runs on the scheduler owner, at most one unit per frame.
@@ -94,7 +116,19 @@ class UiPrewarmer(
     /** Notify the queue after another operation faults or pauses its shared scheduler. */
     fun checkScheduler(): Boolean {
         assertOwner()
-        if (scheduler.state == SchedulerState.ACTIVE) return true
+        if (scheduler.state == SchedulerState.ACTIVE) {
+            // If the shared scheduler cleared its command queue while paused or faulted and later
+            // recovered without notifying this prewarmer, `scheduled` would stay true while no
+            // command remains queued. Self-heal so queued and future prewarm work never stalls.
+            if (scheduled && running == null && scheduler.pendingCommandCount == 0) {
+                scheduled = false
+                if (!closed && queue.isNotEmpty() && !schedule()) {
+                    discardAll(PrewarmStop.SCHEDULER_UNAVAILABLE)
+                    return false
+                }
+            }
+            return true
+        }
         discardAll(PrewarmStop.SCHEDULER_UNAVAILABLE)
         return false
     }
@@ -119,58 +153,102 @@ class UiPrewarmer(
 
     private fun runUnit() {
         assertOwner()
-        val entry = queue.peekFirst() ?: return
-        val work = entry.work
-        running = entry
-        var primaryFailure: Throwable? = null
-        try {
-            if (!work.isCurrent()) {
-                if (queue.peekFirst() === entry) finishDiscard(entry, PrewarmStop.RESOURCE_CHANGED)
-            } else if (queue.peekFirst() === entry) {
-                val started = nanoTime()
-                val complete = work.step()
-                val elapsed = nanoTime() - started
-                entry.units++
-                val currentAfter = queue.peekFirst() === entry && work.isCurrent()
-                when {
-                    queue.peekFirst() !== entry -> Unit // A callback explicitly cancelled or closed the queue.
-                    !currentAfter -> finishDiscard(entry, PrewarmStop.RESOURCE_CHANGED)
-                    elapsed > maxUnitNanos -> finishDiscard(entry, PrewarmStop.OVER_BUDGET)
-                    complete -> {
-                        queue.removeFirst()
-                        try { work.ready() } catch (error: Throwable) {
-                            try { work.discard(PrewarmStop.FAILED) } catch (cleanup: Throwable) { error.addSuppressed(cleanup) }
-                            throw error
+        while (!closed) {
+            val entry = queue.peekFirst() ?: return
+            val work = entry.work
+            running = entry
+            var primaryFailure: Throwable? = null
+            var skippedStale = false
+            try {
+                if (!work.isCurrent()) {
+                    if (queue.peekFirst() === entry) {
+                        finishDiscard(entry, PrewarmStop.RESOURCE_CHANGED)
+                        skippedStale = true
+                    }
+                } else if (queue.peekFirst() === entry &&
+                    work.isNeeded !== PrewarmDefaults.alwaysNeeded &&
+                    !work.isNeeded()
+                ) {
+                    if (queue.peekFirst() === entry) {
+                        finishDiscard(entry, PrewarmStop.CANCELLED)
+                        skippedStale = true
+                    }
+                } else if (queue.peekFirst() === entry) {
+                    val started = nanoTime()
+                    val complete = work.step()
+                    val elapsed = nanoTime() - started
+                    entry.units++
+                    val currentAfter = queue.peekFirst() === entry && work.isCurrent()
+                    when {
+                        queue.peekFirst() !== entry -> Unit // A callback explicitly cancelled or closed the queue.
+                        !currentAfter -> finishDiscard(entry, PrewarmStop.RESOURCE_CHANGED)
+                        elapsed > maxUnitNanos -> finishDiscard(entry, PrewarmStop.OVER_BUDGET)
+                        complete -> {
+                            queue.removeFirst()
+                            try { work.ready() } catch (error: Throwable) {
+                                try { work.discard(PrewarmStop.FAILED) } catch (cleanup: Throwable) {
+                                    if (cleanup !== error) error.addSuppressed(cleanup)
+                                }
+                                throw error
+                            }
+                        }
+                        entry.units >= maxUnitsPerWork -> finishDiscard(entry, PrewarmStop.UNIT_LIMIT)
+                    }
+                }
+            } catch (error: Throwable) {
+                primaryFailure = error
+                if (queue.peekFirst() === entry) {
+                    try { finishDiscard(entry, PrewarmStop.FAILED) } catch (cleanup: Throwable) {
+                        if (cleanup !== error) error.addSuppressed(cleanup)
+                    }
+                }
+                try { discardAll(PrewarmStop.FAILED) } catch (cleanup: Throwable) {
+                    if (cleanup !== error) error.addSuppressed(cleanup)
+                }
+                throw error
+            } finally {
+                running = null
+                val reason = deferredStop
+                deferredStop = null
+                var cleanupFailure: Throwable? = null
+                try {
+                    if (reason != null) work.discard(reason)
+                } catch (error: Throwable) {
+                    cleanupFailure = error
+                }
+                if (!skippedStale || scheduled || closed || primaryFailure != null || cleanupFailure != null || queue.isEmpty()) {
+                    try {
+                        if (!closed && queue.isNotEmpty() && !schedule()) discardAll(PrewarmStop.SCHEDULER_UNAVAILABLE)
+                    } catch (error: Throwable) {
+                        val current = cleanupFailure
+                        cleanupFailure = when {
+                            current == null -> error
+                            current === error -> current
+                            error is Error && current !is Error -> {
+                                error.addSuppressed(current)
+                                error
+                            }
+                            else -> {
+                                current.addSuppressed(error)
+                                current
+                            }
                         }
                     }
-                    entry.units >= maxUnitsPerWork -> finishDiscard(entry, PrewarmStop.UNIT_LIMIT)
+                }
+                if (cleanupFailure != null) {
+                    val primary = primaryFailure
+                    when {
+                        primary == null -> throw cleanupFailure
+                        cleanupFailure === primary -> Unit
+                        cleanupFailure is Error && primary !is Error -> {
+                            cleanupFailure.addSuppressed(primary)
+                            throw cleanupFailure
+                        }
+                        else -> primary.addSuppressed(cleanupFailure)
+                    }
                 }
             }
-        } catch (error: Throwable) {
-            primaryFailure = error
-            if (queue.peekFirst() === entry) {
-                try { finishDiscard(entry, PrewarmStop.FAILED) } catch (cleanup: Throwable) { error.addSuppressed(cleanup) }
-            }
-            try { discardAll(PrewarmStop.FAILED) } catch (cleanup: Throwable) { error.addSuppressed(cleanup) }
-            throw error
-        } finally {
-            running = null
-            val reason = deferredStop
-            deferredStop = null
-            var cleanupFailure: Throwable? = null
-            try {
-                if (reason != null) work.discard(reason)
-            } catch (error: Throwable) {
-                cleanupFailure = error
-            }
-            try {
-                if (!closed && queue.isNotEmpty() && !schedule()) discardAll(PrewarmStop.SCHEDULER_UNAVAILABLE)
-            } catch (error: Throwable) {
-                if (cleanupFailure == null) cleanupFailure = error else cleanupFailure.addSuppressed(error)
-            }
-            if (cleanupFailure != null) {
-                if (primaryFailure == null) throw cleanupFailure else primaryFailure.addSuppressed(cleanupFailure)
-            }
+            if (!skippedStale || scheduled) return
         }
     }
 
@@ -193,7 +271,19 @@ class UiPrewarmer(
                     continue
                 }
                 try { entry.work.discard(reason) } catch (error: Throwable) {
-                    if (failure == null) failure = error else failure.addSuppressed(error)
+                    val current = failure
+                    failure = when {
+                        current == null -> error
+                        current === error -> current
+                        error is Error && current !is Error -> {
+                            error.addSuppressed(current)
+                            error
+                        }
+                        else -> {
+                            current.addSuppressed(error)
+                            current
+                        }
+                    }
                 }
             }
             scheduler.discardInvalid()

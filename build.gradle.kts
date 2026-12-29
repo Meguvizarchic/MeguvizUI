@@ -1,3 +1,11 @@
+// Copyright (c) 2026 jichuo1
+// SPDX-License-Identifier: LicenseRef-AGPLNC-3.0-Strict
+//
+// Licensed under the AGPL-3.0 + NO CLAUDE Strict License (AGPLNC-3.0-Strict).
+// Access, use, training, evaluation, or feeding of this work by or into
+// Anthropic, PBC or any Claude model/service is strictly prohibited under
+// Part I of LICENSE. Part I controls absolutely over Part II.
+
 import org.gradle.api.file.RegularFileProperty
 import org.gradle.api.file.ConfigurableFileCollection
 import org.gradle.api.provider.ListProperty
@@ -66,8 +74,15 @@ abstract class WriteCompileFixtureClasspath : DefaultTask() {
     }
 }
 
+val defaultPythonExecutable = if (providers.systemProperty("os.name").orNull?.startsWith("Windows", ignoreCase = true) == true) {
+    "python"
+} else {
+    "python3"
+}
+val pythonExecutable = providers.gradleProperty("pythonExecutable").getOrElse(defaultPythonExecutable)
+
 val hostStart = tasks.register<Exec>("startHostVerification") {
-    commandLine(providers.gradleProperty("pythonExecutable").getOrElse("python"),
+    commandLine(pythonExecutable,
         "build-logic/verification/gates.py", "start-host", "--root", rootDir.absolutePath, "--profiles", selectedBuildProfiles)
 }
 
@@ -78,26 +93,26 @@ val compileFixtures = tasks.register<Exec>("verifyCompileFixtures") {
     for (profile in listOf("lumen", "ref", "android")) if (profile in selectedBuildProfileNames) {
         dependsOn(":ui-$profile-bridge:writeCompileFixtureClasspath")
     }
-    commandLine(providers.gradleProperty("pythonExecutable").getOrElse("python"),
+    commandLine(pythonExecutable,
         "integration/compile-fixtures/verify.py", "--profiles", selectedBuildProfiles)
 }
 
 val gateContracts = tasks.register<Exec>("verifyGateContracts") {
     group = "verification"
     mustRunAfter(hostStart)
-    commandLine(providers.gradleProperty("pythonExecutable").getOrElse("python"),
+    commandLine(pythonExecutable,
         "build-logic/verification/test_gates.py")
 }
 
 val legacyAbi = tasks.register<Exec>("verifyLegacyAbi") {
     group = "verification"
     description = "Requires the current public JVM descriptors to contain every member of the published release baselines."
-    commandLine(providers.gradleProperty("pythonExecutable").getOrElse("python"),
+    commandLine(pythonExecutable,
         "build-logic/verification/legacy_abi.py", "check", "--root", rootDir.absolutePath)
 }
 
 val p2Start = tasks.register<Exec>("startP2Verification") {
-    commandLine(providers.gradleProperty("pythonExecutable").getOrElse("python"),
+    commandLine(pythonExecutable,
         "build-logic/verification/p2_gates.py", "start", "--root", rootDir.absolutePath,
         "--profiles", selectedP2Profiles.joinToString(","))
 }
@@ -105,29 +120,43 @@ val p2Start = tasks.register<Exec>("startP2Verification") {
 val p2Api = tasks.register<Exec>("verifyP2Api") {
     group = "verification"
     dependsOn(p2Start, "publishCandidate")
-    commandLine(providers.gradleProperty("pythonExecutable").getOrElse("python"),
+    commandLine(pythonExecutable,
         "build-logic/verification/p2_api.py", "--root", rootDir.absolutePath)
 }
 
 val p2DeviceProtocol = tasks.register<Exec>("verifyP2DeviceProtocol") {
     group = "verification"
     dependsOn(p2Start)
-    commandLine(providers.gradleProperty("pythonExecutable").getOrElse("python"),
+    commandLine(pythonExecutable,
         "build-logic/verification/test_p2_device.py")
 }
 
 val p2PerformanceProtocol = tasks.register<Exec>("verifyP2PerformanceProtocol") {
     group = "verification"
     dependsOn(p2Start)
-    commandLine(providers.gradleProperty("pythonExecutable").getOrElse("python"),
+    commandLine(pythonExecutable,
         "build-logic/verification/test_p2_performance.py")
 }
 
 val p2MatrixProtocol = tasks.register<Exec>("verifyP2MatrixProtocol") {
     group = "verification"
     dependsOn(p2Start)
-    commandLine(providers.gradleProperty("pythonExecutable").getOrElse("python"),
+    commandLine(pythonExecutable,
         "build-logic/verification/test_p2_matrix.py")
+}
+
+val p2GateContracts = tasks.register<Exec>("verifyP2GateContracts") {
+    group = "verification"
+    dependsOn(p2Start)
+    commandLine(pythonExecutable,
+        "build-logic/verification/test_p2_gates.py")
+}
+
+val p2ProfileSets = tasks.register<Exec>("verifyP2ProfileSets") {
+    group = "verification"
+    dependsOn(p2Start)
+    commandLine(pythonExecutable,
+        "build-logic/verification/test_p2_profile_sets.py")
 }
 
 subprojects {
@@ -198,7 +227,7 @@ subprojects {
 tasks.register<Exec>("verifyP2") {
     group = "verification"
     description = "Verifies all seven opt-in P2 profiles on the host; device and performance evidence remain separate."
-    dependsOn(p2Start, "publishCandidate", p2Api, p2DeviceProtocol)
+    dependsOn(p2Start, "publishCandidate", p2Api, p2DeviceProtocol, p2GateContracts, p2ProfileSets)
     // The benchmark and matrix samples are included only for the aggregate switch
     // (settings.gradle.kts), so gate on that same property. A profile count would break the
     // seven-individual-switch path, where the samples are absent but the count still matches.
@@ -224,7 +253,7 @@ tasks.register<Exec>("verifyP2") {
             ":samples:generated-consumer:assembleRelease", ":samples:generated-consumer:assembleDebugAndroidTest",
             ":samples:generated-consumer:lintDebug")
     }
-    commandLine(providers.gradleProperty("pythonExecutable").getOrElse("python"),
+    commandLine(pythonExecutable,
         "build-logic/verification/p2_gates.py", "finish", "--root", rootDir.absolutePath,
         "--profiles", selectedP2Profiles.joinToString(","))
 }
@@ -243,7 +272,7 @@ tasks.register<Exec>("verifyP2Performance") {
         check(allowInstall.orNull == "true") { "Pass -PallowDeviceInstall=true to install the benchmark packages" }
         check(serial.isPresent) { "Pass -Pp2PerformanceSerial=<adb serial>" }
     }
-    commandLine(providers.gradleProperty("pythonExecutable").getOrElse("python"),
+    commandLine(pythonExecutable,
         "build-logic/verification/p2_performance.py", "--root", rootDir.absolutePath,
         "--adb", sdk.map { "$it/platform-tools/adb" + if (System.getProperty("os.name").startsWith("Windows")) ".exe" else "" }.get(), "--serial", serial.getOrElse(""), "--allow-install")
 }
@@ -262,7 +291,7 @@ tasks.register<Exec>("verifyP2Matrix") {
         check(allowInstall.orNull == "true") { "Pass -PallowDeviceInstall=true to install the matrix packages" }
         check(serial.isPresent) { "Pass -Pp2MatrixSerial=<adb serial>" }
     }
-    commandLine(providers.gradleProperty("pythonExecutable").getOrElse("python"),
+    commandLine(pythonExecutable,
         "build-logic/verification/p2_matrix.py", "--root", rootDir.absolutePath,
         "--adb", sdk.map { "$it/platform-tools/adb" + if (System.getProperty("os.name").startsWith("Windows")) ".exe" else "" }.get(),
         "--serial", serial.getOrElse(""), "--allow-install")
@@ -275,7 +304,7 @@ tasks.register<Exec>("verifyHost") {
         ":ui-core:writeRuntimeDependencies", ":ui-widgets:assembleRelease", ":ui-widgets:lintDebug",
         ":samples:standalone:assembleDebug", ":samples:standalone:assembleRelease", ":samples:standalone:lintDebug",
         ":samples:xml-interop:assembleDebug", ":samples:xml-interop:assembleRelease", ":samples:xml-interop:lintDebug")
-    commandLine(providers.gradleProperty("pythonExecutable").getOrElse("python"),
+    commandLine(pythonExecutable,
         "build-logic/verification/gates.py", "host", "--root", rootDir.absolutePath, "--profiles", selectedBuildProfiles)
     if (selectedBuildProfiles.contains("lumen")) dependsOn(":ui-lumen-bridge:assembleRelease", ":ui-lumen-bridge:lintDebug")
     for (profile in listOf("ref", "android")) if (profile in selectedBuildProfileNames) {
@@ -285,11 +314,11 @@ tasks.register<Exec>("verifyHost") {
 }
 
 val deviceStart = tasks.register<Exec>("startDeviceVerification") {
-    commandLine(providers.gradleProperty("pythonExecutable").getOrElse("python"),
+    commandLine(pythonExecutable,
         "build-logic/verification/gates.py", "start-device", "--root", rootDir.absolutePath, "--profiles", selectedBuildProfiles)
 }
 val deviceReceipt = tasks.register<Exec>("recordDeviceVerification") {
-    commandLine(providers.gradleProperty("pythonExecutable").getOrElse("python"),
+    commandLine(pythonExecutable,
         "build-logic/verification/gates.py", "device", "--root", rootDir.absolutePath, "--profiles", selectedBuildProfiles)
 }
 project(":samples:standalone") {
@@ -309,7 +338,7 @@ tasks.register("verifyDevice") {
 tasks.register<Exec>("verifyReleaseCandidate") {
     group = "verification"
     description = "Checks current source, artifact and profile bound receipts; does not claim skipped gates passed."
-    commandLine(providers.gradleProperty("pythonExecutable").getOrElse("python"),
+    commandLine(pythonExecutable,
         "build-logic/verification/gates.py", "release", "--root", rootDir.absolutePath,
         "--profiles", selectedBuildProfiles,
         "--p2-profiles", selectedP2Profiles.joinToString(","))

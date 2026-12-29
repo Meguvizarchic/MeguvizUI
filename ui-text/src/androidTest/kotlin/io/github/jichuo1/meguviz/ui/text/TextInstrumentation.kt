@@ -90,6 +90,19 @@ class TextInstrumentation : Instrumentation() {
             }
             drain(f); applied(f, "first long label", Build.VERSION.SDK_INT >= 28)
             main {
+                // Command-channel Spanned update followed in the same frame by a state-channel plain update
+                // or invalidate() must never clobber the newer text.
+                val superseded = SpannableString("clobbered")
+                superseded.setSpan(StyleSpan(Typeface.BOLD), 0, superseded.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                check(!f.binding.submit(superseded))
+                check(!f.binding.submit("ok"))
+                f.driver.tick()
+                check(f.view.text.toString() == "ok")
+                check(!f.binding.submit(superseded))
+                f.binding.invalidate()
+                f.driver.tick()
+                check(f.view.text.toString() == "ok")
+
                 val rich = SpannableString("styled")
                 rich.setSpan(StyleSpan(Typeface.BOLD), 0, rich.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
                 check(!f.binding.submit(rich)); f.driver.tick()

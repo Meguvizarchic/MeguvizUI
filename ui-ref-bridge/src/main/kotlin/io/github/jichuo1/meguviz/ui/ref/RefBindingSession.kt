@@ -23,11 +23,31 @@ import io.github.jichuo1.meguviz.ui.ViewFactory
 import io.github.jichuo1.meguviz.ui.ViewRef
 import io.github.jichuo1.meguviz.ui.scheduler.ScheduledOperation
 
+private object RefBridgeSupport {
+    val ALWAYS_VALID: () -> Boolean = { true }
+    val EMPTY_ARGUMENTS: Array<Any?> = emptyArray()
+
+    @Suppress("DEPRECATION")
+    fun isFatal(error: Throwable): Boolean =
+        error is VirtualMachineError || error is ThreadDeath || error is LinkageError
+
+    fun combineFailure(current: Throwable?, next: Throwable): Throwable {
+        if (current == null) return next
+        if (current === next) return current
+        if (!isFatal(current) && isFatal(next)) {
+            next.addSuppressed(current)
+            return next
+        }
+        current.addSuppressed(next)
+        return current
+    }
+}
+
 /** UI-owned lifetime. It borrows the real CodeScope and never closes that shared code owner. */
 class RefBindingSession internal constructor(
     scope: CodeScope,
     ownerCheck: () -> Unit,
-    uiCurrent: () -> Boolean = { true },
+    uiCurrent: () -> Boolean = RefBridgeSupport.ALWAYS_VALID,
     invalidated: () -> Unit = {},
 ) : AutoCloseable {
     private var codeScope: CodeScope? = scope
@@ -38,6 +58,7 @@ class RefBindingSession internal constructor(
     private val identity = scope.identity()
     private val epoch = scope.codeEpoch()
     private val owned = linkedSetOf<AutoCloseable>()
+    private var suppressInvalidation = false
     val isClosed: Boolean get() = codeScope == null
     internal val retainedHandleCount: Int get() = owned.size
 
@@ -92,19 +113,37 @@ class RefBindingSession internal constructor(
         val token = ref.token(resources)
         val receiver = receiver(ref.get(), token::isCurrent)
         val lease = RefViewLease(receiver)
-        try { checkNotNull(ui) { "Use attach for View bindings" }.onRelease(ref, lease::close) }
-        catch (failure: Throwable) { receiver.close(); throw failure }
+        try {
+            // UiSession.rebind / release already performs one batched discardInvalid() after
+            // node cleanup; suppress per-lease discard scans during UiSession-driven release to
+            // avoid O(K * Q) queue rescans on subtree teardown while keeping explicit lease.close()
+            // invalidation immediate.
+            checkNotNull(ui) { "Use attach for View bindings" }.onRelease(ref) {
+                val previous = suppressInvalidation
+                suppressInvalidation = true
+                try { lease.close() } finally { suppressInvalidation = previous }
+            }
+        } catch (failure: Throwable) {
+            try { receiver.close() } catch (cleanup: Throwable) { if (cleanup !== failure) failure.addSuppressed(cleanup) }
+            throw failure
+        }
         return lease
     }
 
-    internal fun <T : Any> receiver(value: T, valid: () -> Boolean = { true }): ReceiverLease<T> {
+    internal fun <T : Any> receiver(value: T, valid: () -> Boolean = RefBridgeSupport.ALWAYS_VALID): ReceiverLease<T> {
         activeScope()
         return ReceiverLease(this, value, valid).also(owned::add)
     }
 
-    internal fun released(value: AutoCloseable) { owned.remove(value); onInvalidated?.invoke() }
+    internal fun released(value: AutoCloseable) {
+        owned.remove(value)
+        if (!suppressInvalidation) onInvalidated?.invoke()
+    }
     internal fun assertOwner() { checkOwner?.invoke() }
-    internal fun invalidatePending() { checkOwner?.invoke(); onInvalidated?.invoke() }
+    internal fun invalidatePending() {
+        checkOwner?.invoke()
+        if (!suppressInvalidation) onInvalidated?.invoke()
+    }
 
     override fun close() {
         if (isClosed) return
@@ -114,12 +153,12 @@ class RefBindingSession internal constructor(
         val invalidate = onInvalidated
         onInvalidated = null
         var first: Throwable? = null
-        callbacks.forEach { try { it.close() } catch (failure: Throwable) {
-            if (first == null) first = failure else first.addSuppressed(failure)
-        } }
+        for (i in callbacks.indices) {
+            try { callbacks[i].close() } catch (failure: Throwable) { first = RefBridgeSupport.combineFailure(first, failure) }
+        }
         currentUi = null; ui = null; checkOwner = null
-        try { invalidate?.invoke() } catch (failure: Throwable) {
-            if (first == null) first = failure else first.addSuppressed(failure)
+        if (invalidate != null) {
+            try { invalidate.invoke() } catch (failure: Throwable) { first = RefBridgeSupport.combineFailure(first, failure) }
         }
         first?.let { throw it }
     }
@@ -173,16 +212,22 @@ internal class ReceiverLease<T : Any>(
 
     fun isCurrent(): Boolean {
         val current = owner ?: return false
-        if (receiver == null || !current.isCurrent() || valid?.invoke() != true) return false
+        val validator = valid ?: return false
+        if (receiver == null || !current.isCurrent()) return false
+        if (validator === RefBridgeSupport.ALWAYS_VALID) return true
+        if (!validator.invoke()) return false
         return owner === current && receiver != null && current.isCurrent()
     }
     fun assertOwner() { owner?.assertOwner() }
 
     fun value(): T {
-        val owner = checkNotNull(owner) { "Receiver lease is closed: the lease (or its Ref binding session) was released before value() was called. Take a new lease." }
-        owner.activeScope()
-        check(valid?.invoke() == true) { "View binding token is stale: the view was rebound or released after this lease was taken. Take a new lease from the current binding." }
-        owner.activeScope()
+        val current = checkNotNull(owner) { "Receiver lease is closed: the lease (or its Ref binding session) was released before value() was called. Take a new lease." }
+        current.activeScope()
+        val validator = valid
+        if (validator !== RefBridgeSupport.ALWAYS_VALID) {
+            check(validator?.invoke() == true) { "View binding token is stale: the view was rebound or released after this lease was taken. Take a new lease from the current binding." }
+            current.activeScope()
+        }
         return checkNotNull(receiver) { "Receiver lease is closed: the lease (or its Ref binding session) was released before value() was called. Take a new lease." }
     }
 
@@ -200,9 +245,15 @@ internal class ReceiverLease<T : Any>(
         val previous = owner ?: return
         previous.assertOwner()
         owner = null; receiver = null; valid = null
-        val pending = methods.toList(); methods.clear()
-        pending.forEach(RefMethodHandle::close)
-        previous.released(this)
+        var failure: Throwable? = null
+        if (methods.isNotEmpty()) {
+            val pending = methods.toList(); methods.clear()
+            for (i in pending.indices) {
+                try { pending[i].close() } catch (error: Throwable) { failure = RefBridgeSupport.combineFailure(failure, error) }
+            }
+        }
+        try { previous.released(this) } catch (error: Throwable) { failure = RefBridgeSupport.combineFailure(failure, error) }
+        failure?.let { throw it }
     }
 }
 
@@ -212,15 +263,17 @@ class RefMethodHandle internal constructor(receiver: ReceiverLease<*>, plan: Met
     private var plan: MethodPlan? = plan
     fun isCurrent(): Boolean = receiver?.isCurrent() == true
 
-    fun invoke(vararg arguments: Any?): Any? {
+    fun invoke(vararg arguments: Any?): Any? = invokeArray(arguments)
+
+    private fun invokeArray(arguments: Array<out Any?>): Any? {
         val value = checkNotNull(receiver) { "Method handle is closed: its receiver lease was released. Obtain a new method handle from a live session." }.value()
         return checkNotNull(plan).invoke(value, arguments)
     }
 
     /** Submit through the owning UiSession scheduler; this remains an ordered, unmerged command. */
     fun operation(label: String = "ref-method", vararg arguments: Any?): ScheduledOperation {
-        val values = arguments.copyOf()
-        return ScheduledOperation(label, ::isCurrent) { invoke(*values) }
+        val values = if (arguments.isEmpty()) RefBridgeSupport.EMPTY_ARGUMENTS else arguments.copyOf()
+        return ScheduledOperation(label, ::isCurrent) { invokeArray(values) }
     }
 
     override fun close() {

@@ -10,8 +10,8 @@ package io.github.jichuo1.meguviz.ui
 
 import android.view.View
 import io.github.jichuo1.meguviz.ui.scheduler.ScheduledOperation
-import io.github.jichuo1.meguviz.ui.scheduler.SubmitResult
 import io.github.jichuo1.meguviz.ui.scheduler.StateSlot
+import io.github.jichuo1.meguviz.ui.scheduler.SubmitResult
 
 @JvmInline
 value class EffectMask(val bits: Int) {
@@ -26,6 +26,10 @@ value class EffectMask(val bits: Int) {
 }
 
 enum class PropertyOwnership { EXCLUSIVE, SHARED_READ, ALWAYS_WRITE }
+
+private object PropertySentinels {
+    val UNSET = Any()
+}
 
 /** Equality is opt-in. snapshot must detach mutable input; effects never suppress native setters. */
 class PropertySpec<V : View, T>(
@@ -51,18 +55,19 @@ class PropertyBinding<V : View, T> internal constructor(
     spec: PropertySpec<V, T>,
     release: () -> Unit,
 ) : AutoCloseable {
-    private class Applied<T>(val value: T)
-    private var applied: Applied<T>? = null
+    private var applied: Any? = PropertySentinels.UNSET
     private var closed = false
     private var property: PropertySpec<V, T>? = spec
     private var releaseAction: (() -> Unit)? = release
     private val slot = StateSlot(ref.identity, spec.id)
     private var validityToken: BindingToken? = null
     private var validity: (() -> Boolean)? = null
+    private var applyAction: ((T) -> Unit)? = null
+
     var writes: Long = 0; private set
     var skips: Long = 0; private set
 
-    fun invalidate() { ref.session.assertOwner(); applied = null }
+    fun invalidate() { ref.session.assertOwner(); applied = PropertySentinels.UNSET }
 
     fun submit(value: T): SubmitResult {
         ref.session.assertOwner()
@@ -70,9 +75,11 @@ class PropertyBinding<V : View, T> internal constructor(
         val spec = checkNotNull(property)
         val snapshot = spec.snapshot(value)
         val valid = validityOf(ref.token(resources = spec.resourceSensitive))
-        val action = { apply(snapshot) }
-        return if (spec.coalescible) ref.session.scheduler.submitState(slot, valid, action)
-        else ref.session.scheduler.submitCommand(valid, action)
+        if (spec.coalescible) {
+            val writer = applyAction ?: ({ pending: T -> apply(pending) }).also { applyAction = it }
+            return ref.session.scheduler.submitStateWithValue(slot, valid, snapshot, writer)
+        }
+        return ref.session.scheduler.submitCommand(valid) { apply(snapshot) }
     }
 
     /** Used by ordered batches; the batch preserves calls and is not a transaction. */
@@ -97,22 +104,21 @@ class PropertyBinding<V : View, T> internal constructor(
         return fresh
     }
 
+    @Suppress("UNCHECKED_CAST")
     private fun apply(value: T) {
         val spec = checkNotNull(property)
         val view = ref.get()
         val equals = if (spec.comparisonAllowed(view)) spec.equivalent else null
         if (closed) return
-        // Only ownership modes that keep a cache can compare; a read is only worth its cost then.
         // Keep the `when` form: the compiler emits PropertyBinding$WhenMappings for it, which is
         // part of the published API baseline.
-        val previous: Applied<T>? = when (spec.ownership) {
-            PropertyOwnership.EXCLUSIVE -> applied
-            PropertyOwnership.SHARED_READ -> if (equals != null) Applied(spec.read!!.invoke(view)) else null
-            PropertyOwnership.ALWAYS_WRITE -> null
+        val skip = when (spec.ownership) {
+            PropertyOwnership.EXCLUSIVE -> equals != null && applied !== PropertySentinels.UNSET && equals(applied as T, value)
+            PropertyOwnership.SHARED_READ -> equals != null && equals(spec.read!!.invoke(view), value)
+            PropertyOwnership.ALWAYS_WRITE -> false
         }
         if (closed) return
-        if (equals != null && previous != null && equals(previous.value, value)) { skips++; return }
-        if (closed) return
+        if (skip) { skips++; return }
         spec.write(view, value)
         writes++
         if (closed) return
@@ -120,7 +126,7 @@ class PropertyBinding<V : View, T> internal constructor(
         // would be dead work (the value is never read).
         if (spec.ownership == PropertyOwnership.EXCLUSIVE) {
             val confirmed = spec.snapshot(spec.read?.invoke(view) ?: value)
-            if (!closed) applied = Applied(confirmed)
+            if (!closed) applied = confirmed
         }
     }
 
@@ -128,10 +134,11 @@ class PropertyBinding<V : View, T> internal constructor(
         ref.session.assertOwner()
         if (closed) return
         closed = true
-        applied = null
+        applied = PropertySentinels.UNSET
         property = null
         validityToken = null
         validity = null
+        applyAction = null
         val release = releaseAction
         releaseAction = null
         try { release?.invoke() } finally { ref.session.discardForBindingClose() }

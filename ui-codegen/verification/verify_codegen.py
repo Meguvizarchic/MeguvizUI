@@ -41,7 +41,9 @@ def main() -> int:
     for name in ("ui-codegen-api", "ui-codegen", "samples/generated-consumer"):
         shutil.copytree(ROOT / name, workspace / name, dirs_exist_ok=True,
                         ignore=shutil.ignore_patterns("build", "__pycache__"))
-    shutil.copy2(ROOT / "local.properties", workspace / "local.properties")
+    local_properties = ROOT / "local.properties"
+    if local_properties.is_file():
+        shutil.copy2(local_properties, workspace / "local.properties")
     logs = workspace / "validation-logs"
     logs.mkdir()
     windows = os.name == "nt"

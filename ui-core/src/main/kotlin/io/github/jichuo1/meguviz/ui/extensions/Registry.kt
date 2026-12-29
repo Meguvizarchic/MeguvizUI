@@ -38,7 +38,8 @@ class RegistrySnapshot private constructor(private val entries: Map<String, Fact
         candidateChecks++
         val entry = requireNotNull(entries[type.id]) { "No provider for ${type.id}" }
         require(entry.type.schema == type.schema && entry.type.viewClass === type.viewClass) { "Component schema/type mismatch" }
-        return ResolvedBinding(type, entry.descriptor.id, ViewFactory { env -> type.viewClass.cast(entry.factory.create(env)) })
+        @Suppress("UNCHECKED_CAST")
+        return ResolvedBinding(type, entry.descriptor.id, entry.factory as ViewFactory<V>)
     }
 
     companion object {
@@ -83,5 +84,5 @@ class RegistrySnapshot private constructor(private val entries: Map<String, Fact
 
 /** Already resolved. Construction errors propagate once; there is no provider fallback. */
 class ResolvedBinding<V : View> internal constructor(val type: ComponentType<V>, val providerId: String, private val factory: ViewFactory<V>) : ViewFactory<V> {
-    override fun create(environment: CreationEnvironment): V = factory.create(environment)
+    override fun create(environment: CreationEnvironment): V = requireNotNull(type.viewClass.cast(factory.create(environment)))
 }

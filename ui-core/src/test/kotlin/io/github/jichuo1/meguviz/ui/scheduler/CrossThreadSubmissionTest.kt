@@ -35,7 +35,7 @@ class CrossThreadSubmissionTest {
             return true
         }
 
-        fun drainAll() { while (posted.pollFirst()?.run() != null) Unit }
+        fun drainAll() { while (true) { (posted.pollFirst() ?: break).run() } }
     }
 
     private fun scheduler(

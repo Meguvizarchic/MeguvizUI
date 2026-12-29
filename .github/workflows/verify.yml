@@ -11,7 +11,7 @@ concurrency:
 jobs:
   host:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-java@b843ebf9b913146b38da2eaa7aeddf76074ae1ad # v6.1.0
@@ -27,8 +27,16 @@ jobs:
         run: |
           printf 'sdk.dir=%s\n' "$ANDROID_HOME" > local.properties
           chmod +x gradlew
+      - name: Run Python verification unit tests
+        run: python3 -m unittest discover -s build-logic/verification -p 'test_*.py' -v
       - name: Verify host and compile instrumentation
-        run: ./gradlew -PenableRef=true -PenableP2=true verifyHost verifyP2 :samples:standalone:assembleDebugAndroidTest --no-daemon --max-workers=2
+        run: ./gradlew -PenableRef=true -PenableAndroid=true -PenableLumen=true -PenableP2=true verifyHost verifyP2 :samples:standalone:assembleDebugAndroidTest --no-daemon --max-workers=2
+      - name: Run host scheduler and recycler allocation probes
+        run: |
+          ./gradlew :ui-core:schedulerProbeV2 --no-daemon --max-workers=2 --no-configuration-cache
+          ./gradlew -PenableRecycler=true :ui-recycler:latestWorkProbe --no-daemon --max-workers=2 --no-configuration-cache
+      - name: Verify KSP clean, incremental and invalid-declaration codegen
+        run: python3 ui-codegen/verification/verify_codegen.py --workspace build/codegen-verify
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
@@ -36,6 +44,7 @@ jobs:
           path: |
             build/reports/
             build/repo/
+            build/codegen-verify/validation-logs/
             ui-*/build/reports/
             ui-*/build/test-results/
             samples/*/build/reports/

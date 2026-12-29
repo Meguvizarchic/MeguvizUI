@@ -46,6 +46,88 @@ public final class LatestWorkProbe {
         }
     }
 
+    /**
+     * Persistent single-thread worker queue so running a background task allocates 0 bytes on the
+     * owner thread (eliminating per-call `new Thread()` harness noise from allocation metrics).
+     */
+    private static final class PersistentBackgroundQueue implements Executor, AutoCloseable {
+        private final ArrayDeque<Runnable> tasks = new ArrayDeque<>();
+        private final Object monitor = new Object();
+        private Runnable pending;
+        private Throwable failure;
+        private boolean done;
+        private boolean stopped;
+        private final Thread worker;
+
+        PersistentBackgroundQueue() {
+            worker = new Thread(this::loop, "latest-work-probe-worker");
+            worker.setDaemon(true);
+            worker.start();
+        }
+
+        private void loop() {
+            while (true) {
+                Runnable task;
+                synchronized (monitor) {
+                    while (pending == null && !stopped) {
+                        try { monitor.wait(); } catch (InterruptedException ignored) { }
+                    }
+                    if (stopped && pending == null) return;
+                    task = pending;
+                    pending = null;
+                }
+                Throwable error = null;
+                try {
+                    task.run();
+                } catch (Throwable thrown) {
+                    error = thrown;
+                }
+                synchronized (monitor) {
+                    failure = error;
+                    done = true;
+                    monitor.notifyAll();
+                }
+            }
+        }
+
+        @Override
+        public void execute(Runnable command) {
+            tasks.add(command);
+        }
+
+        long workerThreadId() {
+            return worker.getId();
+        }
+
+        void runBackground() {
+            Runnable next = tasks.removeFirst();
+            Throwable error;
+            synchronized (monitor) {
+                done = false;
+                failure = null;
+                pending = next;
+                monitor.notifyAll();
+                while (!done) {
+                    try { monitor.wait(); } catch (InterruptedException interrupted) {
+                        throw new IllegalStateException(interrupted);
+                    }
+                }
+                error = failure;
+                failure = null;
+            }
+            if (error != null) throw new IllegalStateException(error);
+        }
+
+        @Override
+        public void close() {
+            synchronized (monitor) {
+                stopped = true;
+                monitor.notifyAll();
+            }
+            try { worker.join(5_000L); } catch (InterruptedException ignored) { }
+        }
+    }
+
     private static final AtomicLong APPLIED = new AtomicLong();
     private static final Function1<Object, Object> IDENTITY = value -> value;
     private static final Function1<Throwable, Unit> THROW =
@@ -59,31 +141,45 @@ public final class LatestWorkProbe {
         if (storm < 1 || rounds < 1) throw new IllegalArgumentException("positive counts required");
         verifySemantics();
         ThreadMXBean allocation = allocationBean();
-        List<Long> bytes = new ArrayList<>();
-        for (int i = 0; i < rounds; i++) bytes.add(stormAllocation(storm, allocation));
-        Collections.sort(bytes);
-        System.out.println("storm_size=" + storm + " rounds=" + rounds
-                + " owner_alloc_bytes=" + bytes + " applied=" + APPLIED.get());
-        if (APPLIED.get() == 0) throw new AssertionError("work was not executed");
-    }
-
-    private static long stormAllocation(int storm, ThreadMXBean allocation) {
-        // Pre-allocate the values so the measurement isolates LatestWork's own allocation
-        // instead of the Integer boxing a primitive storm would add.
         Object[] values = new Object[storm];
         for (int i = 0; i < storm; i++) values[i] = new Object();
-        Queue background = new Queue();
-        Queue owner = new Queue();
-        LatestWork<Object, Object> work = new LatestWork<>(background, owner, IDENTITY,
-                (value, result) -> { APPLIED.incrementAndGet(); return Unit.INSTANCE; }, THROW);
-        for (Object value : values) work.submit(value);
-        background.runBackground(); owner.run(); background.runBackground(); owner.run();
-        long before = allocation == null ? 0L : allocation.getThreadAllocatedBytes(Thread.currentThread().getId());
-        for (Object value : values) work.submit(value);
-        background.runBackground(); owner.run(); background.runBackground(); owner.run();
-        long after = allocation == null ? 0L : allocation.getThreadAllocatedBytes(Thread.currentThread().getId());
-        work.close();
-        return after - before;
+        List<Long> ownerBytes = new ArrayList<>(rounds);
+        List<Long> workerBytes = new ArrayList<>(rounds);
+        try (PersistentBackgroundQueue background = new PersistentBackgroundQueue()) {
+            Queue owner = new Queue();
+            LatestWork<Object, Object> work = new LatestWork<>(background, owner, IDENTITY,
+                    (value, result) -> { APPLIED.incrementAndGet(); return Unit.INSTANCE; }, THROW);
+            try {
+                // Warm up both LatestWork slots and HotSpot JIT before recording steady-state bytes.
+                for (int w = 0; w < 20; w++) {
+                    for (Object value : values) work.submit(value);
+                    background.runBackground(); owner.run();
+                    background.runBackground(); owner.run();
+                }
+                long ownerId = Thread.currentThread().getId();
+                long workerId = background.workerThreadId();
+                for (int i = 0; i < rounds; i++) {
+                    long ownerBefore = allocation == null ? 0L : allocation.getThreadAllocatedBytes(ownerId);
+                    long workerBefore = allocation == null ? 0L : allocation.getThreadAllocatedBytes(workerId);
+                    for (Object value : values) work.submit(value);
+                    background.runBackground(); owner.run();
+                    background.runBackground(); owner.run();
+                    long ownerAfter = allocation == null ? 0L : allocation.getThreadAllocatedBytes(ownerId);
+                    long workerAfter = allocation == null ? 0L : allocation.getThreadAllocatedBytes(workerId);
+                    ownerBytes.add(ownerAfter - ownerBefore);
+                    workerBytes.add(workerAfter - workerBefore);
+                }
+            } finally {
+                work.close();
+            }
+        }
+        Collections.sort(ownerBytes);
+        Collections.sort(workerBytes);
+        System.out.println("storm_size=" + storm + " rounds=" + rounds
+                + " owner_alloc_bytes=" + ownerBytes
+                + " worker_alloc_bytes=" + workerBytes
+                + " applied=" + APPLIED.get());
+        if (APPLIED.get() == 0) throw new AssertionError("work was not executed");
     }
 
     private static void verifySemantics() {
