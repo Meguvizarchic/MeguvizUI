@@ -1,6 +1,6 @@
 # 测量方法
 
-本文说明 MeguvizUI 的主机分配探针与真机 P2 A/B 性能基准测试的运行方式、统计口径与限制边界。
+本文说明 MeguvizUI 的主机分配探针与真机 P2 A/B 性能基准测试的运行方式、统计方法与限制边界。
 
 ## 1. 测量总原则
 
@@ -28,8 +28,8 @@ Windows 下可使用 `gradlew.bat`（或 `scripts/gradle-local.ps1`）。各任�
 ### 2.2 探针覆盖场景
 
 - **`SchedulerProbe`（v1）**：覆盖 `states`、`grouped-states`、`commands`、`batch`（规模 `16` / `64` / `256`，默认 warmup `2000` / iterations `4000`），记录中位数、p95、p99 耗时与每轮分配字节；包含对 `vararg` 输入数组外部修改隔离的检查。
-- **`SchedulerProbeV2`**：细分为「提交 + drain」与「仅 drain」，覆盖 `command-only`、`command-drain`、`state-full`、`state-drain`、`state-reentrant`、`state-partial`、`state-coalesce`、`state-batch`、`state-discard`、`command-discard`、`command-discard-stale`、`state-async` 与 `state-async-coalesce`；计量前先验证 FIFO、合并、公平轮转、故障恢复与关闭清空语义（当前 `main` 静默全表见 [构建、验证与贡献](../development.md#调度器专项测量)）。
-- **`LatestWorkProbe`**：默认 `storm = 2000`、`rounds = 5`，通过持久化后台队列测量 `ui-recycler` 内部 `LatestWork` 在连续突发提交下的 **owner 与 worker 双端分配**（不含 adapter 列表快照数组；当前 `main` 静默实测双端均为 `0 B`）。
+- **`SchedulerProbeV2`**：细分为「提交 + drain」与「仅 drain」，覆盖 `command-only`、`command-drain`、`state-full`、`state-drain`、`state-reentrant`、`state-partial`、`state-coalesce`、`state-batch`、`state-discard`、`command-discard`、`command-discard-stale`、`state-async` 与 `state-async-coalesce`；计量前先验证 FIFO、合并、公平轮转、故障恢复与关闭清空语义（最新静默全表见 [构建、验证与贡献](../development.md#调度器专项测量)）。
+- **`LatestWorkProbe`**：默认 `storm = 2000`、`rounds = 5`，通过持久化后台队列测量 `ui-recycler` 内部 `LatestWork` 在连续突发提交下的 **owner 与 worker 双端分配**（不含 adapter 列表快照数组；当前实测双端均为 `0 B`）。
 
 ### 2.3 跨三仓 5 阶段联合探针（`JointPipelineProbe`）
 
@@ -48,8 +48,8 @@ Windows 下可使用 `gradlew.bat`（或 `scripts/gradle-local.ps1`）。各任�
 1. `stage1-single-flight-coalesce`：`FlightCache` 同键单飞共享、预建 `READY` 票复用、后台不触 UI、owner 同槽合并与取消隔离；
 2. `stage2-deadline-and-resources`：API 33+ `FrameTick` deadline 传播、`budgetSource` 字符串缓存与 `androidResourceAuthority` 令牌对象身份复用；
 3. `stage3-multichannel-async-trim`：多通道异步突发、handoff 合并与内存压力裁剪边界；
-4. `stage4-drawable-bridge`（提供 `-PdrawableBridgeClasses` 时启用）：`MeguvizDrawable` `MeguvizBinding` 周期门禁与 `BoundedMailbox` 联调；
-5. `joint_steady`：8 槽 × 4,000 轮稳态联合帧耗时与分配测量。当前 `main` 跨三仓联调静默主机实测：**`12,145 checks passed`**，`joint_steady` 中位 **`2,835 ns`（`2.84 µs/frame`）**、`p95 = 5,170 ns`、`p99 = 9,742 ns`（`9.74 µs`）、**`136 B/frame`**（纯 Host JVM 口径，不含 Android 渲染与 ART 结论）。
+4. `stage4-drawable-bridge`（提供 `-PdrawableBridgeClasses` 时启用）：`MeguvizDrawable` `MeguvizBinding` 周期校验与 `BoundedMailbox` 联调；
+5. `joint_steady`：8 槽 × 4,000 轮稳态联合帧耗时与分配测量。跨三仓联调静默主机实测：**`12,145 checks passed`**，`joint_steady` 中位 **`2,835 ns`（`2.84 µs/frame`）**、`p95 = 5,170 ns`、`p99 = 9,742 ns`（`9.74 µs`）、**`136 B/frame`**（纯 Host JVM 环境，不含 Android 渲染与 ART 结论）。
 
 ---
 
@@ -90,9 +90,9 @@ Windows 下可使用 `gradlew.bat`（或 `scripts/gradle-local.ps1`）。各任�
 
 ---
 
-## 4. 启动基准参考口径（外部消费工程脚本）
+## 4. 启动基准参考方法（外部消费工程脚本）
 
-消费侧启动基准脚本（如 `collect_startup.py` / `summarize.py`）保存在消费工作区，不随本仓库提交。若需在应用侧自建同类采集，建议遵循以下口径：
+消费侧启动基准脚本（如 `collect_startup.py` / `summarize.py`）保存在消费工作区，不随本仓库提交。若需在应用侧自建同类采集，建议遵循以下做法：
 - 仅测 `am start -W -S` 的 `TotalTime`，不清理应用数据，记录热状态并校验 APK SHA-256 与构建回执。
 - 汇总时仅接受真实提交实测数据，禁止合成缺失样本；计算 `p95` 不少于 100 样本，`p99` 不少于 1000 样本。
 

@@ -2,11 +2,11 @@
 
 本目录把源码中逐字抛出的异常消息映射到触发条件、排查步骤与解决办法。
 
-**口径**
+**说明**
 
-- 消息**逐字**来自 `1.2.0` 源码；`${...}`、`$...` 是源码中的插值占位符，实际抛出时会替换为具体对象或值。
+- 消息**逐字**来自源码；`${...}`、`$...` 是源码中的插值占位符，实际抛出时会替换为具体对象或值。
 - 表里列的是消息的**开头**。部分消息在开头之后用冒号追加了出问题的对象、原因和处理提示（例如 `Session disposed: this UiSession is closed (...)`），请按开头匹配；追加部分不改变这里的触发条件与处理方向。
-- `ui-widgets`（`openMeguvizUi`）、`ui-frame-shared`、`ui-android-bridge`、`ui-ref-bridge` 等 12 个制品均已发布到 Maven Central `1.2.0`；仅 `ui-lumen-bridge` 尚未发布到 Central。
+- `ui-widgets`（`openMeguvizUi`）、`ui-frame-shared`、`ui-android-bridge`、`ui-ref-bridge` 等 12 个制品均已发布到 Maven Central `1.2.0`（当前仓库版本 `1.2.3`）；仅 `ui-lumen-bridge` 尚未发布到 Central。
 - 上游库（MeguvizAndroid、MeguvizDrawable、Lumen、Ref runtime）抛出的异常不在本仓库，本文只列调用点，见末节。
 - `check` / `require` 抛 `IllegalStateException` / `IllegalArgumentException`；`error` 抛 `IllegalStateException`。无消息的 `check` 会抛无消息异常，单独标注。
 
@@ -32,7 +32,7 @@
 | `View reference released` | `UiSession.kt` | 引用 | 不跨释放持有 ViewRef |
 | `Property already owned: ${property.id}` | `UiSession.kt` | 属性 | 一个属性一个 owner |
 | `Conflicting visual property owner` | `UiSession.kt` | 属性 | 先装视觉 owner |
-| `Invalidate the upstream resource authority` | `UiSession.kt` | 资源 | 让上游权威失效 |
+| `Invalidate the upstream resource authority` | `UiSession.kt` | 资源 | 让上游外部资源源失效 |
 | `Owner looper rejected close` | `UiSession.kt` | 关闭 | 检查主线程 looper |
 | `Shared comparison requires a live getter` | `Properties.kt` | 属性 | SHARED_READ 必须给 read |
 | `Binding closed` | `Properties.kt`（`submit` / `operation`）；`PrecomputedTextBinding.kt` | 属性 | 重新绑定 |
@@ -245,8 +245,8 @@
 ### `Invalidate the upstream resource authority`
 
 - **位置**：`UiSession.kt`
-- **触发**：`invalidateResources()` 时发现 `CreationEnvironment.resourceAuthority != null`（资源权威已交给上游）。
-- **解决**：让上游资源权威失效（例如 Android 桥的 `ResourceScope.invalidateTheme()`），不要由 UI 自行递增同一资源域。
+- **触发**：`invalidateResources()` 时发现 `CreationEnvironment.resourceAuthority != null`（资源状态已交给上游外部资源源）。
+- **解决**：让上游外部资源源失效（例如 Android 桥的 `ResourceScope.invalidateTheme()`），不要由 UI 自行递增同一资源域。
 
 ### `Owner looper rejected close`
 

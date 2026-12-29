@@ -36,7 +36,7 @@ dependencies {
 | `meguviz-ui-prewarm` | 可取消的有界主线程分帧预热 |
 | `meguviz-ui-frame-shared` | 多会话共享帧驱动 `SharedFrameDriver` |
 | `meguviz-ui-ref-bridge` | 对接真实 `MeguvizRef` `CodeScope` |
-| `meguviz-ui-android-bridge` | 对接真实 `MeguvizAndroid` `WindowSession` 与资源权威 |
+| `meguviz-ui-android-bridge` | 对接真实 `MeguvizAndroid` `WindowSession` 与外部资源源 |
 
 ### 使用 `meguviz-ui-codegen` 的 BOM 必填提醒
 

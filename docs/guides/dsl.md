@@ -7,7 +7,7 @@
 | 对象 | 作用 | 来源 |
 | --- | --- | --- |
 | `UiSession` | 会话根，拥有节点、属性与调度器；`AutoCloseable` | `ui-core/.../ui/UiSession.kt` |
-| `CreationEnvironment` | 保留调用方的 themed `Context` 与可选资源权威 | `ui-core/.../ui/Identity.kt` |
+| `CreationEnvironment` | 保留调用方的 themed `Context` 与可选外部资源源 | `ui-core/.../ui/Identity.kt` |
 | `ViewKey` | 父命名域内的稳定 key（value class） | `ui-core/.../ui/Identity.kt` |
 | `ComponentType<V>` | 组件类型标识：`id`、`viewClass`、`schema` | `ui-core/.../ui/Identity.kt` |
 | `ViewFactory<V>` | 使用 `CreationEnvironment` 构造准确的 `V` | `ui-core/.../ui/Identity.kt` |

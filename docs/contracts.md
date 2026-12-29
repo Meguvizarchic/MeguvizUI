@@ -32,7 +32,7 @@ session.scheduler.submitBatch(
 
 View 与会话操作在主线程执行（跨线程后台投递见 `submitStateAsync` / `submitCommandAsync`，后台关闭入口为 `requestClose()`）。`detach` 使旧 attach token 失效并清理待更新引用；`reattach` 恢复 `PAUSED`（在 `main` 中也允许 `DETACHED` 下已显式 `recover()` 为 `ACTIVE` 的调度器重挂）；`rebind` 先失效旧绑定再清理槽位（不抹除清理回调内重入绑定的新属性）。`close` 禁止新提交、关闭调度器并经重入安全双向链表（`CleanupChain`）释放绑定、监听与受管子树；即使某项清理抛出异常，其余资源仍继续释放并合并上报（致命 `Error` 优先提升）。`requestClose()` 区分后台请求受理与 owner 实际清理完成。
 
-借用的 View 保持调用方所有权。单 listener 槽（如 `session.click` 占用的 `"event:click"`）需明确授权；清理闭包应捕获所需原生 View，避免在引用释放后重新解析；**严禁将绑定/注册句柄作为 value 存入 `WeakHashMap<View, ...>`**，以免反向强引用形成永久泄漏环。资源、主题、attach、binding 分别管理代际，安装外部资源权威时必须由上游权威触发失效。
+借用的 View 保持调用方所有权。单 listener 槽（如 `session.click` 占用的 `"event:click"`）需明确授权；清理闭包应捕获所需原生 View，避免在引用释放后重新解析；不要将绑定或注册句柄作为 value 存入 `WeakHashMap<View, ...>`，以免反向强引用造成内存泄漏。资源、主题、attach、binding 分别管理代际，安装外部资源源时须由上游触发失效。
 
 普通会话只有一个帧驱动；Android 桥将 UI 更新并入上游同一帧通道并复用其主线程派发器。Lumen 桥保留 `"background"` 属性槽（与 Drawable 的 `UiSession.bindRecipeBackground` 共享互斥表，与 `UiSession.bindRecipeForeground` 共存），避免两个系统争写背景或动效状态。
 
@@ -40,7 +40,7 @@ View 与会话操作在主线程执行（跨线程后台投递见 `submitStateAs
 
 `StateValue` 为封闭纯数据类型。codec 版本、组件 schema 与 SPI 分别演进；未知版本须明确拒绝或迁移。`StableIdStore` 保存稳定映射并检查冲突，不使用字符串 hash 冒充稳定身份。
 
-应用应先恢复权威模型，再由 `ViewRestoration` 在布局后恢复焦点、选区与滚动。用户交互可调用 `userInteracted()` 撤销旧恢复。自定义控件的私有 hierarchy state 需要专门适配。应用须明确划分业务模型与 Android 原生状态保存职责，避免恢复两次覆盖输入。
+应用应先恢复业务数据模型，再由 `ViewRestoration` 在布局后恢复焦点、选区与滚动。用户交互可调用 `userInteracted()` 撤销旧恢复。自定义控件的私有 hierarchy state 需要专门适配。应用须明确划分业务模型与 Android 原生状态保存职责，避免恢复两次覆盖输入。
 
 `RegistrySnapshot` 安装时检查 SPI、能力、依赖环、重复 id 与显式覆盖，一次 `resolve` 取得直接工厂 handle。构造异常不会切换 provider 重试；调用者闭包不应存入全局 `Context` 或 receiver 缓存。
 

@@ -10,13 +10,13 @@
 
 **独立运行是默认能力，桥接仅作增强**。MeguvizUI 不强依赖 MeguvizAndroid、MeguvizDrawable、MeguvizRef 或 Lumen；各兄弟库也可脱离 MeguvizUI 独立使用。仅在工程实际使用对应宿主能力时才添加对应的桥模块。
 
-## Maven Central 与源码构建状态（`1.2.0`）
+## Maven Central 与源码构建状态（仓库 `1.2.3` / Central `1.2.0`）
 
-| 桥接模块 | Maven 制品 | 上游依赖（全部 Maven Central，零 JitPack） | 当前分发状态 |
+| 桥接模块 | Maven 制品（仓库 `1.2.3`） | 上游依赖（全部 Maven Central，零 JitPack） | 当前分发状态 |
 | --- | --- | --- | --- |
-| Ref 桥（`ui-ref-bridge`） | `meguviz-ui-ref-bridge:1.2.0` | `io.github.jichuo1.meguviz:meguviz-ref-core:1.2.0` | 已发布到 Maven Central（含在 `meguviz-bom:1.2.0`） |
-| Android 桥（`ui-android-bridge`） | `meguviz-ui-android-bridge:1.2.0` | `io.github.jichuo1.meguviz:meguviz-android-runtime:1.2.0`、`meguviz-android-window:1.2.0` | 已发布到 Maven Central（含在 `meguviz-bom:1.2.0`） |
-| Lumen 桥（`ui-lumen-bridge`） | `meguviz-ui-lumen-bridge:1.2.0` | `io.github.jichuo1:lumen-engine:1.6.6` | **尚未发布到 Central**，仅支持源码启用 `-PenableLumen=true` 本地构建（参见 [Lumen 桥接指南](guides/bridges-lumen.md)） |
+| Ref 桥（`ui-ref-bridge`） | `meguviz-ui-ref-bridge:1.2.3` | `io.github.jichuo1.meguviz:meguviz-ref-core:1.2.0` | Central 已发布 `1.2.0`（含在 `meguviz-bom:1.2.0`） |
+| Android 桥（`ui-android-bridge`） | `meguviz-ui-android-bridge:1.2.3` | `io.github.jichuo1.meguviz:meguviz-android-runtime:1.2.0`、`meguviz-android-window:1.2.0` | Central 已发布 `1.2.0`（含在 `meguviz-bom:1.2.0`） |
+| Lumen 桥（`ui-lumen-bridge`） | `meguviz-ui-lumen-bridge:1.2.3` | `io.github.jichuo1:lumen-engine:1.6.6` | **尚未发布到 Central**，仅支持源码启用 `-PenableLumen=true` 本地构建（参见 [Lumen 桥接指南](guides/bridges-lumen.md)） |
 
 ## 源码联调本地上游 `-SNAPSHOT`
 
@@ -32,7 +32,7 @@ python scripts/import-upstream-candidates.py --repository <android-maven-reposit
 
 - **Lumen 桥**：使用真实 Maven Central `lumen-engine:1.6.6` 的 `LumenSurfaceSession`、`LumenSurfaceBinding` 与 `LumenPrismGlass`，为宿主保留 `"background"` 属性槽；当前 `main` 新增 `LumenSurfaceEnhancements`、`LumenContentSource`（`@JvmName("bindSource")`）、托管棱镜 `bindPrism` / `PrismRegistration` 及 `SurfaceRegistration.{isClosed, updateEnhancements, setQualityPressure, notifyPositionChanged}`；材质、采样与动画由 Lumen 管理，是否随桥关闭由 `ownsSession` 决定（默认 `false`）。
 - **Ref 桥**：使用真实 `CodeScope`、`QuerySpec`、`ConstructorPlan` 与 `MethodPlan`；UI 侧持有独立 receiver lease，同时检查代码域 epoch 与 `ViewRef` 生命周期，不伪造上游接口，也不维护全局 receiver 缓存。
-- **Android 桥**：使用真实 `WindowSession`、`FrameScheduler.FrameChannel` 与 `ResourceState` 权威；在同一上游帧回调中执行有界 UI drain。当前 `main` 中 `AndroidUiBinding.open(window, root)` 经 3 参 `UiSession` 直接复用 `window.dispatcher()` 消除重复主 `Handler`，另提供轻量 `AndroidUiBinding.openFrameDriver(...)` 与公开 `AndroidWindowFrameDriver` 供独立 `UiScheduler` 共享窗口帧通道。必须先关闭 `AndroidUiBinding`（或 `AndroidWindowFrameDriver`），再关闭共享窗口或 `FrameScheduler`。
+- **Android 桥**：使用真实 `WindowSession`、`FrameScheduler.FrameChannel` 与 `ResourceState` 资源状态；在同一上游帧回调中执行有界 UI drain。在 `1.2.3` 中 `AndroidUiBinding.open(window, root)` 经 3 参 `UiSession` 直接复用 `window.dispatcher()` 避免重复创建主 `Handler`，另提供轻量 `AndroidUiBinding.openFrameDriver(...)` 与公开 `AndroidWindowFrameDriver` 供独立 `UiScheduler` 共享窗口帧通道。必须先关闭 `AndroidUiBinding`（或 `AndroidWindowFrameDriver`），再关闭共享窗口或 `FrameScheduler`。
 
 ## 联合快路径与后台任务
 
@@ -40,7 +40,7 @@ python scripts/import-upstream-candidates.py --repository <android-maven-reposit
 - 有 `WindowSession` 时优先使用 `AndroidUiBinding.open(window, root)`（完整会话）或 `AndroidUiBinding.openFrameDriver(window, root)`（`[main]`，独立调度器）复用上游帧通道与派发器，不在同一回调外另建孤立的 `ChoreographerFrameDriver` 或多余 `Handler`。
 - `UiSession`、属性绑定与帧通道的创建及关闭都在主线程完成。后台线程只准备纯数据结果，再通过 `UiSession.submitStateAsync` / `submitCommandAsync` 或宿主有界 mailbox 投递回主线程。
 - 状态通道只适合允许覆盖中间值的展示属性；需保留次数的交互与业务操作走命令通道。取消、过期与投递拒绝均应显式清理，不通过改大成无界队列掩盖背压。
-- 与 Drawable 联动时，`Drawable` 的 single-flight 缓存共享的是已准备结果，多订阅者各自遵守安装与释放契约，不能销毁同一缓存实例；严禁将任何绑定或注册句柄存入 `WeakHashMap<View, ...>`。
+- 与 Drawable 联动时，`Drawable` 的 single-flight 缓存共享的是已准备结果，多订阅者各自遵守安装与释放契约，不能销毁同一缓存实例；不要将绑定或注册句柄存入 `WeakHashMap<View, ...>`。
 
 ## 适用范围与验证说明
 

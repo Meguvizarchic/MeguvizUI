@@ -14,7 +14,7 @@ interface UiFrameDriver {
 fun interface FrameTicket { fun cancel() }
 ```
 
-`requestFrame` 必须**异步**投递一次帧机会，绝不能在调用栈内同步调用 `callback`；同步回调会让调度器进入 `FAULTED`。源码：`ui-core/.../scheduler/UiFrameDriver.kt`。
+`requestFrame` 必须**异步**投递一次帧机会，不能在调用栈内同步调用 `callback`；同步回调会让调度器进入 `FAULTED`。源码：`ui-core/.../scheduler/UiFrameDriver.kt`。
 
 默认平台驱动为 `ChoreographerFrameDriver`（`owner = "android.choreographer"`）：
 - API `33+` 使用 `Choreographer.postVsyncCallback`，在回调中**立即复制** `frameTimeNanos` 与 `preferredFrameTimeline.deadlineNanos`，生成 `FrameBudget(deadlineNanos = ..., estimated = false)`。

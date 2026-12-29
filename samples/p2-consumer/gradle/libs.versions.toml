@@ -2,7 +2,7 @@
 agp = "9.5.3"
 kotlin = "2.5.0"
 ksp = "2.3.16"
-meguviz = "1.2.0"
+meguviz = "1.2.3"
 
 [libraries]
 widgets = { module = "io.github.jichuo1.meguviz:meguviz-ui-widgets", version.ref = "meguviz" }

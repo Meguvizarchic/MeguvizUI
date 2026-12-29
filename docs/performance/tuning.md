@@ -20,7 +20,7 @@
 - **模型不可变（所有参与 `stableId` 与 `itemCallback` 的字段均为 `val`）**：使用不带 `snapshotItem` 的 4 参构造器，主线程每次提交只做一次整体数组拷贝。
 - **模型包含可变字段**：必须提供 `snapshotItem` 逐项复制可变字段，避免后台 Diff 读写竞态。
 - **双端零分配队列**：内部 `LatestWork` 在当前 `main` 采用双执行槽复用，最多运行 1 个 Diff 任务并排队 1 个最新输入，突发提交下 owner 与 worker 线程队列分配均为 **`0 B`**。
-- **适用边界**：不可把必须按次执行的业务操作放入列表提交；需要拖拽期同步原地 `notifyItemMoved` 的排序列表与强制异步 Diff 语义冲突，应保留原生 `RecyclerView.Adapter` 而不强行迁移。`main` 新增 `onFailedToRecycleView` 自动兜底清理未回收 holder；调用 `close()` 前仍须先从所有 `RecyclerView` 解绑。
+- **适用边界**：不可把必须按次执行的业务操作放入列表提交；需要拖拽期同步原地 `notifyItemMoved` 的排序列表与强制异步 Diff 语义冲突，应保留原生 `RecyclerView.Adapter` 而不强行迁移。`main` 新增 `onFailedToRecycleView` 自动清理未回收 holder；调用 `close()` 前仍须先从所有 `RecyclerView` 解绑。
 
 ### 1.2 `ui-text`
 

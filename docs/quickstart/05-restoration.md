@@ -6,7 +6,7 @@
 
 正确的初始化顺序：
 
-1. 先恢复应用权威模型（如 `count`、`draft`）。
+1. 先恢复应用业务数据模型（如 `count`、`draft`）。
 2. 构建并挂载 `View`，用恢复的模型填充文本或状态。
 3. 使用 `register(path, ref, root)` 登记需要恢复表现状态的节点。
 4. 调用 `restoreAfterLayout(root)`，在布局完成后恢复焦点、选区和滚动。
@@ -39,7 +39,7 @@ class MainActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
-        // 1. 先恢复权威模型。
+        // 1. 先恢复业务数据模型。
         count = savedInstanceState?.getInt("count") ?: 0
         draft = savedInstanceState?.getString("draft").orEmpty()
 

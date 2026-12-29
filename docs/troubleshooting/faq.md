@@ -2,7 +2,7 @@
 
 本文按「现象 → 原因 → 排查 → 解决」处理 MeguvizUI 自身抛出的异常。完整的逐字消息清单见[错误目录](error-catalog.md)。
 
-**口径与适用范围**
+**说明与适用范围**
 
 - 只覆盖本仓库 `1.2.0` 源码中的异常消息（均为源码逐字引用）。MeguvizAndroid、MeguvizDrawable、Lumen 等上游库抛出的消息不在本仓库，本文仅标注调用点与排查方向。
 - `1.2.0` 中包含 `openMeguvizUi`、`submitStateAsync` / `submitCommandAsync`、`ui-frame-shared`、`ui-android-bridge` 与 `ui-ref-bridge` 在内的 12 个制品均已发布到 Maven Central；仅 `ui-lumen-bridge` 暂未发布到 Central。
@@ -193,11 +193,11 @@
 - **原因 1**：在 `register` / `restoreAfterLayout` 之后又调用了 `userInteracted()`。`userInteracted()` 会递增交互代际并取消待恢复（`ViewRestoration.kt`）；`restoreAfterLayout` 只在代际一致时恢复。输入控制器应在记录新意图前调用它。
 - **原因 2**：`restoreAfterLayout(root)` 只在 `root.isLaidOut` 后触发一次；布局未完成时不会恢复。
 - **原因 3**：`ref.token(resources = true)` 已失效（theme / resource / attach 代际变化），恢复被跳过。
-- **原因 4**：保存的是 `ViewPresentation`（focus/scroll/selection），不包含文本内容；文本必须来自应用权威模型（`ViewRestoration.kt` 注释、`docs/api-semantics.md`）。
+- **原因 4**：保存的是 `ViewPresentation`（focus/scroll/selection），不包含文本内容；文本必须来自应用业务数据模型（`ViewRestoration.kt` 注释、`docs/api-semantics.md`）。
 
 ### Q: 正确的恢复顺序
 
-1. 应用先恢复权威模型（包括编辑框文本）。
+1. 应用先恢复业务数据模型（包括编辑框文本）。
 2. 构建节点并挂载。
 3. `ViewRestoration.register(path, ref, root)` 登记稳定 id。
 4. `restoreAfterLayout(root)`，布局后恢复焦点、选择、滚动。
@@ -327,7 +327,7 @@
 
 ### Q: 为什么不能用 `WeakHashMap<View, Binding>` 缓存绑定或桥接注册？
 
-`PropertyBinding`、`SurfaceRegistration`、`PrismRegistration`、`RefViewLease`、`Drawable` 等对象经内部会话或回调链间接强引用目标 `View`。在 `WeakHashMap` 中，一旦 value 直接或间接强引用了 key，GC 便永远无法回收 key 与 value，形成永久内存泄漏环！请始终通过 `UiSession`、`session.onRelease(ref)` 或显式字段 + `close()` 管理这些句柄的生命周期。
+`PropertyBinding`、`SurfaceRegistration`、`PrismRegistration`、`RefViewLease`、`Drawable` 等对象经内部会话或回调链间接强引用目标 `View`。在 `WeakHashMap` 中，一旦 value 直接或间接强引用了 key，GC 便无法回收 key 与 value，导致内存泄漏。请始终通过 `UiSession`、`session.onRelease(ref)` 或显式字段 + `close()` 管理这些句柄的生命周期。
 
 ### Q: 桥的生命周期所有权？
 

@@ -15,15 +15,17 @@ MeguvizUI 用 Kotlin 创建和管理 Android 原生 View，也能绑定 XML 加�
 
 在 Gradle 仓库配置中启用 `google()` 与 `mavenCentral()`（**零 JitPack**）。Android 项目要求 `compileSdk 37+`、`minSdk 27+`、Java 字节码目标 `17`（JDK `17`）：
 
-- **Maven Central 已发布 `1.2.0` 制品**：以 Kotlin `2.4.21` 编译（元数据 `2.4.0`），消费工程至少需要 **Kotlin `2.3+`**。
-- **当前 `main` 源码基线（下一发布版预备）**：Gradle `9.9.4`、AGP `9.5.3`、Kotlin `2.5.0`（元数据 `2.5.0`，源码构建消费方需 **Kotlin `2.4+`**，推荐 `2.5.0`）、KSP `2.3.16`、JDK `17` 不变。
+- **当前仓库 / `main` 发布版本（`1.2.3`）**：Gradle `9.9.4`、AGP `9.5.3`、Kotlin `2.5.0`（元数据 `2.5.0`，消费方需 **Kotlin `2.4+`**，推荐 `2.5.0`）、KSP `2.3.16`、JDK `17` 不变，包含下文标注 `1.2.3` / `main` 的全部快路径与新增 API。
+- **历史 Maven Central 已发布基线（`1.2.0`）**：以 Kotlin `2.4.21` 编译（元数据 `2.4.0`），消费工程至少需要 **Kotlin `2.3+`**；在 `1.2.3` 上线 Maven Central 前，通过 `meguviz-bom:1.2.0` 从 Central 解析仍为 `1.2.0`。
 
-推荐通过家族 BOM `io.github.jichuo1.meguviz:meguviz-bom:1.2.0` 对齐版本，常规界面引入 `meguviz-ui-widgets`（自动传递依赖 `meguviz-ui-core`）：
+常规界面引入 `meguviz-ui-widgets`（自动传递依赖 `meguviz-ui-core`）：
 
 ```kotlin
 dependencies {
-    implementation(platform("io.github.jichuo1.meguviz:meguviz-bom:1.2.0"))
-    implementation("io.github.jichuo1.meguviz:meguviz-ui-widgets")
+    implementation("io.github.jichuo1.meguviz:meguviz-ui-widgets:1.2.3")
+    // 若通过 Maven Central 当前已发布的 1.2.0 家族 BOM 接入：
+    // implementation(platform("io.github.jichuo1.meguviz:meguviz-bom:1.2.0"))
+    // implementation("io.github.jichuo1.meguviz:meguviz-ui-widgets")
 }
 ```
 
@@ -51,16 +53,16 @@ class MainActivity : Activity() {
 
 ## 场景选型与核心快路径
 
-| 场景 | 推荐入口（快路径） | 关键收益与避坑 |
+| 场景 | 推荐入口（快路径） | 说明 |
 | --- | --- | --- |
 | 普通 `Activity` 一行接入 | `openMeguvizUi()` / Java `UiScopeKt.openMeguvizUi(this)` + `String` key 挂载 | 幂等、弱引用销毁钩子自动反注册、零 AndroidX |
 | 高频展示属性刷新 | 一次 `ref.bind(Properties.plainText()/textColor()/visibility())` 后重复 `binding.submit(v)` | `coalescible = true` 自动走内部 `submitStateWithValue` 零闭包快路径 + 单例 `PropertySpec` + 列式表稳态 `0–16 B` |
 | 后台线程合流刷新 | `session.submitStateAsync` / `submitCommandAsync` | N 次后台更新折叠为 1 次主线程派发，替代高频 `Handler.post` |
-| `MeguvizAndroid` 窗口协同 | 完整会话用 `AndroidUiBinding.open(window, root)`；仅复用帧通道用 `AndroidUiBinding.openFrameDriver(...)`（`main`） | 共享上游同帧通道、资源权威与 `OwnerThreadDispatcher`（消重复 `Handler`） |
-| 列表突发 Diff / 长纯文本 / 预热 | 4 参不可变 `UiListAdapter`、`PrecomputedTextBinding(enabled = true)`、5 参 `PrewarmWork(..., isNeeded = ...)`（`main`） | `LatestWork`/`LatestTextWork` owner 与 worker 双端 `0 B`；`isNeeded` 跳过已建页面不空耗帧 |
-| Lumen 1.6.6 玻璃 / 棱镜协同 | `LumenUiBridge.bind` / `bindSource` / `bindPrism`（`main`，基于 Central `lumen-engine:1.6.6`） | 与 `UiSession.bindRecipeBackground` 共享 `"background"` 互斥防双写；切勿用 `WeakHashMap<View, Binding>` 造成反向强引用泄漏环 |
+| `MeguvizAndroid` 窗口协同 | 完整会话用 `AndroidUiBinding.open(window, root)`；仅复用帧通道用 `AndroidUiBinding.openFrameDriver(...)`（`1.2.3`） | 共享上游同帧通道、外部资源源与 `OwnerThreadDispatcher`（避免重复 `Handler`） |
+| 列表突发 Diff / 长纯文本 / 预热 | 4 参不可变 `UiListAdapter`、`PrecomputedTextBinding(enabled = true)`、5 参 `PrewarmWork(..., isNeeded = ...)`（`1.2.3`） | `LatestWork`/`LatestTextWork` owner 与 worker 双端 `0 B`；`isNeeded` 跳过已建页面不空耗帧 |
+| Lumen 1.6.6 玻璃 / 棱镜协同 | `LumenUiBridge.bind` / `bindSource` / `bindPrism`（`1.2.3`，基于 Central `lumen-engine:1.6.6`） | 与 `UiSession.bindRecipeBackground` 共享 `"background"` 互斥防双写；切勿用 `WeakHashMap<View, Binding>` 造成反向强引用泄漏 |
 
-> 详细“笨拙旧写法 vs 推荐快路径” 9 组对照见 [迁移对照与排障](.agents/skills/meguviz-ui/references/migration-patterns.md) 与 [性能调优](docs/performance/tuning.md)。标注 `main` 的符号为当前 `main` / 下一发布版预备增量，尚未包含在已冻结的 Maven Central `1.2.0` 制品中。
+> 详细“常见误区 vs 推荐写法” 9 组对照见 [迁移对照与排障](.agents/skills/meguviz-ui/references/migration-patterns.md) 与 [性能调优](docs/performance/tuning.md)。标注 `1.2.3` / `main` 的符号尚未包含在已发布的 Maven Central `1.2.0` 制品中。
 
 ## 按需添加能力（Maven Central `1.2.0`）
 

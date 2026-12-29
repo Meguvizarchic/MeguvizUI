@@ -66,7 +66,7 @@ enum class PropertyOwnership { EXCLUSIVE, SHARED_READ, ALWAYS_WRITE }
 ```
 
 - `EXCLUSIVE`：假设该属性完全由本绑定独占。写入后优先通过 `read` 读回确认值（未提供 `read` 时退回使用写入值）缓存起来用于下次对比；存在外部写入方时不可用。
-- `SHARED_READ`：每次 apply 前通过 `read` 读取当前真实值，若 `equivalent` 判定与新值相等且 `comparisonAllowed` 为真则跳过写入。适合存在外部修改但需要对齐当前权威值的场景。
+- `SHARED_READ`：每次 apply 前通过 `read` 读取当前真实值，若 `equivalent` 判定与新值相等且 `comparisonAllowed` 为真则跳过写入。适合存在外部修改但需要对齐当前实际值的场景。
 - `ALWAYS_WRITE`：不读回、不比较、不缓存，每次提交均执行 `write`。这是最保守的默认行为，不会误删副作用。
 
 ### `coalescible` 与提交通道（零闭包快路径）
@@ -95,7 +95,7 @@ resourceSensitive = true
 
 - `String` 等不可变类型可使用默认 `snapshot`；`CharSequence`、span、集合等可变类型必须主动拷贝。
 - 普通纯展示值可声明 `equivalent = { a, b -> a == b }`；富文本切勿按 `toString()` 比较去重。
-- 涉及主题色或资源引用的属性声明 `resourceSensitive = true`；原位换肤时需由应用调用 `session.invalidateTheme()` 或触发上游资源权威失效。
+- 涉及主题色或资源引用的属性声明 `resourceSensitive = true`；原位换肤时需由应用调用 `session.invalidateTheme()` 或触发上游外部资源源失效。
 
 ## 内置 `Properties` 选型对照
 

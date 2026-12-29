@@ -1,8 +1,8 @@
 # MeguvizUI API 与模块速查
 
-本文档汇总 MeguvizUI 的全部制品坐标、双轨工具链要求（已发布 Maven Central `1.2.0` vs 当前 `main`）、核心 API 签名及与家族其他库的边界。
+本文档汇总 MeguvizUI 的全部制品坐标、工具链要求（已发布 Maven Central `1.2.0` 与当前 `main` `1.2.3`）、核心 API 签名及与家族其他库的边界。
 
-## 1. 工具链与双轨发布要求
+## 1. 工具链与发布要求
 
 来源：`gradle/libs.versions.toml`、`gradle/wrapper/gradle-wrapper.properties`、`gradle.properties` 及各模块 `build.gradle.kts`。
 
@@ -11,20 +11,20 @@
 | `compileSdk` | `37` 或更新版本 | 库模块均在 `compileSdk = 37` 下编译与验证 |
 | `minSdk` | `27` | 消费工程的 `minSdk` 不得低于 `27` |
 | JDK / 字节码目标 | JDK `17`（`JVM_17`） | 全部 Android 与 JVM 模块固定 `JavaVersion.VERSION_17`（`major = 61`），未变更 |
-| Kotlin 编译器（双轨） | Central `1.2.0` 需 `2.3+`；`main` 源码需 `2.4+` | 已发布 Central `1.2.0` 制品为 Kotlin `2.4.21`（元数据 `2.4.0`）；当前 `main` 以 Kotlin `2.5.0` 编译（实测元数据 `2.5.0`，推荐 `2.5.0`） |
+| Kotlin 编译器 | Central `1.2.0` 需 `2.3+`；`main` 源码需 `2.4+` | 已发布 Central `1.2.0` 制品为 Kotlin `2.4.21`（元数据 `2.4.0`）；当前 `main` 以 Kotlin `2.5.0` 编译（实测元数据 `2.5.0`，推荐 `2.5.0`） |
 | KSP（仅 Codegen） | `2.3.16`（`main` 基线） | 仅使用 `meguviz-ui-codegen` 时需要启用 `com.google.devtools.ksp` 插件（已发布 `1.2.0` 为 `2.3.12`） |
 | Gradle / AGP 基线 | Gradle `9.9.4` / AGP `9.5.3` | 当前 `main` 源码构建锁定的版本基线（Android 模块使用 AGP 内置 Kotlin） |
 | Maven 仓库 | `google()` 与 `mavenCentral()` | **零 JitPack**：`ui-lumen-bridge` 亦直接从 Maven Central 解析 `io.github.jichuo1:lumen-engine:1.6.6` |
 
-> **发布边界提示**：Maven Central 已发布的 `1.2.0` 制品遵循不可变原则。下文中标注 **`[main / 下一版]`** 的新增公开符号属于当前 `main` 工作树（本地 `publishCandidate` 或下一版本可用），尚未包含在已冻结的 Central `1.2.0` 制品中。
+> **发布边界提示**：当前仓库版本已提升至 **`1.2.3`**（`main`）；Maven Central 已发布的 `1.2.0` 制品遵循不可变原则。下文中标注 **`[main / 下一版]`** 的新增公开符号包含于 `1.2.3`，尚未包含在已冻结的 Central `1.2.0` 制品中。
 
-## 2. Maven 制品与版本口径（`1.2.0`）
+## 2. Maven 制品与版本说明（仓库 `1.2.3` / Central `1.2.0`）
 
-统一 BOM：`io.github.jichuo1.meguviz:meguviz-bom:1.2.0`（已发布到 Maven Central，集中对齐家族 33 个 `1.2.0` 制品）。
+统一 BOM（Central 已发布）：`io.github.jichuo1.meguviz:meguviz-bom:1.2.0`（集中对齐家族 33 个 `1.2.0` 制品）。
 
-### 2.1 已发布到 Maven Central 的 12 个制品
+### 2.1 已发布到 Maven Central 的 12 个制品（Central `1.2.0`，仓库 `1.2.3`）
 
-groupId 均为 `io.github.jichuo1.meguviz`，version 均为 `1.2.0`。
+groupId 均为 `io.github.jichuo1.meguviz`，当前仓库 `meguviz.version` 为 `1.2.3`（Central 已发布 `1.2.0`）。
 
 | 源码模块 | artifactId | 核心职责与传递依赖 | 源码开关 |
 | --- | --- | --- | --- |
@@ -32,7 +32,7 @@ groupId 均为 `io.github.jichuo1.meguviz`，version 均为 `1.2.0`。
 | `:ui-widgets` | `meguviz-ui-widgets` | `openMeguvizUi()`、`ParentScope` / `FrameScope` / `LinearScope`、`Framework`、内置单例 `Properties`（`api` 传递 `ui-core`） | 默认开启 |
 | `:ui-plan` | `meguviz-ui-plan` | `UiPlan`、`PlanNode`、`PlanComponent`、分阶段验证/解析/绑定/挂载（`api` 传递 `ui-core`） | `-PenablePlan=true` |
 | `:ui-codegen-api` | `meguviz-ui-codegen-api` | `@GenerateUiFactory(id, schema)` 编译期源码注解 | `-PenableCodegen=true` |
-| `:ui-codegen` | `meguviz-ui-codegen` | KSP 符号处理器 `UiFactoryProcessorProvider`（当前 `main` 依赖 `symbol-processing-api:2.3.16`） | `-PenableCodegen=true` |
+| `:ui-codegen` | `meguviz-ui-codegen` | KSP 符号处理器 `UiFactoryProcessorProvider`（当前 `1.2.3` 依赖 `symbol-processing-api:2.3.16`） | `-PenableCodegen=true` |
 | `:ui-recycler` | `meguviz-ui-recycler` | `UiListAdapter` 后台有界 Diff 列表适配（`api` 传递 `ui-core` 与 `recyclerview:1.4.0`） | `-PenableRecycler=true` |
 | `:ui-text` | `meguviz-ui-text` | `PrecomputedTextBinding` 长纯文本异步预计算（`api` 传递 `ui-core`） | `-PenableText=true` |
 | `:ui-layouts` | `meguviz-ui-layouts` | `nativeRow` 与 `NativeRowConstraints` 受限横向行（`api` 传递 `ui-widgets`） | `-PenableLayouts=true` |
@@ -47,7 +47,7 @@ groupId 均为 `io.github.jichuo1.meguviz`，version 均为 `1.2.0`。
 
 | 源码模块 | artifactId | 当前状态与使用方式 |
 | --- | --- | --- |
-| `:ui-lumen-bridge` | `meguviz-ui-lumen-bridge:1.2.0` | **尚未发布到 Maven Central**，仅可源码构建启用 `-PenableLumen=true` 并通过 `publishCandidate` 生成本地 Maven 仓库消费。源码 `gradle/libs.versions.toml` 锁定 **Maven Central `io.github.jichuo1:lumen-engine:1.6.6`**（零 JitPack，无需额外仓库配置）。 |
+| `:ui-lumen-bridge` | `meguviz-ui-lumen-bridge:1.2.3` | **尚未发布到 Maven Central**，仅可源码构建启用 `-PenableLumen=true` 并通过 `publishCandidate` 生成本地 Maven 仓库消费。源码 `gradle/libs.versions.toml` 锁定 **Maven Central `io.github.jichuo1:lumen-engine:1.6.6`**（零 JitPack，无需额外仓库配置）。 |
 
 ### 2.3 Gradle 依赖配置模板（含 BOM 与 KSP 提醒）
 
@@ -223,17 +223,17 @@ class UiScheduler(
 | `ParentScope.nativeRow` / `NativeRowConstraints` | `io.github.jichuo1.meguviz.ui.layouts` | 受限横向 `LinearLayout`，限制初始子控件数 `1..32`（默认 `8`） |
 | `UiPrewarmer` / `PrewarmWork` | `io.github.jichuo1.meguviz.ui.prewarm` | 复用调度器每帧至多 1 个预热单元；新增 5 参构造与 `isNeeded` 预判谓词 `[main]`（跳步不耗帧） |
 | `SharedFrameDriver` / `ChoreographerFrameSource` | `io.github.jichuo1.meguviz.ui.frames` | 同主线程多 `UiSession` 合流到单次平台帧回调；上限 256 个待处理请求，轮转起点防尾饥饿 |
-| `AndroidUiBinding` / `AndroidWindowFrameDriver` / `AndroidFrameDriver` | `io.github.jichuo1.meguviz.ui.android` | `open(window, root)` 接入 `WindowSession` 帧通道、资源权威并复用 `window.dispatcher()`；新增公开 `AndroidWindowFrameDriver`（含 `isClosed`）与 `AndroidUiBinding.openFrameDriver(window, root)` / `openFrameDriver(window, identity, initiallyAttached)` `[main]` |
+| `AndroidUiBinding` / `AndroidWindowFrameDriver` / `AndroidFrameDriver` | `io.github.jichuo1.meguviz.ui.android` | `open(window, root)` 接入 `WindowSession` 帧通道、外部资源源并复用 `window.dispatcher()`；新增公开 `AndroidWindowFrameDriver`（含 `isClosed`）与 `AndroidUiBinding.openFrameDriver(window, root)` / `openFrameDriver(window, identity, initiallyAttached)` `[1.2.3]` |
 | `RefBindingSession.attach(ui, code)` | `io.github.jichuo1.meguviz.ui.ref` | 借用 `CodeScope` 创建 `RefViewFactory` 与 `RefViewLease` |
-| `LumenUiBridge` / `SurfaceRegistration` / `PrismRegistration` | `io.github.jichuo1.meguviz.ui.lumen` | 占用 `"background"` 槽，基于 Central `lumen-engine:1.6.6`；`[main]` 新增 `bind(..., enhancements)`、`@JvmName("bindSource") bind(..., LumenContentSource[, enhancements])`、`bindPrism(ref, palette, options, source: View?) -> PrismRegistration` 与 `SurfaceRegistration.{isClosed, updateEnhancements, setQualityPressure, notifyPositionChanged}` |
+| `LumenUiBridge` / `SurfaceRegistration` / `PrismRegistration` | `io.github.jichuo1.meguviz.ui.lumen` | 占用 `"background"` 槽，基于 Central `lumen-engine:1.6.6`；`[1.2.3]` 新增 `bind(..., enhancements)`、`@JvmName("bindSource") bind(..., LumenContentSource[, enhancements])`、`bindPrism(ref, palette, options, source: View?) -> PrismRegistration` 与 `SurfaceRegistration.{isClosed, updateEnhancements, setQualityPressure, notifyPositionChanged}` |
 
 ## 4. 家族跨库协同边界
 
 - **单独使用 MeguvizUI**：标准 Android `Activity` / `Fragment` 直接用 `openMeguvizUi()` 或 `UiSession(CreationEnvironment(context))`，不引入任何桥模块。
-- **与 `MeguvizAndroid` 配合**：存在 `WindowSession` 时才引入 `meguviz-ui-android-bridge`。需要完整会话用 `AndroidUiBinding.open(window, root)`；仅需独立 `UiScheduler` 共享窗口帧通道时用 `AndroidUiBinding.openFrameDriver(window, root)`（`[main]`），不要另建孤立的 `ChoreographerFrameDriver` 或第二套 `Handler`。
+- **与 `MeguvizAndroid` 配合**：存在 `WindowSession` 时才引入 `meguviz-ui-android-bridge`。需要完整会话用 `AndroidUiBinding.open(window, root)`；仅需独立 `UiScheduler` 共享窗口帧通道时用 `AndroidUiBinding.openFrameDriver(window, root)`（`[1.2.3]`），不要另建孤立的 `ChoreographerFrameDriver` 或第二套 `Handler`。
 - **与 `MeguvizRef` 配合**：仅动态加载未知 `View` 类或延迟方法调用时引入 `meguviz-ui-ref-bridge`；静态已知类型直接写 Kotlin 工厂或 `@GenerateUiFactory`。
 - **与 `MeguvizDrawable` / `Lumen` 的冲突避让与前景共存**：
   - `LumenUiBridge`（`bind`/`bindSource`/`bindPrism`）与 `MeguvizDrawable` 的 `UiSession.bindRecipeBackground(ref)` **共享同一 `UiSession` 节点的 `"background"` 属性占位表**，同节点混用会在运行时主动抛出 `Conflicting visual property owner` / `Property already owned: background`；
   - 若需在 Lumen 玻璃背景上叠加 Drawable 前景（如按压态/边框），可使用 `MeguvizDrawable` 的 `UiSession.bindRecipeForeground(ref)`（占用 `"foreground"` 槽，与 `"background"` 互斥无冲突）；
   - 仅当绕过 `UiSession` 直接混用 `MeguvizDrawable` 独立的 `LumenSurfaceBridge`（走 `BindingScope.claim`）与外部 `LumenSurfaceSession.bind` 时，两套注册表互不可见且后绑会覆盖前绑。
-- **内存泄漏红线**：严禁将 `PropertyBinding`、`SurfaceRegistration`、`PrismRegistration`、`RefViewLease`、`Drawable` 等对象作为 value 存入 `WeakHashMap<View, ...>`，因它们间接强引用目标 `View` 会导致永久泄漏环。
+- **避免内存泄漏**：请勿将 `PropertyBinding`、`SurfaceRegistration`、`PrismRegistration`、`RefViewLease`、`Drawable` 等对象作为 value 存入 `WeakHashMap<View, ...>`，它们间接强引用目标 `View` 会形成强引用环导致无法回收。
