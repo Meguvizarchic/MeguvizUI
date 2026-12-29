@@ -110,7 +110,7 @@ fun frameParams(width: Int = MatchParent, height: Int = WrapContent,
                 configure: FrameLayout.LayoutParams.() -> Unit = {}): FrameLayout.LayoutParams
 ```
 
-`Dp` / `Sp` 是值类型，按当前 `Context` 的 `displayMetrics` 换算：
+`Dp` / `Sp` 是值类型，按当前 `Context` 的 `displayMetrics` 换算（当前 `main` 中会校验 `value.isFinite()`，拒绝 `NaN`/`±Infinity`）：
 
 ```kotlin
 @JvmInline value class Dp(val value: Float) {
@@ -121,7 +121,7 @@ fun frameParams(width: Int = MatchParent, height: Int = WrapContent,
 }
 ```
 
-> `linear` 不会在 `configure` 里替你强制竖直方向；横向排布可使用 `nativeRow` 或自行设置 `orientation = LinearLayout.HORIZONTAL`。
+> `linear` 不会在 `configure` 里替你强制竖直方向；横向排布可使用 `nativeRow` 或自行设置 `orientation = LinearLayout.HORIZONTAL`。普通 `Activity` 可直接用 `openMeguvizUi()` 一步装配根容器、会话与 `FrameScope`。
 
 ## `nativeRow`（可选 `ui-layouts`）
 
@@ -167,7 +167,7 @@ FrameScope(session, root).nativeRow(ViewKey("row"), frameParams()) {
 - 同一 key 更换组件类型须先显式 `session.release(ref)` 再挂载，不提供隐式通用树 diff/reconcile。
 - `borrow` 无 parent 的根 View 时，若已有同 key 的根节点则抛出 `Duplicate root key: <value>`。
 
-挂载顺序为：占用 key → 工厂创建 → `configure` → `policy.attach` → 登记 `ViewRef`。工厂返回的 View 必须尚未挂载且未被当前会话管理；已有外部 `parent` 的 View 不会被自动拆走。
+挂载顺序为：占用 key → 工厂创建 → `configure` → 复核未提前挂载/未重复管理 → `policy.attach` → 登记 `ViewRef`。工厂返回的 View 必须尚未挂载且未被当前会话管理，`configure` 也不得把该 View 提前加入其他父容器；已有外部 `parent` 的 View 不会被自动拆走。
 
 ## 常见错误
 
@@ -176,6 +176,8 @@ FrameScope(session, root).nativeRow(ViewKey("row"), frameParams()) {
 | 将 `frameParams()` 传入 `LinearScope` | 编译期 LP 类型不匹配 | 改用 `linearParams()` |
 | 同父重复 `ViewKey` | `IllegalStateException: Duplicate key in parent` | 更换 key 或先 `release` |
 | 工厂返回已有 parent 的 View | `Factory returned an already parented View` | 复用既有视图改用 `borrow` / `transfer` |
+| `configure` 内提前把 View 加入父容器 | `Configure attached View to a parent before mount` | 保持 `configure` 仅配置属性，挂载由 `policy.attach` 完成 |
+| 向 `Dp`/`Sp` 传入 `NaN`/`Infinity` | `Dp value must be finite` / `Sp value must be finite` | 换算前先校验有限值 |
 | 在 `children` 内引用外层作用域 | `@UiDsl` 编译期拦截 | 使用内层作用域方法 |
 
 ## 来源

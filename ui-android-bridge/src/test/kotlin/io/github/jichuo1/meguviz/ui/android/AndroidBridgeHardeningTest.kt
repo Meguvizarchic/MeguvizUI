@@ -132,4 +132,30 @@ class AndroidBridgeHardeningTest {
         assertTrue(slot.hasPending())
         assertNotNull(slot.takePending())
     }
+
+    @Test
+    fun windowFrameDriverAndOpenFrameDriverFactoriesArePubliclyAccessible() {
+        val driverClass = AndroidWindowFrameDriver::class.java
+        assertTrue(java.lang.reflect.Modifier.isPublic(driverClass.modifiers))
+        assertNotNull(driverClass.getMethod("isClosed"))
+        assertNotNull(driverClass.getMethod("onClose", Function0::class.java))
+        assertNotNull(driverClass.getMethod("setAttached", Boolean::class.javaPrimitiveType))
+
+        val companionClass = AndroidUiBinding.Companion::class.java
+        assertNotNull(
+            companionClass.getMethod(
+                "openFrameDriver",
+                io.github.jichuo1.meguviz.android.window.WindowSession::class.java,
+                android.view.View::class.java,
+            ),
+        )
+        assertNotNull(
+            companionClass.getMethod(
+                "openFrameDriver",
+                io.github.jichuo1.meguviz.android.window.WindowSession::class.java,
+                Any::class.java,
+                Boolean::class.javaPrimitiveType,
+            ),
+        )
+    }
 }

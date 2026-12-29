@@ -154,6 +154,8 @@ class ChoreographerFrameSource : FrameSource {
                 deadline = data.preferredFrameTimeline.deadlineNanos.takeIf { it > 0 }
             } catch (_: Exception) {
                 // Platform timeline unavailable: keep an advisory budget instead of stalling.
+                if (frameTime <= 0L) frameTime = System.nanoTime()
+                deadline = null
             }
             consumer(FrameBudget(frameTime, deadline, deadline == null, SOURCE))
         }

@@ -32,20 +32,38 @@ import kotlin.math.roundToInt
 val MatchParent: Int = ViewGroup.LayoutParams.MATCH_PARENT
 val WrapContent: Int = ViewGroup.LayoutParams.WRAP_CONTENT
 
+/** Density-independent pixel value; [pixels] rejects `NaN` and `±Infinity` while allowing finite negative offsets. */
 @JvmInline value class Dp(val value: Float) {
-    fun pixels(context: Context): Int = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, value, context.resources.displayMetrics).roundToInt()
-}
-@JvmInline value class Sp(val value: Float) {
-    fun pixels(context: Context): Float = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_SP, value, context.resources.displayMetrics)
+    /** Converts this finite dp value to rounded pixels using [context]'s display metrics. */
+    fun pixels(context: Context): Int {
+        require(value.isFinite()) { "Dp value must be finite: $value" }
+        return TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, value, context.resources.displayMetrics).roundToInt()
+    }
 }
 
+/** Scale-independent pixel value; [pixels] rejects `NaN` and `±Infinity`. */
+@JvmInline value class Sp(val value: Float) {
+    /** Converts this finite sp value to pixels using [context]'s display metrics. */
+    fun pixels(context: Context): Float {
+        require(value.isFinite()) { "Sp value must be finite: $value" }
+        return TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_SP, value, context.resources.displayMetrics)
+    }
+}
+
+/** [ParentPolicy] pairing [LinearLayout] with [LinearLayout.LayoutParams]. */
 object LinearPolicy : ParentPolicy<LinearLayout, LinearLayout.LayoutParams>
+/** [ParentPolicy] pairing [FrameLayout] with [FrameLayout.LayoutParams]. */
 object FramePolicy : ParentPolicy<FrameLayout, FrameLayout.LayoutParams>
+/** [ParentPolicy] pairing [ScrollView] with [FrameLayout.LayoutParams]. */
 object ScrollPolicy : ParentPolicy<ScrollView, FrameLayout.LayoutParams>
 
+/** Builds [LinearLayout.LayoutParams] (default `MATCH_PARENT × WRAP_CONTENT`) with optional [configure]. */
 fun linearParams(width: Int = MatchParent, height: Int = WrapContent, configure: LinearLayout.LayoutParams.() -> Unit = {}) = LinearLayout.LayoutParams(width, height).apply(configure)
+
+/** Builds [FrameLayout.LayoutParams] (default `MATCH_PARENT × WRAP_CONTENT`) with optional [configure]. */
 fun frameParams(width: Int = MatchParent, height: Int = WrapContent, configure: FrameLayout.LayoutParams.() -> Unit = {}) = FrameLayout.LayoutParams(width, height).apply(configure)
 
+/** Built-in [ComponentType] definitions and direct `Context` [ViewFactory] instances for core Android widgets. */
 object Framework {
     val text = ComponentType("framework.text", TextView::class.java)
     val edit = ComponentType("framework.edit", EditText::class.java)
@@ -95,27 +113,37 @@ open class ParentScope<P : ViewGroup, LP : ViewGroup.LayoutParams>(
         return ref
     }
 
-    // String-key forms of the calls above. [ViewKey] is a value class, so those compile to mangled JVM
-    // names (`text-p42mYIk`) that Java source cannot spell: without these a Java caller can open a
-    // session with `UiScopeKt.openMeguvizUi` but mount nothing through its scope. Each one only wraps
-    // the key and delegates: the same blank-key check, the same mount, no extra object. Kotlin callers
-    // may pass a plain string too; `ViewKey("title")` and `"title"` name the same key.
+    /**
+     * String-key overload of [view] for both Kotlin and Java callers (`ViewKey` is a value class
+     * whose JVM names are mangled). Wraps [key] into [ViewKey] with identical non-blank validation
+     * and zero extra object allocation.
+     */
     @JvmOverloads
     fun <V : View> view(key: String, type: ComponentType<V>, params: LP, factory: ViewFactory<V>, configure: V.() -> Unit = {}): ViewRef<V> =
         view(ViewKey(key), type, params, factory, configure)
 
+    /** String-key overload of [text] (Java- and Kotlin-callable; shares the same parent key namespace). */
     @JvmOverloads fun text(key: String, params: LP, configure: TextView.() -> Unit = {}) = text(ViewKey(key), params, configure)
+    /** String-key overload of [edit] (Java- and Kotlin-callable; shares the same parent key namespace). */
     @JvmOverloads fun edit(key: String, params: LP, configure: EditText.() -> Unit = {}) = edit(ViewKey(key), params, configure)
+    /** String-key overload of [button] (Java- and Kotlin-callable; shares the same parent key namespace). */
     @JvmOverloads fun button(key: String, params: LP, configure: Button.() -> Unit = {}) = button(ViewKey(key), params, configure)
+    /** String-key overload of [image] (Java- and Kotlin-callable; shares the same parent key namespace). */
     @JvmOverloads fun image(key: String, params: LP, configure: ImageView.() -> Unit = {}) = image(ViewKey(key), params, configure)
 
+    /** String-key overload of [linear] (Java- and Kotlin-callable; rolls back the subtree if [children] throws). */
     @JvmOverloads
     fun linear(key: String, params: LP, configure: LinearLayout.() -> Unit = {}, children: LinearScope.() -> Unit): ViewRef<LinearLayout> =
         linear(ViewKey(key), params, configure, children)
+
+    /** String-key overload of [frame] (Java- and Kotlin-callable; rolls back the subtree if [children] throws). */
     @JvmOverloads
     fun frame(key: String, params: LP, configure: FrameLayout.() -> Unit = {}, children: FrameScope.() -> Unit): ViewRef<FrameLayout> =
         frame(ViewKey(key), params, configure, children)
 }
 
+/** Typed [ParentScope] mounting children into a [LinearLayout] with [LinearLayout.LayoutParams]. */
 class LinearScope(session: UiSession, parent: LinearLayout) : ParentScope<LinearLayout, LinearLayout.LayoutParams>(session, parent, LinearPolicy)
+
+/** Typed [ParentScope] mounting children into a [FrameLayout] with [FrameLayout.LayoutParams]. */
 class FrameScope(session: UiSession, parent: FrameLayout) : ParentScope<FrameLayout, FrameLayout.LayoutParams>(session, parent, FramePolicy)

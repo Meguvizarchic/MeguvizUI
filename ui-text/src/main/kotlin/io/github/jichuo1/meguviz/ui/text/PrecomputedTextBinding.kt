@@ -21,8 +21,6 @@ import android.text.Spanned
 import android.text.SpannedString
 import android.widget.TextView
 import io.github.jichuo1.meguviz.ui.BindingToken
-import io.github.jichuo1.meguviz.ui.EpochDomain
-import io.github.jichuo1.meguviz.ui.EpochToken
 import io.github.jichuo1.meguviz.ui.UiSession
 import io.github.jichuo1.meguviz.ui.ViewRef
 import io.github.jichuo1.meguviz.ui.scheduler.SubmitResult
@@ -75,11 +73,11 @@ class PrecomputedTextBinding<V : TextView>(
         val locales: LocaleList,
         val fontWeightAdjustment: Int,
         val density: Int,
-        val version: EpochToken,
+        val version: Long,
     )
     private val handler = TextMainHandler.current()
     private val postLock = Any()
-    private val version = EpochDomain()
+    private var version = 0L
     private val slot = Any()
     private var owner: UiSession? = session
     private var reference: ViewRef<V>? = ref
@@ -93,7 +91,10 @@ class PrecomputedTextBinding<V : TextView>(
             if (!closed) {
                 val message = Message.obtain(handler, task)
                 message.obj = postLock
-                check(handler.sendMessage(message)) { "Main looper rejected text result" }
+                if (!handler.sendMessage(message)) {
+                    message.recycle()
+                    error("Main looper rejected text result")
+                }
             }
         }
     }, { input -> Platform28.calculate(input.text, input.params) }, ::finish)
@@ -114,19 +115,20 @@ class PrecomputedTextBinding<V : TextView>(
         val session = checkNotNull(owner) { "Binding closed: this PrecomputedTextBinding was already closed, so the call is refused. Create a new binding." }
         session.assertOwner()
         check(!closed)
-        version.advance()
-        val currentVersion = version.token()
-        worker.invalidate()
-        parameterRetries = 0
         val ref = checkNotNull(reference)
         val view = ref.get()
         val token = ref.token(resources = true)
+        val hasFilters = !view.filters.isNullOrEmpty()
+        val usePlainFallback = !enabled || Build.VERSION.SDK_INT < 28 || value !is String || value.length < minimumLength ||
+            view is android.widget.EditText || hasFilters
+        val currentVersion = ++version
+        worker.invalidate()
+        parameterRetries = 0
         currentToken = token
-        if (!enabled || Build.VERSION.SDK_INT < 28 || value !is String || value.length < minimumLength ||
-            view is android.widget.EditText || view.filters.isNotEmpty()) {
+        if (usePlainFallback) {
             val copy = if (value is Spanned) SpannedString(value) else value.toString()
-            val valid: () -> Boolean = { !closed && token.isCurrent() && version.token() == currentVersion }
-            val result = if (value is String && view !is android.widget.EditText && view.filters.isEmpty()) {
+            val valid: () -> Boolean = { !closed && token.isCurrent() && version == currentVersion }
+            val result = if (value is String && view !is android.widget.EditText && !hasFilters) {
                 session.scheduler.submitState(slot, isValid = valid) { ref.get().text = copy }
             } else session.scheduler.submitCommand(isValid = valid) { ref.get().text = copy }
             if (result is SubmitResult.Rejected) failureHandler?.invoke(IllegalStateException("Text update rejected: ${result.reason}"))
@@ -141,7 +143,7 @@ class PrecomputedTextBinding<V : TextView>(
         val session = checkNotNull(owner) { "Binding closed: this PrecomputedTextBinding was already closed, so the call is refused. Create a new binding." }
         session.assertOwner()
         check(!closed)
-        version.advance()
+        version++
         currentToken = null
         worker.invalidate()
         session.scheduler.discardInvalid()
@@ -152,7 +154,7 @@ class PrecomputedTextBinding<V : TextView>(
         session.assertOwner()
         val ref = reference ?: return
         val token = currentToken ?: return
-        if (closed || version.token() != input.version || !token.isCurrent()) return
+        if (closed || version != input.version || !token.isCurrent()) return
         val failure = output.exceptionOrNull()
         if (failure != null) {
             failureHandler?.invoke(failure)
@@ -162,14 +164,14 @@ class PrecomputedTextBinding<V : TextView>(
         val view = ref.get()
         if (!currentParamsMatch(view, input)) {
             if (parameterRetries < MAX_PARAMETER_RETRIES && Build.VERSION.SDK_INT >= 28 &&
-                view !is android.widget.EditText && view.filters.isEmpty()) {
+                view !is android.widget.EditText && view.filters.isNullOrEmpty()) {
                 parameterRetries++
                 worker.submit(captureInput(view, input.text, input.version))
             } else applyPlain(session, ref, token, input)
             return
         }
         val result = session.scheduler.submitState(slot, isValid = {
-            !closed && version.token() == input.version && token.isCurrent()
+            !closed && version == input.version && token.isCurrent()
         }) {
             // Parameters may still change before the frame; the setter keeps the latest text correct.
             val target = ref.get()
@@ -180,12 +182,12 @@ class PrecomputedTextBinding<V : TextView>(
 
     private fun applyPlain(session: UiSession, ref: ViewRef<V>, token: BindingToken, input: Input) {
         val result = session.scheduler.submitState(slot, isValid = {
-            !closed && version.token() == input.version && token.isCurrent()
+            !closed && version == input.version && token.isCurrent()
         }) { ref.get().text = input.text }
         if (result is SubmitResult.Rejected) failureHandler?.invoke(IllegalStateException("Text update rejected: ${result.reason}"))
     }
 
-    private fun captureInput(view: V, text: String, versionToken: EpochToken): Input {
+    private fun captureInput(view: V, text: String, versionToken: Long): Input {
         val resources = view.resources
         val config = resources.configuration
         val fontWeight = if (Build.VERSION.SDK_INT >= 31) Platform31.fontWeightAdjustment(config) else 0
@@ -203,7 +205,7 @@ class PrecomputedTextBinding<V : TextView>(
     }
 
     private fun currentParamsMatch(view: V, input: Input): Boolean {
-        if (Build.VERSION.SDK_INT < 28 || view is android.widget.EditText || view.filters.isNotEmpty()) return false
+        if (Build.VERSION.SDK_INT < 28 || view is android.widget.EditText || !view.filters.isNullOrEmpty()) return false
         val resources = view.resources
         val config = resources.configuration
         val fontWeight = if (Build.VERSION.SDK_INT >= 31) Platform31.fontWeightAdjustment(config) else 0
@@ -226,7 +228,7 @@ class PrecomputedTextBinding<V : TextView>(
             closed = true
             handler.removeCallbacksAndMessages(postLock)
         }
-        version.advance()
+        version++
         worker.close()
         currentToken = null
         failureHandler = null

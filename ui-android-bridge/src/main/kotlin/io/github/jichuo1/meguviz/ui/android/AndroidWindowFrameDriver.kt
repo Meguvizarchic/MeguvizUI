@@ -15,8 +15,12 @@ import io.github.jichuo1.meguviz.ui.scheduler.FrameBudget
 import io.github.jichuo1.meguviz.ui.scheduler.FrameTicket
 import io.github.jichuo1.meguviz.ui.scheduler.UiFrameDriver
 
-/** Window lifecycle gating is performed by the real upstream WindowFrameChannel. */
-internal class AndroidWindowFrameDriver(window: WindowSession, identity: Any, initiallyAttached: Boolean) : UiFrameDriver, AutoCloseable {
+/**
+ * Window-backed [UiFrameDriver] whose lifecycle gating is performed by the upstream
+ * [WindowSession.WindowFrameChannel]. Prefer [AndroidUiBinding.openFrameDriver] when tracking a
+ * root [android.view.View]'s attach/detach state automatically.
+ */
+class AndroidWindowFrameDriver(window: WindowSession, identity: Any, initiallyAttached: Boolean) : UiFrameDriver, AutoCloseable {
     override val owner = "meguviz-android.window"
     private val dispatcher = window.dispatcher()
     private val slot = FrameRequestSlot(dispatcher, owner)
@@ -25,7 +29,15 @@ internal class AndroidWindowFrameDriver(window: WindowSession, identity: Any, in
     private var registration: Registration? = null
     private var closed = false
     private var attached = initiallyAttached
+    private var internalCloseAction: (() -> Unit)? = null
     private var closeAction: (() -> Unit)? = null
+
+    /** True once [close] has run (either explicitly or when the owning [WindowSession] closes). */
+    val isClosed: Boolean
+        get() {
+            dispatcher.checkOwner()
+            return closed
+        }
 
     init {
         dispatcher.checkOwner()
@@ -38,12 +50,23 @@ internal class AndroidWindowFrameDriver(window: WindowSession, identity: Any, in
         }
     }
 
+    internal fun onInternalClose(action: () -> Unit) {
+        dispatcher.checkOwner()
+        check(!closed && internalCloseAction == null)
+        internalCloseAction = action
+    }
+
+    /** Registers a single owner-thread callback invoked when this driver closes. */
     fun onClose(action: () -> Unit) {
         dispatcher.checkOwner()
-        check(!closed && closeAction == null)
+        check(!closed && closeAction == null) { "Frame driver closed or close listener already owned" }
         closeAction = action
     }
 
+    /**
+     * Updates attachment gating on the window owner thread. Detaching cancels any pending upstream
+     * request without dropping the caller's pending callback; reattaching replays the request.
+     */
     fun setAttached(value: Boolean) {
         dispatcher.checkOwner()
         if (closed || attached == value) return
@@ -54,6 +77,7 @@ internal class AndroidWindowFrameDriver(window: WindowSession, identity: Any, in
         else if (slot.hasPending()) checkNotNull(channel).requestFrame()
     }
 
+    /** Enqueues at most one pending frame request on the upstream [WindowSession.WindowFrameChannel]. */
     override fun requestFrame(callback: (FrameBudget) -> Unit): FrameTicket {
         dispatcher.checkOwner()
         check(!closed && !slot.hasPending()) { "Window driver closed or frame already pending" }
@@ -81,6 +105,10 @@ internal class AndroidWindowFrameDriver(window: WindowSession, identity: Any, in
         return 1
     }
 
+    /**
+     * Idempotently closes the upstream frame channel, removes internal attach listeners, releases
+     * the window registration, and notifies [onClose]. Always close before the shared [WindowSession].
+     */
     override fun close() {
         dispatcher.checkOwner()
         if (closed) return
@@ -88,8 +116,12 @@ internal class AndroidWindowFrameDriver(window: WindowSession, identity: Any, in
         slot.clear()
         val ownedChannel = channel; channel = null
         val ownedRegistration = registration; registration = null
+        val internalAction = internalCloseAction; internalCloseAction = null
         val action = closeAction; closeAction = null
         var failure: Throwable? = null
+        if (internalAction != null) {
+            try { internalAction.invoke() } catch (error: Throwable) { failure = FrameRequestSlot.combineFailure(failure, error) }
+        }
         if (ownedChannel != null) {
             try { ownedChannel.close() } catch (error: Throwable) { failure = FrameRequestSlot.combineFailure(failure, error) }
         }

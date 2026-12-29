@@ -112,9 +112,9 @@ class MainActivity : Activity() {
 | `RestorationSnapshot.toBundle()` / `fromBundle(bundle)` | 纯数据序列化；当前 schema 版本为 `1` | `ViewRestoration.kt` |
 
 注意事项：
-- `register` 的 `path` 在同一快照内必须唯一，重复会抛出 `Duplicate restore path`。
+- `register` 的 `path` 在同一快照内必须唯一，重复会抛出 `Duplicate restore path`；在当前 `main` 中，`register` 会先校验会话与调度器均处于 `ACTIVE` 并在失败时完整回滚 `view.id` 与映射表，不留半脏态。
 - 如果控件已设置原生 `view.id`，该 `id` 必须完全交由调用方的 hierarchy restoration 管理，否则抛出 `Explicit native ID must be managed by the caller's hierarchy restoration`。
-- `restoreAfterLayout` 仅在 `root.isLaidOut` 后执行一次；等待布局期间若触发 `userInteracted()`，待恢复动作会被跳过。
+- `restoreAfterLayout` 仅在 `root.isLaidOut` 后执行一次；等待布局期间若触发 `userInteracted()`，待恢复动作会被跳过。在当前 `main` 中，它会追踪 `root` 附着前后的合并 `ViewTreeObserver`（含二次重挂窗口时反注册旧观察者），并在首次恢复或取消后立即清空单槽取消引用，避免长期强持有 `root` 与 `ViewRef`。
 - 自定义控件私有的 `hierarchy state` 需要专门的 `StateCodec` 适配，`ViewRestoration` 不自动托管。
 
 ## 常见报错

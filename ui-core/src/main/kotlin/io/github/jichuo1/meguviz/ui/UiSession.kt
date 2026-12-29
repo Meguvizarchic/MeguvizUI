@@ -24,8 +24,10 @@ import io.github.jichuo1.meguviz.ui.scheduler.UiScheduler
 import java.util.IdentityHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 
+/** Lifecycle state of a [UiSession]. */
 enum class SessionState { ACTIVE, DETACHED, DISPOSED }
 
+/** Receipt returned by [UiSession.requestClose]; [completed] turns true once owner cleanup finishes. */
 class CloseRequest internal constructor() {
     @Volatile var completed: Boolean = false; internal set
     @Volatile var failure: Throwable? = null; internal set
@@ -390,9 +392,17 @@ class UiSession private constructor(
 
     init { assertOwner() }
 
+    /** Verifies the caller is on the session's owner (main) thread; throws [IllegalStateException] otherwise. */
     fun assertOwner() { check(Thread.currentThread() === ownerThread) { "UI operation requires the main thread" } }
     private fun requireActive() { assertOwner(); check(state == SessionState.ACTIVE && !closeRequested.get() && scheduler.state == SchedulerState.ACTIVE) { "Session is not active" } }
 
+    /**
+     * Creates, configures, attaches, and registers a managed View under [parent] with sibling [key].
+     *
+     * Reserves [key] before construction and verifies after [configure] that the session is still
+     * active and the View was neither parented prematurely nor already managed. Rolls back key
+     * reservation and detaches on failure. Main thread only.
+     */
     fun <P : ViewGroup, LP : ViewGroup.LayoutParams, V : View> mount(
         parent: P, policy: ParentPolicy<P, LP>, key: ViewKey, component: ComponentType<V>,
         params: LP, factory: ViewFactory<V>, configure: V.() -> Unit = {},
@@ -409,6 +419,8 @@ class UiSession private constructor(
             acquired = true
             view.configure()
             requireActive()
+            check(view.parent == null) { "Configure attached View to a parent before mount" }
+            check(!views.containsKey(view)) { "View already managed: this exact View instance (${view.javaClass.name}) is already mounted or borrowed by this session. Mount a View once; release its ref first with session.release(ref), or use a separate View." }
             policy.attach(parent, view, params)
             return register(view, parent, key, component, NativeOwnership.CREATED)
         } catch (failure: Throwable) {
@@ -418,6 +430,12 @@ class UiSession private constructor(
         }
     }
 
+    /**
+     * Registers an existing caller-owned [view] under [key] with [NativeOwnership.BORROWED].
+     *
+     * Releasing or closing the session cleans up attached bindings/listeners without removing the
+     * borrowed View from its parent hierarchy. Main thread only.
+     */
     fun <V : View> borrow(view: V, key: ViewKey, component: ComponentType<V>): ViewRef<V> {
         requireActive()
         check(!views.containsKey(view)) { "View already managed: this exact View instance (${view.javaClass.name}) is already mounted or borrowed by this session. Mount a View once; release its ref first with session.release(ref), or use a separate View." }
@@ -437,6 +455,11 @@ class UiSession private constructor(
         }
     }
 
+    /**
+     * Attaches a detached [view] into [parent] under [key] with [NativeOwnership.TRANSFERRED].
+     *
+     * The caller must explicitly detach [view] from any previous parent first. Main thread only.
+     */
     fun <P : ViewGroup, LP : ViewGroup.LayoutParams, V : View> transfer(
         view: V, parent: P, policy: ParentPolicy<P, LP>, params: LP, key: ViewKey, component: ComponentType<V>,
     ): ViewRef<V> {
@@ -551,6 +574,12 @@ class UiSession private constructor(
         return token
     }
 
+    /**
+     * Claims [property] exclusively for [ref] and returns a reusable [PropertyBinding].
+     *
+     * Bind once and reuse across frames; coalescible specs automatically take the zero-closure
+     * scheduler path. Automatically closes on [rebind], [release], or [close]. Main thread only.
+     */
     fun <V : View, T> bind(ref: ViewRef<V>, property: PropertySpec<V, T>): PropertyBinding<V, T> {
         requireActive()
         val node = nodeOf(ref)
@@ -595,11 +624,17 @@ class UiSession private constructor(
         return AutoCloseable(release)
     }
 
+    /**
+     * Registers a cleanup callback run in reverse registration order when [ref] is rebound,
+     * released, or when this session closes. Capture the native View directly rather than calling
+     * `ref.get()` inside [cleanup]. Main thread only.
+     */
     fun <V : View> onRelease(ref: ViewRef<V>, cleanup: () -> Unit) {
         requireActive()
         nodeOf(ref).addCleanup(cleanup)
     }
 
+    /** Registers a session-scoped cleanup callback invoked during [close]. Main thread only. */
     fun onClose(cleanup: () -> Unit) { requireActive(); sessionCleanup += cleanup }
 
     /** Caller explicitly grants this listener slot. Externally replaced listeners must revoke first. */
@@ -645,31 +680,76 @@ class UiSession private constructor(
         return AutoCloseable(release)
     }
 
+    /**
+     * Advances [ref]'s binding epoch, runs registered node cleanups (via re-entry-safe cleanup
+     * chain without wiping newly rebound properties), and sweeps invalidated queued work once.
+     */
     fun rebind(ref: ViewRef<*>) {
         requireActive()
         val node = nodeOf(ref)
         node.advanceBindingIfAllocated()
-        try { batchedDiscard { runNodeCleanup(node) } } finally { node.clearProperties(); scheduler.discardInvalid() }
+        var failures: MutableList<Throwable>? = null
+        fun record(t: Throwable) {
+            val list = failures ?: mutableListOf<Throwable>().also { failures = it }
+            list.add(t)
+        }
+        try {
+            batchedDiscard { runNodeCleanup(node) }
+        } catch (t: Throwable) {
+            record(t)
+        }
+        // Only wipe residual properties when cleanup did not reentrantly install new bindings on this node.
+        if (node.cleanup?.head == null) {
+            node.clearProperties()
+        }
+        try {
+            scheduler.discardInvalid()
+        } catch (t: Throwable) {
+            record(t)
+        }
+        failures?.let(::throwCombined)
     }
 
+    /** Moves the session to [SessionState.DETACHED], advances attach epoch, and pauses [scheduler]. */
     fun detach() {
         assertOwner(); check(state != SessionState.DISPOSED)
         if (state == SessionState.DETACHED) return
         state = SessionState.DETACHED; attachDomain.advance(); scheduler.pause()
     }
 
+    /**
+     * Returns a [SessionState.DETACHED] session to [SessionState.ACTIVE] and advances attach epoch.
+     *
+     * Resumes a `PAUSED` scheduler or accepts one already explicitly recovered to `ACTIVE`; an
+     * unrecovered `FAULTED` scheduler is still refused. Main thread only.
+     */
     fun reattach() {
         assertOwner()
         check(state == SessionState.DETACHED)
-        check(scheduler.state == SchedulerState.PAUSED) { "Only a paused scheduler can resume" }
-        scheduler.resume()
+        if (scheduler.state == SchedulerState.PAUSED) {
+            scheduler.resume()
+        } else {
+            // Allow reattach after a scheduler that was FAULTED before detach has been explicitly recovered.
+            check(scheduler.state == SchedulerState.ACTIVE) { "Only a paused scheduler can resume" }
+        }
         attachDomain.advance()
         state = SessionState.ACTIVE
     }
 
+    /** Advances the session's local theme epoch (used for in-place theme mutations). Main thread only. */
     fun invalidateTheme() { requireActive(); themeDomain.advance() }
+
+    /**
+     * Advances the local resource epoch. Throws when an upstream [CreationEnvironment.resourceAuthority]
+     * is installed; invalidate the upstream authority instead. Main thread only.
+     */
     fun invalidateResources() { requireActive(); check(environment.resourceAuthority == null) { "Invalidate the upstream resource authority" }; resourceDomain.advance() }
 
+    /**
+     * Recursively releases [ref] and its managed subtree, runs all node cleanups in reverse order,
+     * sweeps invalidated scheduler work once, and detaches [NativeOwnership.CREATED] /
+     * [NativeOwnership.TRANSFERRED] Views from their parents. Main thread only.
+     */
     fun release(ref: ViewRef<*>) {
         assertOwner(); check(ref.session === this)
         // A subtree release recurses through every child; discardInvalid scans the whole pending
@@ -748,6 +828,11 @@ class UiSession private constructor(
     fun submitCommandAsync(isValid: () -> Boolean = { true }, action: () -> Unit): SubmitResult =
         if (closeRequested.get()) SessionSupport.REJECTED_CLOSED else scheduler.submitCommandAsync(isValid, action)
 
+    /**
+     * Idempotently disposes the session on the main thread: rejects new submissions, closes
+     * [scheduler], releases all managed nodes and cleanups in reverse order, and combines any
+     * cleanup failures (promoting fatal [Error]s).
+     */
     override fun close() {
         assertOwner()
         if (state == SessionState.DISPOSED) return

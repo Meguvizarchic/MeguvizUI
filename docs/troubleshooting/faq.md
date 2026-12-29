@@ -123,7 +123,7 @@
 | `session.bind(ref, spec)` | `spec.id` | `UiSession.kt` |
 | `session.reserveProperties(ref, ids)` | 调用方给出的 ids | `UiSession.kt` |
 | `session.click(ref, action)` | `"event:click"` | `UiSession.kt` |
-| `LumenUiBridge.bind` | `"background"` | `LumenUiBridge.kt` |
+| `LumenUiBridge.bind` / `bindSource` / `bindPrism` | `"background"` | `LumenUiBridge.kt` |
 | `PrecomputedTextBinding` 构造 | `"text"` | `PrecomputedTextBinding.kt` |
 
 ---
@@ -132,7 +132,7 @@
 
 ### Q: 提交被拒绝，或调度器进入 FAULTED
 
-- **相关消息/枚举**：`SubmitResult.Rejected(FAULTED)`（`UiScheduler.kt`）；`Only a faulted scheduler can recover`（`UiScheduler.kt`）；`Only a paused scheduler can resume`（`UiScheduler.kt`）
+- **相关消息/枚举**：`SubmitResult.Rejected(FAULTED)`（`UiScheduler.kt`）；`Only a faulted scheduler can recover`（`UiScheduler.kt`）；`Only a paused scheduler can resume`（`UiScheduler.kt` / `UiSession.kt`）
 - **触发**：`isValid` 或 action 抛异常，或帧请求失败。fault 会记录 `SchedulerFailure` 并清空队列。
 - **排查**：
   1. 读取 `session.scheduler.failure`（`SchedulerFailure`，字段见 `UiScheduler.kt`）：`operation`（标签）、`operationIndex`、`appliedInBatch`、`phase`、`exceptionType`、`message`。
@@ -145,11 +145,11 @@
 
 ### Q: detach/reattach 能清除 FAULTED 吗？
 
-不能。`detach()` 暂停调度器并清队列（`UiSession.kt`），`reattach()` 只恢复 `PAUSED`；两者都不会清除 `FAULTED`。Android 桥在 attach 时只对 `PAUSED` 调 `reattach`（`ui-android-bridge/src/main/kotlin/io/github/jichuo1/meguviz/ui/android/AndroidUiBinding.kt`），`FAULTED` 需要显式 `recover()` 或重建。
+不能。`detach()` 暂停调度器并清队列（`UiSession.kt`），不会清除 `FAULTED`，未恢复的 `FAULTED` 调度器仍会被 `reattach()` 拒绝。但在当前 `main` 中，若在 `DETACHED` 期间已对齐 View 状态并显式调用 `scheduler.recover()` 使调度器回到 `ACTIVE`，随后 `reattach()` 与 `AndroidUiBinding` 的 attach 监听均允许完成重挂并推进 `attach` 代际，避免永久卡在 `DETACHED`。
 
 ### Q: Android 桥 attach 后不恢复？
 
-如果 attach 时会话处于 `DETACHED` 且调度器为 `PAUSED`，桥会自动 `reattach()`（`AndroidUiBinding.kt`）。如果调度器是 FAULTED，桥不会自动恢复；先 `recover()`，或重建会话。
+如果 attach 时会话处于 `DETACHED` 且调度器为 `PAUSED`（或在 `main` 中已显式 `recover()` 为 `ACTIVE`），桥会自动 `reattach()`（`AndroidUiBinding.kt`）。如果调度器仍为 `FAULTED`，桥不会自动恢复；请先核对状态并 `recover()`，或重建会话。
 
 ### Q: 如何避免 fault？
 
@@ -239,13 +239,13 @@
 
 ### Q: `Frame driver closed or close listener already owned` / `Android frame channel closed`
 
-- **位置**：`AndroidFrameDriver.kt`（`onClose` / `requestFrame`）
+- **位置**：`AndroidFrameDriver.kt` / `AndroidWindowFrameDriver.kt`（`onClose` / `requestFrame`）
 - **触发**：驱动关闭后仍操作；或重复注册 `onClose`。
-- **解决**：配对一次 `driver.onClose(uiSession::close)` 与 `uiSession.onClose(driver::close)`；不要重复注册。
+- **解决**：配对一次 `driver.onClose(uiSession::close)` 与 `uiSession.onClose(driver::close)`；不要重复注册。使用 `AndroidUiBinding.openFrameDriver(window, root)`（`[main]`）时，attach 监听清理走内部槽，`onClose` 留给调用方释放 `UiScheduler`。
 
 ### Q: 关闭顺序
 
-**先关 binding，再关共享窗口或 scheduler。** `WindowFrameChannel` 没有公开 `onClose/isClosed`，桥无法及时观察「独立关闭共享 scheduler 但保持 window 活着」的异常顺序。详见 [Android 桥（消费者视角）](../guides/bridges-android.md)。
+**先关 binding（或 `AndroidWindowFrameDriver`），再关共享窗口或 scheduler。** 在当前锁定的已发布 `meguviz-android-window:1.2.0` 上游基线中，`WindowFrameChannel` 尚未暴露 `onClose/isClosed`（上游 `MeguvizAndroid` `main` 已为下一版新增），桥无法及时观察「独立关闭共享 scheduler 但保持 window 活着」的异常顺序。详见 [Android 桥（消费者视角）](../guides/bridges-android.md)。
 
 ---
 
@@ -253,7 +253,7 @@
 
 ### Q: `Session is not active`
 
-- **位置**：`ui-core/src/main/kotlin/io/github/jichuo1/meguviz/ui/UiSession.kt`
+- **位置**：`ui-core/src/main/kotlin/io/github/jichuo1/meguviz/ui/UiSession.kt`（以及 `ViewRestoration.kt` `register()`）
 - **触发**：会话 `state != ACTIVE`、`closeRequested` 已置位，或 `scheduler.state != ACTIVE`（PAUSED/FAULTED/CLOSED）时调用 `requireActive()` 的 API。
 - **排查**：检查是否 close/detach 后仍提交；是否调度器 FAULTED；是否 `requestClose()` 已受理但 `completed` 还为 false。
 - **解决**：不要复用已关闭会话；detach 后先 `reattach()`；FAULTED 先 `recover()`。
@@ -271,15 +271,16 @@
 - **排查**：检查是否跨 `release`/`close` 持有旧 `ViewRef`；是否在异步回调里延迟解析。
 - **解决**：不要跨释放持有 `ViewRef`；异步回调使用 `BindingToken.isCurrent()` 或 `ref.token()` 复核。
 
-### Q: `View already managed` / `Factory returned an already parented View` / `Inflater returned an already owned View`
+### Q: `View already managed` / `Factory returned an already parented View` / `Configure attached View to a parent before mount` / `Inflater returned an already owned View`
 
 - **位置**：`UiSession.kt`（`mount` / `borrow` / `inflate`）
 - **触发**：
   - `View already managed`：同一 View 实例已被本会话管理，又调用 `mount`/`borrow`。
   - `Factory returned an already parented View`：工厂返回的 View 已有 parent。
+  - `Configure attached View to a parent before mount`：`mount` 的 `configure` 回调提前把该 View 加入到了父容器。
   - `Inflater returned an already owned View`：inflate 出来的 View 已有 parent 或已被管理。
-- **排查**：检查工厂是否复用了已有 View；是否对同一 View 重复挂载/借用。
-- **解决**：每个受管 View 只挂载一次；借用已有 View 用 `borrow`；移交无 parent 的 View 用 `transfer`。
+- **排查**：检查工厂是否复用了已有 View、`configure` 是否手动调用了 `addView`、是否对同一 View 重复挂载/借用。
+- **解决**：每个受管 View 只挂载一次、`configure` 仅配置属性；借用已有 View 用 `borrow`；移交无 parent 的 View 用 `transfer`。
 
 ### Q: `Explicitly detach before transferring; UI never steals an external child`
 
@@ -309,7 +310,7 @@
 
 ### Q: close 与 requestClose 的区别？
 
-- `close()`：必须在主线程；幂等；立即标记 DISPOSED 并清理（`UiSession.kt`）。
+- `close()`：必须在主线程；幂等；立即标记 DISPOSED 并经重入安全 `CleanupChain` 逆序清理（`UiSession.kt`）。
 - `requestClose()`：可后台调用；返回 `CloseRequest`；`accepted` 立即可见，`completed` 表示 owner 清理完成；失败保留在 `failure`（`UiSession.kt`）。
 - 两者都不抢占已进入的用户回调。
 
@@ -318,18 +319,22 @@
 | 操作 | 行为 | 源码 |
 | --- | --- | --- |
 | `detach()` | 状态 DETACHED，attach 代际递增，调度器暂停并清队列 | `UiSession.kt` |
-| `reattach()` | 要求当前为 DETACHED；attach 代际递增，状态 ACTIVE，调度器 `resume()` | `UiSession.kt` |
-| `rebind(ref)` | 提升 binding 代际，释放旧监听/属性，清空属性槽，`discardInvalid()` | `UiSession.kt` |
+| `reattach()` | 要求当前为 DETACHED；调度器为 PAUSED 时 `resume()`（`main` 也放行已显式 `recover()` 为 ACTIVE），attach 代际递增，状态 ACTIVE | `UiSession.kt` |
+| `rebind(ref)` | 提升 binding 代际，释放旧监听/属性，清空属性槽（保留重入新绑），`discardInvalid()` | `UiSession.kt` |
 | `release(ref)` | 递归释放子树；CREATED/TRANSFERRED 移除 View，BORROWED 保留外部结构 | `UiSession.kt` |
 
 `reattach()` 的 `check(state == SessionState.DETACHED)`（`UiSession.kt`）与 `nodeOf` 中的 `check(ref.session === this)` **没有异常消息**，误用会抛无消息的 `IllegalStateException`。
+
+### Q: 为什么不能用 `WeakHashMap<View, Binding>` 缓存绑定或桥接注册？
+
+`PropertyBinding`、`SurfaceRegistration`、`PrismRegistration`、`RefViewLease`、`Drawable` 等对象经内部会话或回调链间接强引用目标 `View`。在 `WeakHashMap` 中，一旦 value 直接或间接强引用了 key，GC 便永远无法回收 key 与 value，形成永久内存泄漏环！请始终通过 `UiSession`、`session.onRelease(ref)` 或显式字段 + `close()` 管理这些句柄的生命周期。
 
 ### Q: 桥的生命周期所有权？
 
 | 桥 | 所有权 | 源码 |
 | --- | --- | --- |
 | Lumen | 默认 `ownsSession = false`，不关闭 Lumen session；只有显式 `true` 才关 | `LumenUiBridge.kt` |
-| Android | 关闭自己创建的 `ViewScope`、帧通道、注册；调用者继续拥有 `WindowSession` 与 root | `AndroidUiBinding.kt` |
+| Android | `AndroidUiBinding` 关闭自己创建的 `ViewScope`、帧通道、注册；`openFrameDriver` 仅关帧通道与 attach 监听；调用者继续拥有 `WindowSession` 与 root | `AndroidUiBinding.kt` |
 | Ref | 借用共享 `CodeScope`，不关闭它 | `RefBindingSession.kt` |
 
 ---
@@ -338,13 +343,14 @@
 
 | 模块 | 常见消息 | 目录 |
 | --- | --- | --- |
+| Widgets | `openMeguvizUi must be called on the main thread`、`${javaClass.name} is destroyed`、`Dp value must be finite`、`Sp value must be finite` | [错误目录](error-catalog.md) |
 | Registry | `No provider for ${type.id}`、`Duplicate provider id`、`Extension dependency cycle`、`Ambiguous provider priority`、`Provider conflict requires explicit override` | [错误目录](error-catalog.md) |
 | Plan | `Unsupported plan schema`、`Plan depth exceeds limit`、`A bound plan can be mounted only once`、`Unknown plan path` | [错误目录](error-catalog.md) |
 | Recycler | `List controller closed`、`Stable IDs must be unique and not NO_ID`、`Detach the adapter from every RecyclerView before close` | [错误目录](error-catalog.md) |
 | Text | `Text controller closed`、`Main looper rejected text result`、`Text update rejected: ${result.reason}` | [错误目录](error-catalog.md) |
 | Layouts | `A row must allow between 1 and 32 children`、`A native row must remain horizontal` | [错误目录](error-catalog.md) |
 | Ref | `CodeScope must be open`、`UI session is not active`、`View binding token is stale`、`The borrowed CodeScope identity or epoch changed` | [错误目录](error-catalog.md) |
-| Lumen | `Lumen bridge closed`、`Surface registration closed` | [错误目录](error-catalog.md) |
+| Lumen | `Lumen bridge closed`、`Surface registration closed`、`Prism registration closed` | [错误目录](error-catalog.md) |
 | `frame-shared` | `Shared frame driver closed`、`FrameSource must deliver asynchronously and at most once per request` | [错误目录](error-catalog.md) |
 
 ## 相关文档

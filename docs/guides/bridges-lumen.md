@@ -11,17 +11,11 @@
 | group | `io.github.jichuo1.meguviz` | 根 `build.gradle.kts` |
 | version | `1.2.0` | `gradle.properties` |
 | bridge artifactId | `meguviz-ui-lumen-bridge` | `ui-lumen-bridge/build.gradle.kts` |
-| 当前源码锁定上游 | `com.github.jichuo1.LumenCoacervationEngine:lumen-engine:1.5.5` | `gradle/libs.versions.toml` |
+| 当前源码锁定上游 | `io.github.jichuo1:lumen-engine:1.6.6`（Maven Central，**零 JitPack**） | `gradle/libs.versions.toml` |
 
 **重要状态提示**：
-- **`meguviz-ui-lumen-bridge` 目前尚未发布到 Maven Central**，也没有进入 `meguviz-bom:1.2.0`。仅支持在本仓库通过源码构建消费。
-- `LumenCoacervationEngine` 本身已将 `1.6.2`（`io.github.jichuo1:lumen-engine:1.6.2` 等制品）发布到 Maven Central 与 JitPack；但 `MeguvizUI` 当前源码的 `gradle/libs.versions.toml` 仍锁定 JitPack 上的 `1.5.5`（此前 `1.6.1` AAR 要求消费者 `compileSdk 37.2`）。因此，当前源码构建启用 Lumen 桥时仍从内容过滤的 JitPack 仓库解析 `1.5.5`：
-
-```kotlin
-maven("https://jitpack.io") {
-    content { includeGroup("com.github.jichuo1.LumenCoacervationEngine") }
-}
-```
+- **`meguviz-ui-lumen-bridge` 目前尚未发布到 Maven Central**，也没有进入 `meguviz-bom:1.2.0`，仅支持在本仓库通过源码构建消费。
+- 上游依赖已全面切换至 Maven Central 的 **`io.github.jichuo1:lumen-engine:1.6.6`**，`settings.gradle.kts` 已彻底移除 JitPack，构建与消费均只需 `google()` 与 `mavenCentral()`。
 
 ## 启用源码构建与本地消费
 
@@ -29,15 +23,12 @@ maven("https://jitpack.io") {
 ./gradlew -PenableLumen=true verifyHost publishCandidate --no-daemon --max-workers=2
 ```
 
-`publishCandidate` 会将候选制品发布到源码根目录的 `build/repo/`。消费工程在 `settings.gradle.kts` 中同时配置本地 `build/repo/` 与 JitPack（供传递解析 `lumen-engine:1.5.5`）：
+`publishCandidate` 会将候选制品发布到源码根目录的 `build/repo/`。消费工程在 `settings.gradle.kts` 中配置本地 `build/repo/` 与 `mavenCentral()` 即可（无需 JitPack）：
 
 ```kotlin
 dependencyResolutionManagement {
     repositories {
         maven { url = uri(providers.gradleProperty("meguvizUiRepository").get()) }
-        maven("https://jitpack.io") {
-            content { includeGroup("com.github.jichuo1.LumenCoacervationEngine") }
-        }
         google()
         mavenCentral()
     }
@@ -61,11 +52,44 @@ class LumenUiBridge(
     private val ownsSession: Boolean = false,
 ) : AutoCloseable {
 
+    // 基础表面绑定（支持可选源 View）
     fun <V : View> bind(
         ref: ViewRef<V>,
         options: LumenSurfaceOptions,
         source: View? = null,
     ): SurfaceRegistration
+
+    // [main] 含增强配置（如 DirectSurface / 可读性增强）
+    fun <V : View> bind(
+        ref: ViewRef<V>,
+        options: LumenSurfaceOptions,
+        source: View?,
+        enhancements: LumenSurfaceEnhancements,
+    ): SurfaceRegistration
+
+    // [main] 自定义 LumenContentSource（JVM 名 bindSource，避免 Java bind(ref, opts, null) 重载二义性）
+    @JvmName("bindSource")
+    fun <V : View> bind(
+        ref: ViewRef<V>,
+        options: LumenSurfaceOptions,
+        source: LumenContentSource,
+    ): SurfaceRegistration
+
+    @JvmName("bindSource")
+    fun <V : View> bind(
+        ref: ViewRef<V>,
+        options: LumenSurfaceOptions,
+        source: LumenContentSource,
+        enhancements: LumenSurfaceEnhancements,
+    ): SurfaceRegistration
+
+    // [main] 托管 LumenPrismGlass（基于 Central lumen-engine:1.6.6，同样独占 "background" 槽）
+    fun <V : View> bindPrism(
+        ref: ViewRef<V>,
+        palette: LumenPalette,
+        options: LumenPrismOptions = LumenPrismOptions(),
+        source: View? = null,
+    ): PrismRegistration
 
     fun pause()   // 要求 ownsSession = true
     fun resume()  // 要求 ownsSession = true
@@ -73,10 +97,27 @@ class LumenUiBridge(
 }
 
 class SurfaceRegistration : AutoCloseable {
+    val isClosed: Boolean                                   // [main]
     fun update(options: LumenSurfaceOptions)
+    fun updateEnhancements(enhancements: LumenSurfaceEnhancements) // [main]
+    fun setQualityPressure(pressure: Float)                 // [main]
+    fun notifyPositionChanged()                             // [main]
+    override fun close()
+}
+
+class PrismRegistration : AutoCloseable {                   // [main]
+    val isClosed: Boolean
+    fun update(options: LumenPrismOptions)
+    fun updatePalette(palette: LumenPalette)
+    fun notifyPositionChanged()
+    fun setMaterialOpacity(opacity: Float)
+    fun setMaterialOpacity(opacity: Float, legibility: LumenMaterialLegibility)
+    fun diagnostics(): LumenPrismDiagnostics
     override fun close()
 }
 ```
+
+> **Java 调用提示**：向自定义 `LumenContentSource` 绑定时，Java 侧显式调用 `bridge.bindSource(ref, options, contentSource)`（或带 `enhancements` 的 4 参 `bindSource`），与 `bridge.bind(ref, options, null)` 完全无重载歧义。
 
 用法示例：
 
@@ -85,7 +126,15 @@ val bridge = LumenUiBridge(ui, lumenSession)          // ownsSession 默认 fals
 val options = LumenSurfacePresets.floating()          // LumenSurfaceOptions
 val registration = bridge.bind(cardRef, options)
 registration.update(options.copy(tintOpacity = 0.42f))
+registration.setQualityPressure(0.25f)
+
+// 使用 LumenContentSource 或托管棱镜玻璃：
+val sourceReg = bridge.bind(bandRef, options, viewportSource, enhancements)
+val prismReg = bridge.bindPrism(prismRef, palette, LumenPrismOptions(), source = backdropView)
+prismReg.setMaterialOpacity(0.85f)
 // ...
+prismReg.close()
+sourceReg.close()
 registration.close()
 bridge.close()
 ```
@@ -94,21 +143,23 @@ bridge.close()
 
 - 默认 `ownsSession = false`：桥**不会**暂停或关闭外部共享的 `LumenSurfaceSession`；此时调用 `pause()` / `resume()` 会因 `check(ownsSession)` 抛出 `IllegalStateException`。
 - `ownsSession = true`：桥允许调用 `pause()` / `resume()`，并在 `close()` 时一并关闭该 session。
-- 构造时自动注册 `ui.onClose { close() }`，`UiSession` 关闭会连带关闭桥并逐个关闭所有已登记 `SurfaceRegistration`。
+- 构造时自动注册 `ui.onClose { close() }`，`UiSession` 关闭会连带关闭桥并按逆序逐个关闭所有已登记 `SurfaceRegistration` 与 `PrismRegistration`。
 
-### `bind` 与 `"background"` 属性占用
+### `bind` / `bindPrism` 与 `"background"` 属性占用
 
-1. `bind` 先执行 `ui.reserveProperties(ref, setOf("background"))`，再调用 `LumenSurfaceSession.bind(ref.get(), options, source)`。
-2. 若同一节点已绑定 `id = "background"` 的 `PropertySpec` 或已保留该槽位，会立即抛出 `Conflicting visual property owner`（或 UI 侧抛出 `Property already owned`）。
-3. 节点被 `session.release(ref)` 或 `rebind(ref)` 时会自动触发 `registration.close()`，释放 Lumen binding 与属性占位。
+1. `bind`、`bindSource` 与 `bindPrism` 均先执行 `ui.reserveProperties(ref, setOf("background"))`，再创建对应的 `LumenSurfaceBinding` 或 `LumenPrismGlass`；创建失败时自动回滚属性占位。
+2. 若同一节点已绑定 `id = "background"` 的 `PropertySpec`、Drawable `RecipeBackground` 或已保留该槽位，会立即抛出 `Conflicting visual property owner`（或 UI 侧抛出 `Property already owned`）。
+3. 节点被 `session.release(ref)` 或 `rebind(ref)` 时会自动触发 `registration.close()`，释放 Lumen binding / prism 与属性占位。
 
-## 与 MeguvizDrawable 的跨栈互斥规则
+## 与 MeguvizDrawable 的跨栈互斥规则与防泄漏红线
 
 混用 Lumen 与 MeguvizDrawable 时需遵守以下边界：
 
-- MeguvizDrawable 的 `RecipeBackground`（`UiSession.bindRecipeBackground`）与 `LumenUiBridge` **共享同一 `UiSession` 节点的 `"background"` 属性占位表**，因此在同一 `UiSession` 中对同一 `ViewRef` 同时绑定两者会在运行时主动拒绝（`Conflicting visual property owner` / `Property already owned: background`）。
+- MeguvizDrawable 的 `RecipeBackground`（`UiSession.bindRecipeBackground`）与 `LumenUiBridge`（`bind`/`bindSource`/`bindPrism`）**共享同一 `UiSession` 节点的 `"background"` 属性占位表**，因此在同一 `UiSession` 中对同一 `ViewRef` 同时绑定两者会在运行时主动拒绝（`Conflicting visual property owner` / `Property already owned: background`）。
+- 若需要在 Lumen 玻璃背景之上叠加 Drawable 前景（如按压罩层或描边），请使用 MeguvizDrawable 的 `UiSession.bindRecipeForeground(ref)`（占用 `"foreground"` 属性槽，与 `"background"` 互斥无冲突）。
 - 相反，MeguvizDrawable 独立的 `LumenSurfaceBridge` 使用宿主传入的 `BindingScope.claim(key)`，与 `UiSession` 不共享属性注册表；若绕过 `UiSession` 混用，两套栈不会互相报错，且 `LumenSurfaceSession` 对同一 View 再次 `bind` 会覆盖旧绑定。
 - **操作原则**：不要将同一个 View 的 `"background"` 同时交给 Lumen 表面与 Drawable 配方；请按组件或层级清晰切分归属。`alpha` / `translation` 等动画属性同理应显式保留，避免多方写入冲突。
+- **防泄漏红线**：严禁将 `SurfaceRegistration` 或 `PrismRegistration` 作为 value 存入 `WeakHashMap<View, ...>`，因它们经 Lumen 绑定链间接强引用目标 `View` 会形成永久泄漏环；统一交由 `LumenUiBridge` / `UiSession` 生命周期自动回收。
 
 ## 来源
 

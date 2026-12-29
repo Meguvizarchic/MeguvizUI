@@ -54,9 +54,9 @@ fun interface OwnerThreadDispatcher {
 
 调度器同时保留了不含 `dispatcher` 的 **7 参次级构造器**（内部以 `dispatcher = null` 委托，并带有完全相同的默认值），确保以 `1.0.0` 编译的旧调用方可以直接链接运行。
 
-当 `dispatcher` 为 `null` 时，异步提交入口（`submitStateAsync` / `submitCommandAsync`）一律返回 `Rejected(CLOSED)`；`UiSession` 默认会装配基于主 `Handler` 的派发器，因此通过 `UiSession` 使用时异步提交默认可用。
+当 `dispatcher` 为 `null` 时，异步提交入口（`submitStateAsync` / `submitCommandAsync`）一律返回 `Rejected(CLOSED)`；`UiSession` 默认按主 Looper 共享缓存派发器，在当前 `main` 中也支持 3 参构造 `UiSession(environment, driver, ownerDispatcher)` 让宿主（如 `AndroidUiBinding`）直接复用上游派发器、避免重复创建主 `Handler`。
 
-常规属性写入只需通过 `PropertyBinding.submit`；只有非属性命令、一次性操作或跨节点协调才需要直接调用 `session.scheduler`。
+**首选快路径**：常规展示属性应优先一次绑定后反复调用 `PropertyBinding.submit(value)`——当 `spec.coalescible = true` 时，绑定内部会复用校验与写入闭包并走引擎内部的 `submitStateWithValue` 零闭包快路径，避免每帧手写 `session.scheduler.submitState(slot) { ... }` 分配闭包。只有非属性命令、一次性操作或跨节点协调才需要直接调用 `session.scheduler`。
 
 ## 提交入口
 
@@ -82,7 +82,7 @@ class ScheduledOperation(
 
 ### 状态通道 vs 命令通道
 
-- **状态通道**（`submitState` / `submitStates`）：按 `slot` 合并，尚未执行时同槽后值直接覆盖前值，满容量时允许覆盖既有槽位，仅拒绝未排队的新槽。返回 `Coalesced` 表示命中既有槽，`Accepted` 表示有新槽入队。
+- **状态通道**（`PropertyBinding.submit`、`submitState` / `submitStates`）：按 `slot` 合并，尚未执行时同槽后值直接覆盖前值，满容量时允许覆盖既有槽位，仅拒绝未排队的新槽。返回 `Coalesced` 表示命中既有槽，`Accepted` 表示有新槽入队。
 - **命令通道**（`submitCommand` / `submitBatch`）：按 FIFO 保留全部调用次数。批次整体入队或整体拒绝，批内保持相对顺序，但**不是事务**，出错前已执行的副作用不会回滚。
 
 两个通道之间不存在提交时刻的全局先后顺序；需要跨状态与命令的严格先后顺序时使用 `submitBatch`。
@@ -121,7 +121,7 @@ fun submitCommandAsync(isValid: () -> Boolean = { true }, action: () -> Unit): S
 - **线程归属安全**：`isValid` 与 `action` 始终只在 owner 主线程运行，后台不触碰 `View`。
 - **派发拒绝一致性**：若派发器拒绝本次投递，调度器仅回滚未被 owner 取走的该条目并返回 `Rejected(CLOSED)`；若 owner 在此期间已将其并入队列执行，则返回原本的 `Accepted` / `Coalesced`，确保返回值与实际执行严格对齐。当派发器恢复后，异步入口自动重新可用；若需要保证极端退出场景下的必达性，请采用同步入口或业务侧可靠队列。
 
-> **成本说明**：不同槽位的高并发异步突发会比主线程同步路径多一次 handoff 映射操作；对于同一热门槽位的频繁更新，由于复用内部 `StateEntry`，分配接近零。该机制的核心收益是大幅减少跨线程 `Handler` 派发次数。
+> **内部数据结构与成本说明（`main`）**：`UiScheduler` 采用紧凑插入序平坦列式表 `StateTable`（冷数组按需惰性分配、配 1 槽 MRU 身份缓存加速同槽合并）、强类型 `CommandQueue`（消除 `TypeIntrinsics` 校验）与原语 `IntArray` 分组环。在稳态下 256 槽完整排空与异步合并的调度器自身分配仅 `0–40 B`（见 [构建、验证与贡献](../development.md) 中的 `SchedulerProbeV2` 静默探针数据）；跨线程入口的核心收益是将 N 次 `Handler.post` 压为 1 次派发。
 
 ### `StateSlot` 与公平轮转
 
@@ -129,7 +129,7 @@ fun submitCommandAsync(isValid: () -> Boolean = { true }, action: () -> Unit): S
 data class StateSlot(val binding: Any, val property: Any)
 ```
 
-相同 `binding` 的状态槽自动归为同一组；同一帧内各活跃组按轮转顺序依次消费，避免单个拥有大量属性的控件挤占其余控件的更新机会。传入普通 `Any` 作为 `slot` 时，每个键自身独立成为一个分组；任何 `slot` 在排队期间必须保持稳定的 `equals` / `hashCode` 语义。
+相同 `binding` 的状态槽自动归为同一组；同一帧内各活跃组通过原语 `IntArray` 环按轮转顺序依次消费，避免单个拥有大量属性的控件挤占其余控件的更新机会。传入普通 `Any` 作为 `slot` 时，每个键自身独立成为一个分组；任何 `slot` 在排队期间必须保持稳定的 `equals` / `hashCode` 语义。
 
 ## 容量与背压拒绝
 

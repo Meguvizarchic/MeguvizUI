@@ -13,6 +13,11 @@ import io.github.jichuo1.meguviz.ui.ComponentType
 import io.github.jichuo1.meguviz.ui.CreationEnvironment
 import io.github.jichuo1.meguviz.ui.ViewFactory
 
+/**
+ * Metadata declaring an extension provider's identity, SPI version (`1.0`), required capabilities,
+ * dependencies, explicit [overrides], and [priority]. Must target `thread = "main"` and
+ * `lifetime = "session"`.
+ */
 data class ExtensionDescriptor(
     val id: String,
     val version: String,
@@ -28,6 +33,7 @@ data class ExtensionDescriptor(
     init { require(id.isNotBlank()); require(version.isNotBlank()); require(spiMinor >= 0) }
 }
 
+/** Pairs an [ExtensionDescriptor] with a [ComponentType] and its direct [ViewFactory] for [RegistrySnapshot.install]. */
 class FactoryRegistration<V : View>(val descriptor: ExtensionDescriptor, val type: ComponentType<V>, val factory: ViewFactory<V>)
 
 /** Own this snapshot in a session, never in a process-global registry. */

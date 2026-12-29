@@ -8,7 +8,14 @@
 
 package io.github.jichuo1.meguviz.ui.codegen
 
-/** Explicit declaration for a public concrete View with a public Context constructor. */
+/**
+ * Declares a public top-level concrete non-generic [android.view.View] with a public single
+ * non-null `Context` primary constructor for KSP generation of `<View>UiGenerated` and
+ * `<View>ViewRef` via `meguviz-ui-codegen`.
+ *
+ * When consuming with `meguviz-bom`, declare the BOM on both `compileOnly` and `ksp`
+ * configurations.
+ */
 @Target(AnnotationTarget.CLASS)
 @Retention(AnnotationRetention.SOURCE)
 annotation class GenerateUiFactory(val id: String, val schema: Int = 1)

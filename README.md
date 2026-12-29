@@ -13,9 +13,12 @@ MeguvizUI 用 Kotlin 创建和管理 Android 原生 View，也能绑定 XML 加�
 
 ## 快速开始
 
-在 Gradle 仓库配置中启用 `google()` 与 `mavenCentral()`。Android 项目使用 `compileSdk 37` 或更新版本，最低支持 API `27`。源码与示例使用 Kotlin `2.4.21`（消费工程至少需 Kotlin `2.3+`）及 JDK `17`。
+在 Gradle 仓库配置中启用 `google()` 与 `mavenCentral()`（**零 JitPack**）。Android 项目要求 `compileSdk 37+`、`minSdk 27+`、Java 字节码目标 `17`（JDK `17`）：
 
-推荐通过家族 BOM `io.github.jichuo1.meguviz:meguviz-bom:1.2.0` 对齐版本，常规界面引入 `meguviz-ui-widgets`（会自动传递依赖 `meguviz-ui-core`）：
+- **Maven Central 已发布 `1.2.0` 制品**：以 Kotlin `2.4.21` 编译（元数据 `2.4.0`），消费工程至少需要 **Kotlin `2.3+`**。
+- **当前 `main` 源码基线（下一发布版预备）**：Gradle `9.9.4`、AGP `9.5.3`、Kotlin `2.5.0`（元数据 `2.5.0`，源码构建消费方需 **Kotlin `2.4+`**，推荐 `2.5.0`）、KSP `2.3.16`、JDK `17` 不变。
+
+推荐通过家族 BOM `io.github.jichuo1.meguviz:meguviz-bom:1.2.0` 对齐版本，常规界面引入 `meguviz-ui-widgets`（自动传递依赖 `meguviz-ui-core`）：
 
 ```kotlin
 dependencies {
@@ -34,16 +37,30 @@ import io.github.jichuo1.meguviz.ui.widgets.openMeguvizUi
 class MainActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        val ui = openMeguvizUi() // 创建根 FrameLayout、UiSession 与 FrameScope，随 Activity 销毁关闭
+        val ui = openMeguvizUi() // 根 FrameLayout + UiSession + FrameScope，随 Activity 销毁自动关闭
         setContentView(ui.root)
 
         val title = ui.scope.text("title", frameParams()) { text = "Ready" }
-        title.bind(Properties.plainText()).submit("Updated")
+        val titleBinding = title.bind(Properties.plainText()) // 一次绑定，多次 submit 自动走零闭包合并快路径
+        titleBinding.submit("Updated")
     }
 }
 ```
 
 界面与会话操作均在主线程执行。不使用 `openMeguvizUi()` 时，请在所有者销毁时调用 `session.close()`。状态属性按槽合并最新值，命令则按 FIFO 顺序保留每次执行。
+
+## 场景选型与核心快路径
+
+| 场景 | 推荐入口（快路径） | 关键收益与避坑 |
+| --- | --- | --- |
+| 普通 `Activity` 一行接入 | `openMeguvizUi()` / Java `UiScopeKt.openMeguvizUi(this)` + `String` key 挂载 | 幂等、弱引用销毁钩子自动反注册、零 AndroidX |
+| 高频展示属性刷新 | 一次 `ref.bind(Properties.plainText()/textColor()/visibility())` 后重复 `binding.submit(v)` | `coalescible = true` 自动走内部 `submitStateWithValue` 零闭包快路径 + 单例 `PropertySpec` + 列式表稳态 `0–16 B` |
+| 后台线程合流刷新 | `session.submitStateAsync` / `submitCommandAsync` | N 次后台更新折叠为 1 次主线程派发，替代高频 `Handler.post` |
+| `MeguvizAndroid` 窗口协同 | 完整会话用 `AndroidUiBinding.open(window, root)`；仅复用帧通道用 `AndroidUiBinding.openFrameDriver(...)`（`main`） | 共享上游同帧通道、资源权威与 `OwnerThreadDispatcher`（消重复 `Handler`） |
+| 列表突发 Diff / 长纯文本 / 预热 | 4 参不可变 `UiListAdapter`、`PrecomputedTextBinding(enabled = true)`、5 参 `PrewarmWork(..., isNeeded = ...)`（`main`） | `LatestWork`/`LatestTextWork` owner 与 worker 双端 `0 B`；`isNeeded` 跳过已建页面不空耗帧 |
+| Lumen 1.6.6 玻璃 / 棱镜协同 | `LumenUiBridge.bind` / `bindSource` / `bindPrism`（`main`，基于 Central `lumen-engine:1.6.6`） | 与 `UiSession.bindRecipeBackground` 共享 `"background"` 互斥防双写；切勿用 `WeakHashMap<View, Binding>` 造成反向强引用泄漏环 |
+
+> 详细“笨拙旧写法 vs 推荐快路径” 9 组对照见 [迁移对照与排障](.agents/skills/meguviz-ui/references/migration-patterns.md) 与 [性能调优](docs/performance/tuning.md)。标注 `main` 的符号为当前 `main` / 下一发布版预备增量，尚未包含在已冻结的 Maven Central `1.2.0` 制品中。
 
 ## 按需添加能力（Maven Central `1.2.0`）
 
@@ -59,14 +76,14 @@ class MainActivity : Activity() {
 | 与 MeguvizRef 或 MeguvizAndroid 集成 | `meguviz-ui-ref-bridge`、`meguviz-ui-android-bridge` |
 
 - 使用 KSP 代码生成时，必须在 `compileOnly` 与 `ksp` 配置同时声明 `platform("io.github.jichuo1.meguviz:meguviz-bom:1.2.0")`（参见 [依赖配置说明](docs/quickstart/01-add-dependency.md)）。
-- **未上 Central 例外**：`meguviz-ui-lumen-bridge` 尚未发布到 Maven Central，仅支持从 [Lumen 桥接模块源码](ui-lumen-bridge) 启用 `-PenableLumen=true` 本地构建（参见 [Lumen 桥接指南](docs/guides/bridges-lumen.md)）。
+- **未上 Central 例外**：`meguviz-ui-lumen-bridge` 尚未发布到 Maven Central，仅支持从 [Lumen 桥接模块源码](ui-lumen-bridge) 启用 `-PenableLumen=true` 本地构建，上游直接从 Maven Central 解析 `io.github.jichuo1:lumen-engine:1.6.6`（零 JitPack，参见 [Lumen 桥接指南](docs/guides/bridges-lumen.md)）。
 
 ## 文档与 AI Skill
 
 - **AI Agent 接入**：[MeguvizUI 接入与迁移 Skill](.agents/skills/meguviz-ui/SKILL.md)
 - **消费者上手**：[快速上手](docs/getting-started.md) · [安装与接入](docs/installation.md) · [状态与命令](docs/quickstart/04-state-and-commands.md) · [生命周期](docs/quickstart/03-lifecycle-and-close.md)
 - **示例工程**：[独立界面示例](samples/standalone) · [XML 互操作示例](samples/xml-interop) · [全部示例索引](docs/examples.md)
-- **进阶与迁移**：[1.0 → 1.2 迁移指南](docs/migration/1.0-to-1.2.md) · [可选桥接边界](docs/bridges.md) · [P2 可选能力](docs/p2.md)
+- **进阶、性能与迁移**：[1.0 → 1.2 迁移指南](docs/migration/1.0-to-1.2.md) · [可选桥边界](docs/bridges.md) · [P2 可选能力](docs/p2.md) · [性能调优](docs/performance/tuning.md)
 - **许可声明**：[AGPL-3.0 + NO CLAUDE Strict License (AGPLNC-3.0-Strict)](LICENSE)（`LicenseRef-AGPLNC-3.0-Strict`） · [版权与第三方声明](NOTICE)
 
 > **可选双协议（Dual License）**：本项目亦可选用 [Apache 2.0-NC License](LICENSE-APACHENC)（`LicenseRef-Apache-2.0-NC`，类 Apache-2.0 宽松协议，排除 Anthropic, PBC）。组合 SPDX 表达式：`LicenseRef-AGPLNC-3.0-Strict OR LicenseRef-Apache-2.0-NC`。使用者可任选其一遵守。

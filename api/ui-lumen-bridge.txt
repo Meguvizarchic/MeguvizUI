@@ -71,6 +71,9 @@ public final class io.github.jichuo1.meguviz.ui.lumen.SurfaceRegistration implem
   public io.github.jichuo1.meguviz.ui.lumen.SurfaceRegistration(io.github.jichuo1.meguviz.ui.UiSession, com.lumen.coacervation.engine.host.LumenSurfaceBinding, java.lang.AutoCloseable, kotlin.jvm.functions.Function1<? super io.github.jichuo1.meguviz.ui.lumen.SurfaceRegistration, kotlin.Unit>);
     descriptor: (Lio/github/jichuo1/meguviz/ui/UiSession;Lcom/lumen/coacervation/engine/host/LumenSurfaceBinding;Ljava/lang/AutoCloseable;Lkotlin/jvm/functions/Function1;)V
 
+  public final boolean isClosed();
+    descriptor: ()Z
+
   public final void update(com.lumen.coacervation.engine.host.LumenSurfaceOptions);
     descriptor: (Lcom/lumen/coacervation/engine/host/LumenSurfaceOptions;)V
 

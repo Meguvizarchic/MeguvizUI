@@ -23,7 +23,7 @@ override fun onDestroy() {
 }
 ```
 
-`close()` 按注册逆序释放所有受管节点，关闭调度器，并执行 `onClose` / `onRelease` 登记的清理动作。单个清理动作抛出异常不会中断其他资源的释放，全部异常合并报告。
+`close()` 按注册逆序释放所有受管节点，关闭调度器，并执行 `onClose` / `onRelease` 登记的清理动作。节点内部的清理链采用重入安全双向链表（`CleanupChain`）：即便某条清理回调在执行中反注册同节点的其他绑定/租约，其余清理仍按预期完成；单个清理动作抛出异常不会中断其他资源的释放，全部异常合并报告（致命 `Error` 优先提升）。若通过自定义派发器集成宿主，可使用 3 参构造 `UiSession(environment, driver, ownerDispatcher)`（`[main / 下一版]`，`AndroidUiBinding.open` 内部已自动复用 `window.dispatcher()` 消除重复主 `Handler`）。
 
 ## 后台请求关闭
 
@@ -47,7 +47,7 @@ session.detach()    // 旧 attach token 失效；scheduler 进入 PAUSED
 session.reattach()  // scheduler 恢复 ACTIVE
 ```
 
-`detach()` 不会清除调度器的 `FAULTED` 状态；`reattach()` 只恢复 `PAUSED`（源码：`UiSession.kt`）。使用 Android 桥时，`AndroidUiBinding.open` 会自动监听 `OnAttachStateChangeListener` 并转发调用。
+`detach()` 不会清除调度器的 `FAULTED` 状态；未恢复的 `FAULTED` 调度器仍会被 `reattach()` 拒绝。在当前 `main` 中，若业务在 `DETACHED` 期间已先对齐 View 状态并显式调用 `scheduler.recover()` 使调度器回到 `ACTIVE`，随后 `reattach()`（及 `AndroidUiBinding` 的 attach 监听器）将放行重挂并推进 `attach` 代际，避免永久卡在 `DETACHED`。
 
 ## `rebind` 与 `release`
 
@@ -63,7 +63,7 @@ session.release(titleRef)  // 释放该节点及其子树
 java.lang.IllegalStateException: View reference released
 ```
 
-## 外部资源的配对清理
+## 外部资源的配对清理与防泄漏红线
 
 在 `configure` 或外部安装的监听器、订阅与动画，库无法自动追踪，须通过 `onRelease` / `onClose` 显式配对释放：
 
@@ -75,7 +75,8 @@ session.onRelease(title) { nativeTitle.removeTextChangedListener(watcher) }
 session.onClose { /* 会话级清理 */ }
 ```
 
-清理闭包应直接捕获所需的原生 `View` 引用，避免在节点已释放后再调用 `ref.get()` 重新解析。
+- 清理闭包应直接捕获所需的原生 `View` 引用，避免在节点已释放后再调用 `ref.get()` 重新解析。
+- **严禁使用 `WeakHashMap<View, Binding>`**：`PropertyBinding`、`SurfaceRegistration`、`PrismRegistration`、`RefViewLease`、`Drawable` 等对象通过内部会话或回调链间接强引用目标 `View`。将它们作为 value 存入以 `View` 为 key 的 `WeakHashMap` 会形成永久强引用环导致内存泄漏；请统一交由 `UiSession` / `onRelease` 或显式字段配对 `close()` 管理。
 
 ## 保留视觉属性
 

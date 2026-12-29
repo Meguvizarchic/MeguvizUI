@@ -12,6 +12,7 @@ import android.content.Context
 import android.view.View
 import android.view.ViewGroup
 
+/** Restricts nested [io.github.jichuo1.meguviz.ui.widgets.ParentScope] DSL receivers so outer scopes cannot be invoked accidentally. */
 @DslMarker
 @Target(AnnotationTarget.CLASS, AnnotationTarget.TYPE)
 annotation class UiDsl
@@ -54,18 +55,31 @@ class EpochToken internal constructor(private val identity: Any, private val epo
 /** A bridge supplies its authority through closures; UI does not increment an upstream epoch. */
 class ResourceAuthority(val capture: () -> Any, val isCurrent: (Any) -> Boolean)
 
+/**
+ * Preserves the caller's actual themed [context] and optional upstream [resourceAuthority].
+ *
+ * MeguvizUI never silently replaces [context] with `applicationContext`.
+ */
 class CreationEnvironment(
     val context: Context,
     val resourceOwner: String = "application",
     val resourceAuthority: ResourceAuthority? = null,
 )
 
+/** Direct factory creating an unparented [View] from a [CreationEnvironment]; no reflection or fallback. */
 fun interface ViewFactory<V : View> { fun create(environment: CreationEnvironment): V }
 
+/** Stable component identity (`id`, `viewClass`, positive `schema`) shared by mounts, plans, and registries. */
 class ComponentType<V : View>(val id: String, val viewClass: Class<V>, val schema: Int = 1) {
     init { require(id.isNotBlank()); require(schema > 0) }
 }
 
+/**
+ * Non-blank sibling key scoped to its immediate parent `ViewGroup`.
+ *
+ * Java callers can pass plain `String` keys through `ParentScope`'s `@JvmOverloads` overloads,
+ * which wrap into [ViewKey] with identical validation and zero extra object allocation.
+ */
 @JvmInline
 value class ViewKey(val value: String) { init { require(value.isNotBlank()) } }
 
@@ -74,12 +88,21 @@ interface ParentPolicy<P : ViewGroup, LP : ViewGroup.LayoutParams> {
     fun attach(parent: P, child: View, params: LP) { parent.addView(child, params) }
 }
 
+/** Ownership of a node's native [View]: [CREATED] and [TRANSFERRED] detach on release; [BORROWED] stays caller-owned. */
 enum class NativeOwnership { CREATED, BORROWED, TRANSFERRED }
 
+/** Snapshot of node binding, session attach, and optional theme/resource epochs checked via [isCurrent]. */
 class BindingToken internal constructor(internal val current: () -> Boolean) {
+    /** Returns true while the captured binding, attach, and optional resource/theme epochs remain current. */
     fun isCurrent(): Boolean = current()
 }
 
+/**
+ * Strongly typed handle to a node owned or borrowed by a [UiSession].
+ *
+ * Owner-thread only. Do not retain past [UiSession.release] or [UiSession.close], and never store
+ * derived bindings in a `WeakHashMap<View, ...>` (they indirectly retain the native View).
+ */
 class ViewRef<V : View> internal constructor(
     internal val session: UiSession,
     internal val identity: Long,
@@ -88,6 +111,8 @@ class ViewRef<V : View> internal constructor(
 ) {
     /** Owner thread only; fails after this node or its session is released. */
     fun get(): V = session.resolve(this)
+
+    /** Captures a [BindingToken] valid until rebind, release, detach, or (when [resources] is true) theme/resource invalidation. */
     fun token(resources: Boolean = false): BindingToken = session.token(this, resources)
 
     /**

@@ -354,4 +354,22 @@ class UiPrewarmerTest {
         assertEquals(1, thrown.suppressed.size)
         assertSame(nonFatal, thrown.suppressed[0])
     }
+
+    @Test fun fatalErrorInReadyDiscardIsPromotedOverNonFatalReadyFailure() {
+        val queue = UiPrewarmer(scheduler, {}, maxUnitNanos = Long.MAX_VALUE)
+        val nonFatal = IllegalStateException("ready failed")
+        val fatal = LinkageError("fatal discard")
+        queue.submit(
+            PrewarmWork(
+                isCurrent = { true },
+                step = { true },
+                ready = { throw nonFatal },
+                discard = { throw fatal },
+            ),
+        )
+        val thrown = assertThrows(LinkageError::class.java) { driver.tick() }
+        assertSame(fatal, thrown)
+        assertEquals(1, thrown.suppressed.size)
+        assertSame(nonFatal, thrown.suppressed[0])
+    }
 }

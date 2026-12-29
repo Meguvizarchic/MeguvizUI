@@ -21,6 +21,7 @@
 | `Session disposed` | `UiSession.kt` | 会话 | 不复用已关闭会话 |
 | `Factory type differs from component` | `UiSession.kt` | 挂载 | 修正工厂/类型配对 |
 | `Factory returned an already parented View` | `UiSession.kt` | 挂载 | 工厂返回无 parent 的新 View |
+| `Configure attached View to a parent before mount` | `UiSession.kt` | 挂载 | `configure` 回调不得提前把 View 加入父容器 |
 | `View already managed` | `UiSession.kt`（`mount` / `borrow`） | 挂载/借用 | 一个 View 只挂载一次 |
 | `Duplicate root key: $key` | `UiSession.kt` | 借用 | 换 key 或改用 transfer |
 | `Explicitly detach before transferring; UI never steals an external child` | `UiSession.kt` | 移交 | 先显式 detach |
@@ -36,7 +37,7 @@
 | `Shared comparison requires a live getter` | `Properties.kt` | 属性 | SHARED_READ 必须给 read |
 | `Binding closed` | `Properties.kt`（`submit` / `operation`）；`PrecomputedTextBinding.kt` | 属性 | 重新绑定 |
 | `A frame driver must declare its owner` | `UiScheduler.kt` | 调度 | 自定义驱动给 owner |
-| `Only a paused scheduler can resume` | `UiScheduler.kt` | 调度 | 先确认状态 |
+| `Only a paused scheduler can resume` | `UiScheduler.kt` / `UiSession.kt` | 调度 | 先确认状态或先 `recover()` |
 | `Only a faulted scheduler can recover` | `UiScheduler.kt` | 调度 | 先核对/重建状态 |
 | `UiFrameDriver must not invoke a requested callback synchronously` | `UiScheduler.kt` | 驱动 | 驱动必须异步投递 |
 | `Nested frame delivery is not supported` | `UiScheduler.kt` | 驱动 | 不要重入 drain |
@@ -63,17 +64,20 @@
 | `Stable View IDs exhausted` | `StateCodec.kt` | 恢复 | 减少登记数量 |
 | `Unknown restoration schema` | `ViewRestoration.kt` | 恢复 | 明确拒绝/迁移 |
 | `Restoration node limit exceeded` | `ViewRestoration.kt` | 恢复 | 减少节点数 |
+| `Invalid restoration node` | `ViewRestoration.kt` | 恢复 | Bundle 节点项必须为 Bundle |
 | `Duplicate restoration node` | `ViewRestoration.kt` | 恢复 | 清理重复节点 |
 | `Duplicate restore path` | `ViewRestoration.kt` | 恢复 | path 唯一 |
 | `Explicit native ID must be managed by the caller's hierarchy restoration` | `ViewRestoration.kt` | 恢复 | 由调用方管理原生 id |
 | `openMeguvizUi must be called on the main thread` | `UiScope.kt` | 一行入口 | 切回主线程 |
 | `${javaClass.name} is destroyed` | `UiScope.kt` | 一行入口 | Activity 存活时调用 |
-| `Frame driver closed or close listener already owned` | `AndroidFrameDriver.kt` | Android 桥 | 不重复注册/操作 |
+| `Dp value must be finite: $value` / `Sp value must be finite: $value` | `Widgets.kt` | 尺寸 | 传入有限浮点值 |
+| `Frame driver closed or close listener already owned` | `AndroidFrameDriver.kt` / `AndroidWindowFrameDriver.kt` | Android 桥 | 不重复注册/操作 |
 | `Android frame channel closed` | `AndroidFrameDriver.kt` | Android 桥 | 关闭后不再请求 |
 | `A UI session may have only one pending frame request` | `AndroidFrameDriver.kt` | Android 桥 | 一个会话一张票据 |
 | `Window driver closed or frame already pending` | `AndroidWindowFrameDriver.kt` | Android 桥 | 通过会话提交 |
-| `Lumen bridge closed` | `LumenUiBridge.kt` | Lumen 桥 | 关闭后不再 bind |
-| `Surface registration closed` | `LumenUiBridge.kt` | Lumen 桥 | 关闭后不再 update |
+| `Lumen bridge closed` | `LumenUiBridge.kt` | Lumen 桥 | 关闭后不再 bind/bindPrism |
+| `Surface registration closed` | `LumenUiBridge.kt` | Lumen 桥 | 关闭后不再操作表面注册 |
+| `Prism registration closed` | `LumenUiBridge.kt` | Lumen 桥 | 关闭后不再操作棱镜注册 |
 | `CodeScope must be open` | `RefBindingSession.kt` | Ref 桥 | CodeScope 打开时创建 |
 | `Ref binding session is closed` | `RefBindingSession.kt` | Ref 桥 | 关闭后不再用 |
 | `UI session is not active` | `RefBindingSession.kt` | Ref 桥 | 检查会话状态 |
@@ -105,7 +109,6 @@
 | `Component identity differs across parent kinds` | `UiPlan.kt` | Plan | 统一 schema/viewClass |
 | `Unknown component or parent kind: ${node.componentId}/$parentKind` | `UiPlan.kt` | Plan | 注册对应适配器 |
 | `Component schema mismatch` | `UiPlan.kt` | Plan | schema 一致 |
-| `Parent kind mismatch for ${node.key}` | `UiPlan.kt` | Plan | parentKind 一致 |
 | `Component cannot have children` | `UiPlan.kt` | Plan | 有子节点需 childKind |
 | `A bound plan can be mounted only once` | `UiPlan.kt` | Plan | 一个 BoundUiPlan 挂一次 |
 | `Actual parent type mismatch` | `UiPlan.kt` | Plan | 实际父类型一致 |
@@ -168,6 +171,12 @@
 - **触发**：工厂返回的 View 已有 `parent`。
 - **解决**：工厂必须返回无 parent 的新 View；复用已有 View 用 `borrow`。
 
+### `Configure attached View to a parent before mount`
+
+- **位置**：`UiSession.kt`（`mount`，`main`）
+- **触发**：`mount` 的 `configure` 回调把刚创建的 View 提前加入到了某个父容器。
+- **解决**：保持 `configure` 仅配置属性，挂载由 `policy.attach` 完成。
+
 ### `View already managed`
 
 - **位置**：`UiSession.kt`（`mount` / `borrow`）
@@ -223,15 +232,15 @@
 
 - **位置**：`UiSession.kt`
 - **触发**：同节点同属性 id 已有受管绑定/保留租约。
-- **排查**：检查同 ref 上是否重复绑定同 id；是否与 `click`/`Lumen`/`PrecomputedText` 冲突。
+- **排查**：检查同 ref 上是否重复绑定同 id；是否与 `click` / `Lumen` / Drawable `bindRecipeBackground` / `PrecomputedText` 冲突。
 - **解决**：一个属性一个 owner；先 `close` 旧绑定；用 `reserveProperties` 显式声明。
 
 ### `Conflicting visual property owner`
 
 - **位置**：`UiSession.kt`
 - **触发**：`reserveProperties` 的 ids 与已占用属性冲突。
-- **常见调用点**：Lumen `"background"`、`click` 的 `"event:click"`、`PrecomputedTextBinding` 的 `"text"`。
-- **解决**：先安装视觉 owner，再安装 UI 绑定；或换 id。
+- **常见调用点**：Lumen `bind`/`bindSource`/`bindPrism` 的 `"background"`、`click` 的 `"event:click"`、`PrecomputedTextBinding` 的 `"text"`。
+- **解决**：明确单方归属；在 Lumen 玻璃背景上叠加前景改用 Drawable `bindRecipeForeground`。
 
 ### `Invalidate the upstream resource authority`
 
@@ -273,9 +282,9 @@
 
 ### `Only a paused scheduler can resume`
 
-- **位置**：`UiScheduler.kt`
-- **触发**：对非 PAUSED 调度器调用 `resume()`。
-- **排查**：先读 `scheduler.state`；`ACTIVE` 不需要 resume，`FAULTED` 需要 `recover()`，`CLOSED` 只能重建。
+- **位置**：`UiScheduler.kt`（`resume()`）/ `UiSession.kt`（`reattach()`）
+- **触发**：对非 `PAUSED` 调度器调用 `scheduler.resume()`，或在 `UiSession.reattach()` 时调度器处于未恢复的 `FAULTED` 或 `CLOSED` 状态（在 `main` 中 `DETACHED` 下允许已显式 `recover()` 为 `ACTIVE` 的调度器重挂）。
+- **排查**：先读 `scheduler.state`；`ACTIVE` 不需要 `resume`，`FAULTED` 需要先对齐状态再 `recover()`，`CLOSED` 只能重建。
 - **解决**：按状态选择 `resume()`/`recover()`/重建。
 
 ### `Only a faulted scheduler can recover`
@@ -346,13 +355,14 @@
 | `Stable View IDs exhausted` | `StateCodec.kt` | 分配 ID 达到上限 | 减少登记数量 |
 | `Unknown restoration schema` | `ViewRestoration.kt` | Bundle `schema != 1` | 明确拒绝或迁移 |
 | `Restoration node limit exceeded` | `ViewRestoration.kt` | 节点数 > 10000 | 减少节点 |
+| `Invalid restoration node` | `ViewRestoration.kt` | `nodes` 列表中的某项不是 `Bundle` | 确认传入由 `toBundle()` 生成的快照 |
 | `Duplicate restoration node` | `ViewRestoration.kt` | Bundle 内 `NodeIdentity` 重复 | 清理重复节点 |
 | `Duplicate restore path` | `ViewRestoration.kt` | 同快照内 `register` path 重复 | path 唯一 |
 | `Explicit native ID must be managed by the caller's hierarchy restoration` | `ViewRestoration.kt` | View 已有原生 id 但与 stable id 映射不一致 | 由调用方 hierarchy restoration 管理，或用库分配 id |
 
 ---
 
-## ui-widgets（`1.2.0` 新增入口）
+## ui-widgets
 
 ### `openMeguvizUi must be called on the main thread`
 
@@ -366,15 +376,21 @@
 - **触发**：Activity 已 destroyed 仍调用 `openMeguvizUi()`。
 - **解决**：在 Activity 存活期调用；已销毁时不要打开新会话。
 
+### `Dp value must be finite: $value` / `Sp value must be finite: $value`
+
+- **位置**：`ui-widgets/src/main/kotlin/io/github/jichuo1/meguviz/ui/widgets/Widgets.kt`（`main`）
+- **触发**：向 `Dp.pixels(context)` 或 `Sp.pixels(context)` 传入 `Float.NaN` 或 `±Float.POSITIVE_INFINITY`。
+- **解决**：确保输入尺寸为有限浮点值（合法负值如负边距仍允许）。
+
 ---
 
 ## ui-android-bridge（`1.2.0` 已发布到 Central）
 
 ### `Frame driver closed or close listener already owned`
 
-- **位置**：`ui-android-bridge/src/main/kotlin/io/github/jichuo1/meguviz/ui/android/AndroidFrameDriver.kt`
+- **位置**：`AndroidFrameDriver.kt` / `AndroidWindowFrameDriver.kt`
 - **触发**：驱动已关闭，或重复调用 `onClose`。
-- **解决**：配对一次 `driver.onClose(uiSession::close)` 与 `uiSession.onClose(driver::close)`。
+- **解决**：配对一次 `driver.onClose(uiSession::close)` 与 `uiSession.onClose(driver::close)`；使用 `AndroidUiBinding.openFrameDriver(window, root)` 时可安全注册一次 `onClose`。
 
 ### `Android frame channel closed`
 
@@ -387,13 +403,13 @@
 - **位置**：`AndroidFrameDriver.kt`
 - **触发**：已有 pending 请求时再次 `requestFrame`。
 - **排查**：正常路径由 `UiScheduler` 去重；手工装配驱动时才可能触发。
-- **解决**：一个会话一张 pending 票据；需要独立通道时用 `AndroidUiBinding.open`。
+- **解决**：一个会话一张 pending 票据；需要独立通道时用 `AndroidUiBinding.open` 或 `AndroidUiBinding.openFrameDriver`。
 
 ### `Window driver closed or frame already pending`
 
 - **位置**：`ui-android-bridge/src/main/kotlin/io/github/jichuo1/meguviz/ui/android/AndroidWindowFrameDriver.kt`
 - **触发**：驱动已关闭或已有 pending 请求。
-- **解决**：通过 `UiSession` 提交；关闭顺序先 binding 再窗口/scheduler。
+- **解决**：通过 `UiSession` / `UiScheduler` 提交；关闭顺序先 binding/driver 再窗口/scheduler。
 
 ### 文档前置条件（非异常消息）
 
@@ -407,14 +423,20 @@
 ### `Lumen bridge closed`
 
 - **位置**：`ui-lumen-bridge/src/main/kotlin/io/github/jichuo1/meguviz/ui/lumen/LumenUiBridge.kt`
-- **触发**：桥关闭后仍 `bind`。
-- **解决**：关闭后不再绑定；重新创建桥。
+- **触发**：桥关闭后仍调用 `bind`、`bindSource` 或 `bindPrism`。
+- **解决**：关闭后不再绑定；为新会话创建新的 `LumenUiBridge`。
 
 ### `Surface registration closed`
 
 - **位置**：`LumenUiBridge.kt`
-- **触发**：`SurfaceRegistration.update` 在注册关闭后调用。
-- **解决**：关闭后不再 update。
+- **触发**：`SurfaceRegistration` 关闭后仍调用 `update`、`updateEnhancements`、`setQualityPressure` 或 `notifyPositionChanged`。
+- **解决**：调用前可先检查 `isClosed`（`main`）；关闭后不再操作。
+
+### `Prism registration closed`
+
+- **位置**：`LumenUiBridge.kt`（`main`）
+- **触发**：`PrismRegistration` 关闭后仍调用 `update`、`updatePalette`、`notifyPositionChanged`、`setMaterialOpacity` 或 `diagnostics`。
+- **解决**：调用前可先检查 `isClosed`；不要跨节点释放或会话关闭持有旧注册句柄。
 
 ---
 
@@ -545,11 +567,10 @@
 | `Component identity differs across parent kinds` | `UiPlan.kt` | 同 type.id 下 schema/viewClass 不一致 | 统一契约 |
 | `Unknown component or parent kind: ${node.componentId}/$parentKind` | `UiPlan.kt` | 节点没有对应适配器 | 注册适配器 |
 | `Component schema mismatch` | `UiPlan.kt` | 节点 schema 与适配器不一致 | schema 一致 |
-| `Parent kind mismatch for ${node.key}` | `UiPlan.kt` | 节点父种类与适配器不一致 | parentKind 一致 |
 | `Component cannot have children` | `UiPlan.kt` | 节点有子但适配器无 childKind | 注册可承载子节点的适配器 |
 | `A bound plan can be mounted only once` | `UiPlan.kt` | 同一 `BoundUiPlan` 多次 `mount()` | 一个 plan 只挂一次 |
 | `Actual parent type mismatch` | `UiPlan.kt` | 挂载时实际父类型不被接受 | 父类型一致 |
-| `Plan is closed` | `UiPlan.kt` | `MountedUiPlan.close()` 后调用 `ref` | 关闭后不再取 ref |
+| `Plan is closed` | `UiPlan.kt` | `MountedUiPlan.close()` 或所属 `UiSession` 已关闭后调用 `ref` | 关闭后不再取 ref |
 | `Unknown plan path` | `UiPlan.kt` | path 不存在 | 检查 path |
 | `Component type mismatch` | `UiPlan.kt` | ref 的组件类型与请求类型不一致 | 类型一致 |
 
@@ -685,7 +706,9 @@
 | --- | --- | --- |
 | `group table is full` | `UiScheduler.kt` | 分组表超过负载，正常公开路径不可达 |
 | `group table exceeded its bound` | `UiScheduler.kt` | 同上 |
-| `unexpected command entry: ${entry::class.java.name}` | `UiScheduler.kt`（`discardInvalid` / `applyCommand`） | 命令队列混入非预期类型，公开 API 不可达 |
+| `State table entry capacity overflow` / `State table hash capacity overflow` | `UiScheduler.kt` | 列式状态表内部扩容溢出，公开路径不可达 |
+| `Command queue capacity overflow` | `UiScheduler.kt` | 强类型命令队列内部扩容溢出，公开路径不可达 |
+| `handoff fast path admitted beyond capacity` | `UiScheduler.kt` | 异步 handoff 合并超出容量不变量，公开路径不可达 |
 | `Resolved component is not a ViewGroup` | `UiPlan.kt` | 有子节点的组件解析后不是 ViewGroup |
 | `Owner dispatcher failed; controller is closed` | `LatestWork.kt`、`LatestTextWork.kt` | owner 投递失败，控制器已关闭 |
 | `Background executor must run off the owner thread` | `LatestWork.kt`、`LatestTextWork.kt` | `background` Executor 在 owner 线程执行 |
@@ -693,11 +716,10 @@
 
 无消息的 `check`（抛无消息 `IllegalStateException`）：
 
-- `UiSession.kt`：`check(ref.session === this)` — 用其他会话的 `ViewRef` 解析。
-- `UiSession.kt`：`check(state != SessionState.DISPOSED)` — dispose 后 detach。
-- `UiSession.kt`：`check(state == SessionState.DETACHED)` — 非 DETACHED 时 reattach。
-- `UiSession.kt`：`check(ref.session === this)` — release 其他会话的 ref。
-- `AndroidWindowFrameDriver.kt`：`check(!closed && closeAction == null)` — 重复注册 onClose。
+- `UiSession.kt`：`check(ref.session === this)` — 用其他会话的 `ViewRef` 解析或 release；`check(state != SessionState.DISPOSED)` — dispose 后 detach；`check(state == SessionState.DETACHED)` — 非 DETACHED 时 reattach；`check(!views.containsKey(view))` — `transfer` 传入已被本会话管理的 View。
+- `LumenUiBridge.kt`：`check(ownsSession)` — 在 `ownsSession = false` 的共享 Lumen 会话桥上调用 `pause()` / `resume()`。
+- `ViewRestoration.kt` / `UiListAdapter.kt` / `PrecomputedTextBinding.kt`：`check(!closed)` — 在已关闭的实例上继续调用公开操作。
+- `AndroidWindowFrameDriver.kt`：`check(!closed && internalCloseAction == null)` — 内部关闭监听槽重复注册。
 - `UiPrewarmer.kt`：`check(queue.removeFirst() === entry)` — 内部队列一致性。
 
 此外，构造参数校验大量使用无消息 `require`（空字符串、非正数等），例如 `ComponentType` 的 `require(id.isNotBlank())`/`require(schema > 0)`（`Identity.kt`）、`ViewKey` 的 `require(value.isNotBlank())`（`Identity.kt`）、`PropertySpec` 的 `require(id.isNotBlank())`（`Properties.kt`）、`UiScheduler` 的容量/预算校验（`UiScheduler.kt`）、`UiPrewarmer` 的容量校验（`UiPrewarmer.kt`）、`PrecomputedTextBinding` 的 `require(minimumLength > 0)`（`PrecomputedTextBinding.kt`）。遇到无消息的 `IllegalArgumentException` 时，优先检查这些构造参数。
@@ -710,8 +732,8 @@
 
 | 调用点 | 位置 | 上游异常来源 |
 | --- | --- | --- |
-| `AndroidUiBinding.open` | `AndroidUiBinding.kt` | `WindowSession.requirePermission` 权限不足；`window.scope(root)` 重复注册 |
-| `LumenUiBridge.bind` | `LumenUiBridge.kt` | `LumenSurfaceSession.bind` |
+| `AndroidUiBinding.open` / `openFrameDriver` | `AndroidUiBinding.kt` | `WindowSession.requirePermission` 权限不足；`window.scope(root)` 重复注册；`window.openFrameChannel` |
+| `LumenUiBridge.bind` / `bindSource` / `bindPrism` | `LumenUiBridge.kt` | `LumenSurfaceSession.bind` / `bindSource`、`LumenPrismGlass(...)` |
 | `RefBindingSession.viewFactory` / `method` | `RefBindingSession.kt` | `CodeScope.resolve(...).requireSingle()`、`bindConstructor`、`bindMethod` |
 | `RefBindingSession.activeScope` | `RefBindingSession.kt` | 本仓库抛 `StalePlanException`（消息见上） |
 | `SharedFrameDriver.requestFrame` | `SharedFrameDriver.kt` | 自定义 `FrameSource.requestFrame` 抛错（驱动会回滚本次请求） |

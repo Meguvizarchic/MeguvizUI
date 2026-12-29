@@ -19,7 +19,7 @@ import org.gradle.api.artifacts.component.ModuleComponentIdentifier
 plugins {
     alias(libs.plugins.android.library) apply false
     alias(libs.plugins.android.application) apply false
-    // The classpath anchor selects KGP 2.4.21; Android modules use AGP's built-in Kotlin.
+    // The classpath anchor selects KGP 2.5.0; Android modules use AGP's built-in Kotlin.
     alias(libs.plugins.kotlin.android) apply false
     alias(libs.plugins.kotlin.jvm) apply false
 }
@@ -260,7 +260,7 @@ tasks.register<Exec>("verifyP2") {
 
 tasks.register<Exec>("verifyP2Performance") {
     group = "verification"
-    description = "Measures same-input A/B samples for all six P2 profiles on one explicitly authorized physical device."
+    description = "Measures same-input A/B samples for all seven P2 profiles on one explicitly authorized physical device."
     dependsOn("verifyP2")
     val serial = providers.gradleProperty("p2PerformanceSerial")
     val allowInstall = providers.gradleProperty("allowDeviceInstall")

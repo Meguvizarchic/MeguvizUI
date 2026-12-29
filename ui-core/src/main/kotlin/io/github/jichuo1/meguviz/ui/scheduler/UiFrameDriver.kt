@@ -14,8 +14,8 @@ package io.github.jichuo1.meguviz.ui.scheduler
  * @param frameTimeNanos the frame's vsync timestamp (`System.nanoTime` base).
  * @param deadlineNanos the platform's frame deadline when it is known; null when it is not.
  * @param estimated true when [deadlineNanos] is unknown or only an estimate (the scheduler then
- *   keeps its fixed work budget); false when the platform supplied a real deadline. A non-null
- *   [deadlineNanos] combined with `estimated = true` is rejected.
+ *   ignores [deadlineNanos] and keeps its fixed work budget); false when the platform supplied a
+ *   real deadline. A null [deadlineNanos] combined with `estimated = false` is rejected.
  * @param source identifies the driver/platform path that produced this budget.
  */
 data class FrameBudget(
@@ -25,8 +25,7 @@ data class FrameBudget(
     val source: String = "unknown",
 ) {
     init {
-        // A deadline that is merely estimated must not be paired with estimated=true: the scheduler
-        // would silently ignore it. Fail closed instead.
+        // A non-estimated budget must carry a real platform deadline; fail closed if null.
         require(estimated || deadlineNanos != null) {
             "estimated=false requires a platform deadline; use estimated=true for an advisory budget"
         }

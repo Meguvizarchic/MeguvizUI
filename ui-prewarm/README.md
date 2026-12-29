@@ -6,8 +6,8 @@
 
 ## 使用规则
 
-- 任务通过 `PrewarmWork.isCurrent` 校验资源、主题与目标有效性；宿主必须在脱离窗口、低内存与资源变化时分别调用 `onDetached()`、`onLowMemory()`、`onResourcesChanged()`。
-- 当共享 `UiScheduler` 因其他操作进入 `PAUSED` 或 `FAULTED` 时，调用 `checkScheduler()` 清理待预热任务；`UiPrewarmer.attach(session)` 会在会话 `close()` 时自动释放队列。
+- 任务通过 `PrewarmWork.isCurrent` 校验资源、主题与目标有效性（在 `step` 前后均会检查，失效触发 `RESOURCE_CHANGED`）；当前 `main`（下一发布版预备）新增 5 参构造与 `isNeeded` 预判谓词（例如 `{ !builtPages[index] }`，**仅在 `step()` 开始前检查**），返回 `false` 时不调用 `step()`、直接以 `PrewarmStop.CANCELLED` 释放并在同帧推进下一条目（保留 4 参兼容构造）。宿主仍须在脱离窗口、低内存与资源变化时分别调用 `onDetached()`、`onLowMemory()`、`onResourcesChanged()`。
+- 当共享 `UiScheduler` 因其他操作进入 `PAUSED` 或 `FAULTED` 时，调用 `checkScheduler()` 清理待预热任务；调度器清空命令队列后恢复为 `ACTIVE` 时，`checkScheduler()` 会自愈 `scheduled` 标志并重挂剩余队列，防止预热队列卡死。`UiPrewarmer.attach(session)` 会在会话 `close()` 时自动释放队列。
 - `PrewarmWork.discard` 必须释放未完成任务的全部暂存引用，`ready` 负责接收预热完成的所有权；提交被拒绝时所有权仍归调用方。当用户打开未预热完毕的页面时，应用应先调用 `cancel()` 再在前台按正常路径构建。
 - 原生 `View` 的构造只能在 owner 主线程执行，后台仅可准备纯数据模型。
 

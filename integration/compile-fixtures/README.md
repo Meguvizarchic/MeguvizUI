@@ -7,7 +7,7 @@
 python integration/compile-fixtures/verify.py
 ```
 
-脚本从 `build/repo` 精确选取发布的 AAR，校验 SHA-256 与模块构建产物一致后提取 `classes.jar`，使用版本目录锁定的 Kotlin 编译器（`2.4.21`）与 Android 37 SDK 编译全部正负用例：
+脚本从 `build/repo` 精确选取发布的 AAR，校验 SHA-256 与模块构建产物一致后提取 `classes.jar`，使用版本目录锁定的 Kotlin 编译器（当前 `main` 为 `2.5.0`）与 Android 37 SDK 编译全部正负用例：
 
 - **正例（`positive/`、`positive-java/` 等）**：覆盖 Kotlin 与 Java 消费路径，包含 `openMeguvizUi`、`String` key 重载、`ViewRef.bind` 与可选桥入口，必须全部编译通过。
 - **反例（`negative-parent/`、`negative-ref/`、`negative-scope/`、`negative-state/`）**：验证错误父容器 `LayoutParams`、错误类型 `ViewRef`、作用域越界及向纯数据接口传入非法参数均会被编译器拒绝。

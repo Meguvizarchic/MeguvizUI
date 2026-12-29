@@ -22,15 +22,38 @@ import com.lumen.coacervation.engine.model.LumenPalette
 import io.github.jichuo1.meguviz.ui.UiSession
 import io.github.jichuo1.meguviz.ui.ViewRef
 
-/** Lumen retains all material/sampling/animation decisions. This bridge owns only registrations. */
+/**
+ * Bridges a [UiSession] to a real [LumenSurfaceSession] (Maven Central `lumen-engine:1.6.6`).
+ *
+ * Lumen retains all material, sampling, and animation decisions; this bridge owns only
+ * registrations and reserves `"background"` on each bound [ViewRef] so UI properties and
+ * `MeguvizDrawable`'s `UiSession.bindRecipeBackground` cannot silently overwrite the same View's
+ * background (foreground overlays via `UiSession.bindRecipeForeground` occupy `"foreground"` and
+ * compose cleanly).
+ *
+ * All methods require the [UiSession] main thread. When [ownsSession] is `false` (default),
+ * [close] releases registrations without closing the shared [LumenSurfaceSession], and [pause] /
+ * [resume] are refused. Never store [SurfaceRegistration] or [PrismRegistration] as values in a
+ * `WeakHashMap<View, ...>` because they retain the target View via Lumen's binding chain.
+ */
 class LumenUiBridge(private val ui: UiSession, lumen: LumenSurfaceSession, private val ownsSession: Boolean = false) : AutoCloseable {
     private var lumen: LumenSurfaceSession? = lumen
     private val registrations = LinkedHashSet<AutoCloseable>()
     init { ui.onClose { close() } }
 
+    /**
+     * Binds [ref] to a Lumen glass/frosted surface with optional backdrop [source] View.
+     *
+     * Reserves `"background"` on [ref] and rolls back the reservation if Lumen fails. Released
+     * automatically when [ref] is rebound/released or when this bridge closes.
+     */
     fun <V : View> bind(ref: ViewRef<V>, options: LumenSurfaceOptions, source: View? = null): SurfaceRegistration =
         bindSurface(ref) { engine, view -> engine.bind(view, options, source) }
 
+    /**
+     * Binds [ref] to a Lumen surface with optional backdrop [source] View and [enhancements]
+     * (such as DirectSurface or legibility enhancements). Reserves `"background"` on [ref].
+     */
     fun <V : View> bind(
         ref: ViewRef<V>,
         options: LumenSurfaceOptions,
@@ -39,6 +62,11 @@ class LumenUiBridge(private val ui: UiSession, lumen: LumenSurfaceSession, priva
     ): SurfaceRegistration =
         bindSurface(ref) { engine, view -> engine.bind(view, options, source, enhancements) }
 
+    /**
+     * Binds [ref] to a Lumen surface fed by a custom [LumenContentSource] (for example a viewport
+     * content source). Exposed to Java as `bindSource` to avoid overload ambiguity with
+     * `bind(ref, options, null)`. Reserves `"background"` on [ref].
+     */
     @JvmName("bindSource")
     fun <V : View> bind(
         ref: ViewRef<V>,
@@ -47,6 +75,10 @@ class LumenUiBridge(private val ui: UiSession, lumen: LumenSurfaceSession, priva
     ): SurfaceRegistration =
         bindSurface(ref) { engine, view -> engine.bindSource(view, options, source) }
 
+    /**
+     * Binds [ref] to a Lumen surface fed by a custom [LumenContentSource] with [enhancements].
+     * Exposed to Java as `bindSource`. Reserves `"background"` on [ref].
+     */
     @JvmName("bindSource")
     fun <V : View> bind(
         ref: ViewRef<V>,
@@ -56,6 +88,13 @@ class LumenUiBridge(private val ui: UiSession, lumen: LumenSurfaceSession, priva
     ): SurfaceRegistration =
         bindSurface(ref) { engine, view -> engine.bindSource(view, options, source, enhancements) }
 
+    /**
+     * Binds [ref] to a session-managed [LumenPrismGlass] surface using [palette], [options], and
+     * optional backdrop [source] View.
+     *
+     * Reserves `"background"` on [ref], rolls back cleanly on construction failure, and closes
+     * automatically on [UiSession.release] / [UiSession.rebind] / [close].
+     */
     fun <V : View> bindPrism(
         ref: ViewRef<V>,
         palette: LumenPalette,
@@ -106,10 +145,16 @@ class LumenUiBridge(private val ui: UiSession, lumen: LumenSurfaceSession, priva
         return registration
     }
 
-    /** Shared Lumen sessions must be controlled by their actual owner. */
+    /** Pauses the owned [LumenSurfaceSession]. Refused when [ownsSession] is `false`. */
     fun pause() { ui.assertOwner(); check(ownsSession); checkNotNull(lumen).pause() }
+
+    /** Resumes the owned [LumenSurfaceSession]. Refused when [ownsSession] is `false`. */
     fun resume() { ui.assertOwner(); check(ownsSession); checkNotNull(lumen).resume() }
 
+    /**
+     * Closes all active registrations in reverse order and releases their `"background"` leases.
+     * Closes the underlying [LumenSurfaceSession] only when [ownsSession] is `true`. Idempotent.
+     */
     override fun close() {
         ui.assertOwner()
         val engine = lumen ?: return
@@ -120,6 +165,12 @@ class LumenUiBridge(private val ui: UiSession, lumen: LumenSurfaceSession, priva
     }
 }
 
+/**
+ * Owned handle for a [LumenSurfaceBinding] created by [LumenUiBridge.bind].
+ *
+ * Owner-thread only. Closing releases both the Lumen surface binding and the `"background"`
+ * reservation on the bound [ViewRef]. Do not store as a `WeakHashMap<View, ...>` value.
+ */
 class SurfaceRegistration internal constructor(
     private val ui: UiSession,
     binding: LumenSurfaceBinding,
@@ -130,26 +181,38 @@ class SurfaceRegistration internal constructor(
     private var ownership: AutoCloseable? = ownership
     private var onClosed: ((SurfaceRegistration) -> Unit)? = onClosed
 
+    /** True after [close] (including automatic release on node rebind/release or bridge close). */
+    val isClosed: Boolean
+        get() {
+            ui.assertOwner()
+            return binding == null
+        }
+
+    /** Updates the underlying surface [options]; throws if already closed. */
     fun update(options: LumenSurfaceOptions) {
         ui.assertOwner()
         checkNotNull(binding) { "Surface registration closed" }.update(options)
     }
 
+    /** Updates surface [enhancements] in place; throws if already closed. */
     fun updateEnhancements(enhancements: LumenSurfaceEnhancements) {
         ui.assertOwner()
         checkNotNull(binding) { "Surface registration closed" }.updateEnhancements(enhancements)
     }
 
+    /** Forwards quality/thermal [pressure] to the underlying Lumen binding; throws if closed. */
     fun setQualityPressure(pressure: Float) {
         ui.assertOwner()
         checkNotNull(binding) { "Surface registration closed" }.setQualityPressure(pressure)
     }
 
+    /** Notifies Lumen that the bound View's position changed; throws if closed. */
     fun notifyPositionChanged() {
         ui.assertOwner()
         checkNotNull(binding) { "Surface registration closed" }.notifyPositionChanged()
     }
 
+    /** Idempotently closes the Lumen surface binding and releases the `"background"` property slot. */
     override fun close() {
         ui.assertOwner()
         val current = binding ?: return
@@ -161,6 +224,12 @@ class SurfaceRegistration internal constructor(
     }
 }
 
+/**
+ * Owned handle for a [LumenPrismGlass] created by [LumenUiBridge.bindPrism].
+ *
+ * Owner-thread only. Closing releases both the prism glass controller and the `"background"`
+ * reservation on the bound [ViewRef]. Do not store as a `WeakHashMap<View, ...>` value.
+ */
 class PrismRegistration internal constructor(
     private val ui: UiSession,
     prism: LumenPrismGlass,
@@ -171,6 +240,7 @@ class PrismRegistration internal constructor(
     private var ownership: AutoCloseable? = ownership
     private var onClosed: ((PrismRegistration) -> Unit)? = onClosed
 
+    /** True after [close] or once the underlying [LumenPrismGlass] has closed. */
     val isClosed: Boolean
         get() {
             ui.assertOwner()
@@ -178,36 +248,43 @@ class PrismRegistration internal constructor(
             return current.isClosed
         }
 
+    /** Updates prism [options]; throws if closed. */
     fun update(options: LumenPrismOptions) {
         ui.assertOwner()
         checkNotNull(prism) { "Prism registration closed" }.update(options)
     }
 
+    /** Updates the prism [palette]; throws if closed. */
     fun updatePalette(palette: LumenPalette) {
         ui.assertOwner()
         checkNotNull(prism) { "Prism registration closed" }.updatePalette(palette)
     }
 
+    /** Notifies the prism controller that the bound View's position changed; throws if closed. */
     fun notifyPositionChanged() {
         ui.assertOwner()
         checkNotNull(prism) { "Prism registration closed" }.notifyPositionChanged()
     }
 
+    /** Adjusts material [opacity] on the prism surface without rebuilding options; throws if closed. */
     fun setMaterialOpacity(opacity: Float) {
         ui.assertOwner()
         checkNotNull(prism) { "Prism registration closed" }.setMaterialOpacity(opacity)
     }
 
+    /** Adjusts material [opacity] with explicit [legibility] override; throws if closed. */
     fun setMaterialOpacity(opacity: Float, legibility: LumenMaterialLegibility) {
         ui.assertOwner()
         checkNotNull(prism) { "Prism registration closed" }.setMaterialOpacity(opacity, legibility)
     }
 
+    /** Returns current [LumenPrismDiagnostics]; throws if closed. */
     fun diagnostics(): LumenPrismDiagnostics {
         ui.assertOwner()
         return checkNotNull(prism) { "Prism registration closed" }.diagnostics()
     }
 
+    /** Idempotently closes the [LumenPrismGlass] and releases the `"background"` property slot. */
     override fun close() {
         ui.assertOwner()
         val current = prism ?: return

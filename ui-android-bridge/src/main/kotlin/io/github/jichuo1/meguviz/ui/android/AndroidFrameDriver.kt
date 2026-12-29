@@ -15,7 +15,12 @@ import io.github.jichuo1.meguviz.ui.scheduler.FrameBudget
 import io.github.jichuo1.meguviz.ui.scheduler.FrameTicket
 import io.github.jichuo1.meguviz.ui.scheduler.UiFrameDriver
 
-/** Owns one channel on a caller-owned real MeguvizAndroid scheduler. Never creates another driver. */
+/**
+ * Owns one [FrameScheduler.FrameChannel] on a caller-owned real MeguvizAndroid [FrameScheduler].
+ *
+ * Never creates a second platform driver. When assembling manually, pair [onClose] with
+ * `UiSession.onClose { driver.close() }` and close this driver before the shared [FrameScheduler].
+ */
 class AndroidFrameDriver(
     private val dispatcher: OwnerDispatcher,
     scheduler: FrameScheduler,
@@ -26,11 +31,13 @@ class AndroidFrameDriver(
     private var channel: FrameScheduler.FrameChannel? = null
     private val cancelUpstream = Runnable { channel?.cancelPending() }
     private var closeAction: (() -> Unit)? = null
+    /** True once this driver or its upstream [FrameScheduler.FrameChannel] has closed. */
     var isClosed: Boolean = false
         private set
     // Kept as a primitive so recording it does not box once per frame; the getter boxes on demand.
     private var frameSequence = 0L
     private var frameDelivered = false
+    /** Sequence number of the last delivered upstream frame, or `null` before any frame arrives. */
     val lastFrameSequence: Long? get() = if (frameDelivered) frameSequence else null
 
     init {
@@ -40,13 +47,14 @@ class AndroidFrameDriver(
         }
     }
 
-    /** A channel close invalidates pending callbacks before notifying its UI owner. */
+    /** Registers a single close callback; upstream close clears pending tickets before notifying. */
     fun onClose(action: () -> Unit) {
         dispatcher.checkOwner()
         check(!isClosed && closeAction == null) { "Frame driver closed or close listener already owned" }
         closeAction = action
     }
 
+    /** Enqueues at most one pending frame request on the upstream channel. Owner-thread only. */
     override fun requestFrame(callback: (FrameBudget) -> Unit): FrameTicket {
         dispatcher.checkOwner()
         check(!isClosed) { "Android frame channel closed" }
@@ -84,6 +92,7 @@ class AndroidFrameDriver(
         action?.invoke()
     }
 
+    /** Idempotently closes the upstream frame channel and invokes [onClose]. Owner-thread only. */
     override fun close() {
         dispatcher.checkOwner()
         if (isClosed) return

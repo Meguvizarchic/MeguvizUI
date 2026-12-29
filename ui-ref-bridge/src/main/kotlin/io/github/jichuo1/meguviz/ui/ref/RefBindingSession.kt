@@ -70,7 +70,11 @@ class RefBindingSession internal constructor(
             val binding = RefBindingSession(code, ui::assertOwner,
                 { ui.state == SessionState.ACTIVE }, { ui.scheduler.discardInvalid() })
             binding.ui = ui
-            try { ui.onClose(binding::close) } catch (failure: Throwable) { binding.close(); throw failure }
+            try { ui.onClose(binding::close) } catch (failure: Throwable) {
+                var combined: Throwable = failure
+                try { binding.close() } catch (cleanup: Throwable) { combined = RefBridgeSupport.combineFailure(combined, cleanup) }
+                throw combined
+            }
             return binding
         }
     }
@@ -124,8 +128,9 @@ class RefBindingSession internal constructor(
                 try { lease.close() } finally { suppressInvalidation = previous }
             }
         } catch (failure: Throwable) {
-            try { receiver.close() } catch (cleanup: Throwable) { if (cleanup !== failure) failure.addSuppressed(cleanup) }
-            throw failure
+            var combined: Throwable = failure
+            try { receiver.close() } catch (cleanup: Throwable) { combined = RefBridgeSupport.combineFailure(combined, cleanup) }
+            throw combined
         }
         return lease
     }

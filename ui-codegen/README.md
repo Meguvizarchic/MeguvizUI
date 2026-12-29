@@ -31,4 +31,4 @@ dependencies {
 python ui-codegen/verification/verify_codegen.py --workspace build/p2-codegen-validation/first
 ```
 
-验证脚本在隔离目录检查首次严格校验构建、注解 id/schema 增量变更与非法构造器报错。本仓库基线使用 KSP `2.3.12`、Kotlin `2.4.21`、AGP `9.4.1` 与 Gradle `9.8.2`；生产工程的构建时长、体积与 R8 运行表现需在目标项目内实际测量。
+验证脚本在隔离目录检查首次严格校验构建、注解 id/schema 增量变更与非法构造器报错。当前 `main` 源码基线使用 KSP `2.3.16`、Kotlin `2.5.0`、AGP `9.5.3` 与 Gradle `9.9.4`（JDK `17`；已发布 Maven Central `1.2.0` 制品以 KSP `2.3.12` / Kotlin `2.4.21` 验证）；生产工程的构建时长、体积与 R8 运行表现需在目标项目内实际测量。

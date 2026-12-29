@@ -14,8 +14,10 @@ import io.github.jichuo1.meguviz.ui.scheduler.SubmitResult
 import io.github.jichuo1.meguviz.ui.scheduler.UiScheduler
 import java.util.ArrayDeque
 
+/** Reason a [PrewarmWork] was aborted and passed to [PrewarmWork.discard]. */
 enum class PrewarmStop { CANCELLED, DETACHED, LOW_MEMORY, RESOURCE_CHANGED, OVER_BUDGET, UNIT_LIMIT, FAILED, SCHEDULER_UNAVAILABLE, CLOSED }
 
+/** Result of [UiPrewarmer.submit]; only [Accepted] transfers ownership of the work to the prewarmer. */
 sealed class PrewarmSubmission {
     data object Accepted : PrewarmSubmission()
     data object Closed : PrewarmSubmission()
@@ -186,26 +188,28 @@ class UiPrewarmer(
                         complete -> {
                             queue.removeFirst()
                             try { work.ready() } catch (error: Throwable) {
+                                var combined: Throwable = error
                                 try { work.discard(PrewarmStop.FAILED) } catch (cleanup: Throwable) {
-                                    if (cleanup !== error) error.addSuppressed(cleanup)
+                                    combined = combineFailure(combined, cleanup)
                                 }
-                                throw error
+                                throw combined
                             }
                         }
                         entry.units >= maxUnitsPerWork -> finishDiscard(entry, PrewarmStop.UNIT_LIMIT)
                     }
                 }
             } catch (error: Throwable) {
-                primaryFailure = error
+                var combined: Throwable = error
                 if (queue.peekFirst() === entry) {
                     try { finishDiscard(entry, PrewarmStop.FAILED) } catch (cleanup: Throwable) {
-                        if (cleanup !== error) error.addSuppressed(cleanup)
+                        combined = combineFailure(combined, cleanup)
                     }
                 }
                 try { discardAll(PrewarmStop.FAILED) } catch (cleanup: Throwable) {
-                    if (cleanup !== error) error.addSuppressed(cleanup)
+                    combined = combineFailure(combined, cleanup)
                 }
-                throw error
+                primaryFailure = combined
+                throw combined
             } finally {
                 running = null
                 val reason = deferredStop
@@ -220,19 +224,7 @@ class UiPrewarmer(
                     try {
                         if (!closed && queue.isNotEmpty() && !schedule()) discardAll(PrewarmStop.SCHEDULER_UNAVAILABLE)
                     } catch (error: Throwable) {
-                        val current = cleanupFailure
-                        cleanupFailure = when {
-                            current == null -> error
-                            current === error -> current
-                            error is Error && current !is Error -> {
-                                error.addSuppressed(current)
-                                error
-                            }
-                            else -> {
-                                current.addSuppressed(error)
-                                current
-                            }
-                        }
+                        cleanupFailure = combineFailure(cleanupFailure, error)
                     }
                 }
                 if (cleanupFailure != null) {
@@ -240,11 +232,10 @@ class UiPrewarmer(
                     when {
                         primary == null -> throw cleanupFailure
                         cleanupFailure === primary -> Unit
-                        cleanupFailure is Error && primary !is Error -> {
-                            cleanupFailure.addSuppressed(primary)
-                            throw cleanupFailure
+                        else -> {
+                            val combined = combineFailure(primary, cleanupFailure)
+                            if (combined !== primary) throw combined
                         }
-                        else -> primary.addSuppressed(cleanupFailure)
                     }
                 }
             }
@@ -271,19 +262,7 @@ class UiPrewarmer(
                     continue
                 }
                 try { entry.work.discard(reason) } catch (error: Throwable) {
-                    val current = failure
-                    failure = when {
-                        current == null -> error
-                        current === error -> current
-                        error is Error && current !is Error -> {
-                            error.addSuppressed(current)
-                            error
-                        }
-                        else -> {
-                            current.addSuppressed(error)
-                            current
-                        }
-                    }
+                    failure = combineFailure(failure, error)
                 }
             }
             scheduler.discardInvalid()
@@ -291,5 +270,22 @@ class UiPrewarmer(
             discarding = false
         }
         if (failure != null) throw failure
+    }
+
+    @Suppress("DEPRECATION")
+    private fun isFatal(error: Throwable): Boolean =
+        error is VirtualMachineError || error is ThreadDeath || error is LinkageError
+
+    private fun combineFailure(current: Throwable?, next: Throwable): Throwable {
+        if (current == null) return next
+        if (current === next) return current
+        val promote = (isFatal(next) && !isFatal(current)) || (next is Error && current !is Error)
+        return if (promote) {
+            next.addSuppressed(current)
+            next
+        } else {
+            current.addSuppressed(next)
+            current
+        }
     }
 }
