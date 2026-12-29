@@ -157,7 +157,10 @@ abstract class UiListAdapter<T : Any, H : RecyclerView.ViewHolder>(
             if (!closed) {
                 val message = Message.obtain(handler, command)
                 message.obj = postLock
-                check(handler.sendMessage(message)) { "Main looper rejected list result" }
+                if (!handler.sendMessage(message)) {
+                    message.recycle()
+                    error("Main looper rejected list result")
+                }
             }
         }
     }, { change ->
@@ -238,6 +241,10 @@ abstract class UiListAdapter<T : Any, H : RecyclerView.ViewHolder>(
         super.onViewRecycled(holder)
     }
 
+    /**
+     * Advances the holder's binding epoch and invokes [onRebind] and [onRecycled] when recycling
+     * fails so delayed item work and `UiSession` bindings do not leak across abandoned holders.
+     */
     override fun onFailedToRecycleView(holder: H): Boolean {
         assertOwner()
         val recycled = super.onFailedToRecycleView(holder)

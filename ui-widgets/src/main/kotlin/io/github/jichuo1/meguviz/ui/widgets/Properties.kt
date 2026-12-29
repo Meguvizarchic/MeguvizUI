@@ -15,12 +15,19 @@ import io.github.jichuo1.meguviz.ui.EffectMask
 import io.github.jichuo1.meguviz.ui.PropertyOwnership
 import io.github.jichuo1.meguviz.ui.PropertySpec
 
+/**
+ * Built-in [PropertySpec] factories returning cached singleton instances (zero per-call allocation).
+ *
+ * Bind once per [io.github.jichuo1.meguviz.ui.ViewRef] and reuse the resulting
+ * [io.github.jichuo1.meguviz.ui.PropertyBinding]: coalescible specs ([plainText], [textColor],
+ * [visibility]) automatically route through the scheduler's zero-closure value path.
+ */
 object Properties {
     private val PLAIN_TEXT = PropertySpec<TextView, String>(
         id = "text", effect = EffectMask.LAYOUT or EffectMask.SEMANTICS,
         ownership = PropertyOwnership.SHARED_READ, coalescible = true,
         equivalent = { a, b -> a == b }, read = { it.text.toString() },
-        comparisonAllowed = { it.text is String && it !is android.widget.EditText && it.filters.isEmpty() },
+        comparisonAllowed = { it.text is String && it !is android.widget.EditText && it.filters.isNullOrEmpty() },
         write = { view, text -> view.text = text },
     )
 
@@ -46,16 +53,18 @@ object Properties {
         ownership = PropertyOwnership.ALWAYS_WRITE, write = { view, checked -> view.isChecked = checked },
     )
 
-    /** Explicitly for immutable plain labels without editing/filter side effects. */
+    /** Cached coalescible spec explicitly for immutable plain labels without editing/filter side effects. */
     fun plainText(): PropertySpec<TextView, String> = PLAIN_TEXT
 
-    /** Each call reaches TextView; callers must not mutate queued input. */
+    /** Cached FIFO command spec for spanned/rich text; snapshots input and preserves every call. */
     fun richText(): PropertySpec<TextView, CharSequence> = RICH_TEXT
 
+    /** Cached coalescible, resource-sensitive spec for [TextView.setTextColor]. */
     fun textColor(): PropertySpec<TextView, Int> = TEXT_COLOR
 
+    /** Cached coalescible spec for [View.setVisibility]. */
     fun visibility(): PropertySpec<View, Int> = VISIBILITY
 
-    /** Commands preserve repeated attempts; the control/framework owns the final value. */
+    /** Cached FIFO command spec for [CompoundButton.setChecked]; preserves repeated attempts. */
     fun checked(): PropertySpec<CompoundButton, Boolean> = CHECKED
 }

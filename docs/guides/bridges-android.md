@@ -44,6 +44,10 @@ class AndroidUiBinding private constructor(
 
     companion object {
         fun open(window: WindowSession, root: View): AndroidUiBinding
+
+        // [main / 下一版新增] 轻量窗口帧驱动：不创建 UiSession 与 ViewScope，供独立 UiScheduler 共享窗口帧通道
+        fun openFrameDriver(window: WindowSession, root: View): AndroidWindowFrameDriver
+        fun openFrameDriver(window: WindowSession, identity: Any, initiallyAttached: Boolean): AndroidWindowFrameDriver
     }
 }
 ```
@@ -55,7 +59,7 @@ val binding = AndroidUiBinding.open(windowSession, rootView)
 val ui = binding.ui
 // 通过 FrameScope(ui, rootView) 等挂载控件
 // ...
-binding.close() // 必须先于 WindowSession 关闭
+binding.close() // 必须先于 WindowSession 关闭（且 binding 已挂入 WindowSession 生命周期，勿重复 close）
 ```
 
 `open` 的行为与约束：
@@ -63,10 +67,26 @@ binding.close() // 必须先于 WindowSession 关闭
 1. 要求窗口具备 `WindowSession.Permission.APPLY_LOCAL` 权限。
 2. 内部调用 `window.scope(root)` 创建新的 `ViewScope`；**`root` 不得已被同一窗口内另一个 `ViewScope` 接管**，否则上游拒绝重复注册。
 3. 使用 `root.context` 构造 `CreationEnvironment`，并用真实 `ViewScope.resources()` 与 `androidResourceAuthority(resources)` 作为资源权威，避免主题 wrapper 与不同资源域混用。
-4. 安装 `OnAttachStateChangeListener`，把根 View 的 detach / reattach 转发给 `UiSession.detach()` / `reattach()`：detach 使旧 token 失效并清理队列，reattach 恢复 `PAUSED` 调度器；`FAULTED` 状态须显式调用 `recover()` 或重建会话。
-5. 关闭时只释放本桥创建的 `ViewScope`、帧通道、注册与受管子节点；调用方继续持有 `WindowSession` 与 `root` View。
+4. 在当前 `main` 中，经 3 参 `UiSession` 构造器直接复用 `scope.dispatcher()` 作为 `OwnerThreadDispatcher`，**消除重复主线程 `Handler` 分配**。
+5. 安装 `OnAttachStateChangeListener`，把根 View 的 detach / reattach 转发给 `UiSession.detach()` / `reattach()`：detach 使旧 token 失效并清理队列，reattach 恢复 `PAUSED`（在 `main` 中也放行 `DETACHED` 期间已显式 `recover()` 为 `ACTIVE` 的调度器）；未恢复的 `FAULTED` 仍需先显式 `recover()` 或重建会话。
+6. 关闭时只释放本桥创建的 `ViewScope`、帧通道、注册与受管子节点；调用方继续持有 `WindowSession` 与 `root` View。
 
-**关闭顺序铁律：先关 `binding`，再关共享 `WindowSession` 或 `FrameScheduler`**。上游 `WindowFrameChannel` 没有暴露 `onClose` / `isClosed`，桥无法提前观测“保持窗口存活却独立关闭共享 scheduler”的错误顺序。
+**关闭顺序铁律：先关 `binding`（或 `AndroidWindowFrameDriver`），再关共享 `WindowSession` 或 `FrameScheduler`**。在当前锁定的已发布 `meguviz-android-window:1.2.0` 上游基线中，`WindowFrameChannel` 尚未暴露 `onClose` / `isClosed`（上游 `MeguvizAndroid` `main` 已为下一版新增），因此桥无法提前观测“保持窗口存活却独立关闭共享 scheduler”的错误顺序。
+
+## 仅复用窗口帧通道：`AndroidUiBinding.openFrameDriver` 与 `AndroidWindowFrameDriver`（`[main / 下一版]`）
+
+当页面已有 `WindowSession`，但只需要为独立的 `UiScheduler` 共享同一窗口帧通道（无需完整 `UiSession` 或额外 `ViewScope`）时，**不要**另建孤立的 `ChoreographerFrameDriver()`，改用 `openFrameDriver`：
+
+```kotlin
+// 自动跟踪 root View 的 attach/detach 状态并在 close() 时反注册监听，保留 onClose 供调用方清理调度器
+val driver: AndroidWindowFrameDriver = AndroidUiBinding.openFrameDriver(windowSession, rootView)
+val scheduler = UiScheduler(driver, { windowSession.dispatcher().checkOwner() })
+driver.onClose { scheduler.close() }
+// 销毁时先关闭 driver（会联动关闭 scheduler），再关闭 windowSession
+```
+
+- `openFrameDriver(window, identity, initiallyAttached)` 适用于无具体 `View` 的自定义身份场景，需要附着门控时由调用方显式调用 `driver.setAttached(Boolean)`。
+- `AndroidWindowFrameDriver` 与 `AndroidFrameDriver` 内部共享包私有 `FrameRequestSlot`，保证每会话最多一张 pending 帧票据并复用预算来源标签。
 
 ## 直接使用 AndroidFrameDriver
 
@@ -80,7 +100,7 @@ class AndroidFrameDriver(
 ) : UiFrameDriver, AutoCloseable {
     override val owner: String = "meguviz-android.runtime"
     var isClosed: Boolean; private set
-    val lastFrameSequence: Long? // 只读；尚未交付过帧时为 null
+    val lastFrameSequence: Long? // 只读；内部原始 long 记录，尚未交付过帧时为 null
     fun onClose(action: () -> Unit)
     override fun requestFrame(callback: (FrameBudget) -> Unit): FrameTicket
     override fun close()
@@ -108,7 +128,8 @@ fun androidResourceAuthority(state: ResourceState): ResourceAuthority
 | 场景 | 建议 |
 | --- | --- |
 | 普通 `Activity` / `Fragment`，无 `MeguvizAndroid` 窗口 | 直接用 `openMeguvizUi()` 或 `UiSession(CreationEnvironment(context))`，不引入本桥 |
-| 已有 `WindowSession`，需要 UI 更新与窗口同帧并共享资源域 | 使用 `AndroidUiBinding.open(window, root)` |
+| 已有 `WindowSession`，需要完整 `UiSession` 与资源域协同 | 使用 `AndroidUiBinding.open(window, root)` |
+| 已有 `WindowSession`，仅需独立 `UiScheduler` 共享同一窗口帧通道 | 使用 `AndroidUiBinding.openFrameDriver(window, root)`（`[main / 下一版]`） |
 | 已有独立 `FrameScheduler`，不需要窗口生命周期装配 | 使用 `AndroidFrameDriver` 并配对关闭 |
 
 ## 来源

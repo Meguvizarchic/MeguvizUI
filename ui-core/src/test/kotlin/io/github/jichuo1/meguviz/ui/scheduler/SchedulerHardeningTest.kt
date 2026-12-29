@@ -444,4 +444,67 @@ class SchedulerHardeningTest {
         assertNull("close() during drain must not retain spareStates", spareStates)
         assertNull("close() during drain must not retain spareIndex", spareIndex)
     }
+
+    @Test
+    fun partialDrainDirtyTableCompactsCleanlyBeforeNewInsertsAndResetsMruIndex() {
+        val driver = VirtualFrameDriver()
+        val scheduler = UiScheduler(driver, {}, stateCapacity = 16, commandCapacity = 16, maxOperationsPerFrame = 2, maxFrameWorkNanos = Long.MAX_VALUE, nanoTime = { 0L })
+        val applied = mutableListOf<String>()
+        val s0 = StateSlot("g0", "p0")
+        val s1 = StateSlot("g1", "p0")
+        val s2 = StateSlot("g2", "p0")
+        val s3 = StateSlot("g3", "p0")
+        val s4 = StateSlot("g4", "p0")
+
+        // Fill 4 slots; coalesce s3 via MRU hit before first partial drain.
+        assertEquals(SubmitResult.Accepted, scheduler.submitState(s0) { applied += "s0" })
+        assertEquals(SubmitResult.Accepted, scheduler.submitState(s1) { applied += "s1" })
+        assertEquals(SubmitResult.Accepted, scheduler.submitState(s2) { applied += "s2" })
+        assertEquals(SubmitResult.Accepted, scheduler.submitState(s3) { applied += "s3-old" })
+        assertEquals(SubmitResult.Coalesced, scheduler.submitState(s3) { applied += "s3-new" })
+
+        // Tick 1 drains s0, s1 leaving dirty table with s2, s3.
+        driver.tick()
+        assertEquals(listOf("s0", "s1"), applied)
+        assertEquals(2, scheduler.pendingStateCount)
+
+        // Coalesce remaining s2 and insert brand-new s4 into the dirty leftover table (triggers lazy compact).
+        assertEquals(SubmitResult.Coalesced, scheduler.submitState(s2) { applied += "s2-updated" })
+        assertEquals(SubmitResult.Accepted, scheduler.submitState(s4) { applied += "s4" })
+        assertEquals(3, scheduler.pendingStateCount)
+
+        // Drain remaining frames and verify exact rotated fairness order without duplicates.
+        driver.tick()
+        driver.tick()
+        assertEquals(listOf("s0", "s1", "s2-updated", "s3-new", "s4"), applied)
+        assertEquals(0, scheduler.pendingStateCount)
+    }
+
+    @Test
+    fun commandOnlyFastLoopAndLazyBatchesPreserveStrictFifoAndDiscardSemantics() {
+        val driver = VirtualFrameDriver()
+        val scheduler = UiScheduler(driver, {}, stateCapacity = 16, commandCapacity = 16, maxOperationsPerFrame = 16, maxFrameWorkNanos = Long.MAX_VALUE, nanoTime = { 0L })
+        val applied = mutableListOf<String>()
+
+        // Pure single-command frame (batches == null fast path).
+        scheduler.submitCommand { applied += "c1" }
+        scheduler.submitCommand { applied += "c2" }
+        driver.tick()
+        assertEquals(listOf("c1", "c2"), applied)
+
+        // Transition to mixed single commands + batch with invalidation sweep.
+        var keepBatchFirst = false
+        var keepSingle = false
+        scheduler.submitCommand(isValid = { keepSingle }) { applied += "dropped-single" }
+        scheduler.submitBatch(
+            ScheduledOperation("b1", isValid = { keepBatchFirst }) { applied += "dropped-b1" },
+            ScheduledOperation("b2") { applied += "b2" },
+        )
+        scheduler.submitCommand { applied += "c3" }
+        scheduler.discardInvalid()
+        assertEquals(2, scheduler.pendingCommandCount)
+        driver.tick()
+        assertEquals(listOf("c1", "c2", "b2", "c3"), applied)
+        assertEquals(0, scheduler.pendingCommandCount)
+    }
 }

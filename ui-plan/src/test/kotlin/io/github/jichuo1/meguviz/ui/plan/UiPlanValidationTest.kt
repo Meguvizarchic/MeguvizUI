@@ -10,6 +10,7 @@ package io.github.jichuo1.meguviz.ui.plan
 
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertThrows
+import org.junit.Assert.assertTrue
 import org.junit.Test
 import android.view.ViewGroup
 import android.widget.FrameLayout
@@ -88,5 +89,41 @@ class UiPlanValidationTest {
         assertThrows(IllegalArgumentException::class.java) { plan.resolve(registry, listOf(frameAdapter, frameAdapter)) }
         // Schema drift across parent kinds rejected.
         assertThrows(IllegalArgumentException::class.java) { plan.resolve(registry, listOf(frameAdapter, driftAdapter)) }
+    }
+
+    @Test fun mountedUiPlanDetectsDirectlyDisposedSessionAndDropsRetainedRefs() {
+        val unsafeClass = Class.forName("sun.misc.Unsafe")
+        val unsafe = unsafeClass.getDeclaredField("theUnsafe").apply { isAccessible = true }.get(null)
+        val allocate = unsafeClass.getMethod("allocateInstance", Class::class.java)
+        val context = allocate.invoke(unsafe, android.content.ContextWrapper::class.java) as android.content.Context
+        val driver = object : io.github.jichuo1.meguviz.ui.scheduler.UiFrameDriver {
+            override val owner: String = "test.plan"
+            override fun requestFrame(callback: (io.github.jichuo1.meguviz.ui.scheduler.FrameBudget) -> Unit) =
+                io.github.jichuo1.meguviz.ui.scheduler.FrameTicket {}
+        }
+        val dispatcher = io.github.jichuo1.meguviz.ui.scheduler.OwnerThreadDispatcher { true }
+        val ctor = io.github.jichuo1.meguviz.ui.UiSession::class.java.getDeclaredConstructor(
+            io.github.jichuo1.meguviz.ui.CreationEnvironment::class.java,
+            io.github.jichuo1.meguviz.ui.scheduler.UiFrameDriver::class.java,
+            Thread::class.java,
+            io.github.jichuo1.meguviz.ui.scheduler.OwnerThreadDispatcher::class.java,
+        ).apply { isAccessible = true }
+        val session = ctor.newInstance(
+            io.github.jichuo1.meguviz.ui.CreationEnvironment(context),
+            driver,
+            Thread.currentThread(),
+            dispatcher,
+        )
+        val mounted = MountedUiPlan(session, emptyList(), emptyMap())
+        io.github.jichuo1.meguviz.ui.UiSession::class.java.getDeclaredField("state").apply { isAccessible = true }
+            .set(session, io.github.jichuo1.meguviz.ui.SessionState.DISPOSED)
+        session.scheduler.close()
+        val type = ComponentType("test.text", TextView::class.java)
+        val error = assertThrows(IllegalStateException::class.java) { mounted.ref(listOf("a"), type) }
+        assertTrue(error.message!!.startsWith("Plan is closed:"))
+        val ownerField = MountedUiPlan::class.java.getDeclaredField("owner").apply { isAccessible = true }
+        assertEquals(null, ownerField.get(mounted))
+        // Subsequent close() on a directly disposed session is a clean idempotent no-op.
+        mounted.close()
     }
 }

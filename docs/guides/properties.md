@@ -69,14 +69,18 @@ enum class PropertyOwnership { EXCLUSIVE, SHARED_READ, ALWAYS_WRITE }
 - `SHARED_READ`：每次 apply 前通过 `read` 读取当前真实值，若 `equivalent` 判定与新值相等且 `comparisonAllowed` 为真则跳过写入。适合存在外部修改但需要对齐当前权威值的场景。
 - `ALWAYS_WRITE`：不读回、不比较、不缓存，每次提交均执行 `write`。这是最保守的默认行为，不会误删副作用。
 
-### `coalescible` 与提交通道
+### `coalescible` 与提交通道（零闭包快路径）
 
 ```kotlin
-return if (spec.coalescible) ref.session.scheduler.submitState(slot, valid, action)
-else ref.session.scheduler.submitCommand(valid, action)
+// 源码 ui-core/.../Properties.kt（coalescible = true 自动走内部零闭包快路径）
+if (spec.coalescible) {
+    val writer = applyAction ?: ({ pending: T -> apply(pending) }).also { applyAction = it }
+    return ref.session.scheduler.submitStateWithValue(slot, valid, snapshot, writer)
+}
+return ref.session.scheduler.submitCommand(valid) { apply(snapshot) }
 ```
 
-- `coalescible = true`：进入状态通道，同槽在帧前多次提交会自动合并，仅应用最后一次。适合纯展示属性。
+- `coalescible = true`：进入状态通道，同槽在帧前多次提交会自动合并，仅应用最后一次。`PropertyBinding` 会缓存 `valid` 校验闭包与无捕获 `applyAction`，并经内部 `UiScheduler.submitStateWithValue` 直接将 `snapshot` 存入列式状态表 `payloads`（**单次 `submit(value)` 零闭包分配**，且在 `discardInvalid`/`pause`/`close` 时立即清空引用）。因此高频展示刷新应始终复用同一个 `PropertyBinding`，而不是反复手写 `scheduler.submitState(slot) { view.text = v }`。
 - `coalescible = false`：进入命令通道，按 FIFO 保留每一次调用。点击、焦点、开关切换或伴随业务回调的操作应保持 `false`。
 
 ### `snapshot`、`equivalent` 与 `resourceSensitive`
@@ -95,11 +99,11 @@ resourceSensitive = true
 
 ## 内置 `Properties` 选型对照
 
-源码：`ui-widgets/src/main/kotlin/io/github/jichuo1/meguviz/ui/widgets/Properties.kt`
+源码：`ui-widgets/src/main/kotlin/io/github/jichuo1/meguviz/ui/widgets/Properties.kt`（5 个工厂均返回缓存单例 `PropertySpec`，零重复构造）。
 
 | spec | 类型 / `id` | 关键配置 | 适用场景 | 不适用场景 |
 | --- | --- | --- | --- | --- |
-| `plainText()` | `TextView, String` / `"text"` | `SHARED_READ`、`coalescible = true`、`equivalent` 比较、`comparisonAllowed` 排除 `EditText` 与 filter | 无输入/过滤器副作用的不可变纯标签 | `EditText`、带 `InputFilter` 的文本框、富文本 span、必须保次的写入 |
+| `plainText()` | `TextView, String` / `"text"` | `SHARED_READ`、`coalescible = true`、`equivalent` 比较、`comparisonAllowed` 排除 `EditText` 与非空 `filters`（兼容定制控件返回 null `filters`） | 无输入/过滤器副作用的不可变纯标签 | `EditText`、带 `InputFilter` 的文本框、富文本 span、必须保次的写入 |
 | `richText()` | `TextView, CharSequence` / `"text"` | `ALWAYS_WRITE`、`coalescible = false`、`snapshot = { SpannedString(it) }` | 富文本、span、每次均须触达 `TextView` 的设置 | 需要按 `toString()` 去重的纯文本标签 |
 | `textColor()` | `TextView, Int` / `"textColor"` | `SHARED_READ`、`resourceSensitive = true`、`coalescible = true`、`read = { currentTextColor }` | 主题或资源派生的文本颜色 | 非 `TextView` 控件颜色（需自行定义 spec） |
 | `visibility()` | `View, Int` / `"visibility"` | `SHARED_READ`、`coalescible = true`、`read = { visibility }` | 任意 `View` 可见性切换 | 渐变透明度动画（应控制 `alpha`） |

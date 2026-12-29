@@ -16,8 +16,10 @@ import android.widget.EditText
 import io.github.jichuo1.meguviz.ui.UiSession
 import io.github.jichuo1.meguviz.ui.ViewRef
 
+/** Transient UI presentation snapshot (focus, scroll offsets, and EditText selection). Never stores text. */
 data class ViewPresentation(val focused: Boolean, val scrollX: Int, val scrollY: Int, val selectionStart: Int?, val selectionEnd: Int?)
 
+/** Serializable snapshot of stable node IDs and [ViewPresentation] state for [ViewRestoration]. */
 class RestorationSnapshot(ids: Map<NodeIdentity, Int>, presentation: Map<NodeIdentity, ViewPresentation>) {
     val ids = ids.toMap()
     val presentation = presentation.toMap()
@@ -36,6 +38,7 @@ class RestorationSnapshot(ids: Map<NodeIdentity, Int>, presentation: Map<NodeIde
         require(this.presentation.keys.all { it in this.ids })
     }
 
+    /** Encodes this snapshot into a schema-versioned [Bundle] for `onSaveInstanceState`. */
     fun toBundle(): Bundle = Bundle().apply {
         putInt("schema", 1)
         putParcelableArrayList("nodes", ArrayList(ids.map { (identity, id) -> Bundle().apply {
@@ -49,6 +52,7 @@ class RestorationSnapshot(ids: Map<NodeIdentity, Int>, presentation: Map<NodeIde
     }
 
     companion object {
+        /** Decodes a schema-1 [Bundle] produced by [toBundle]; rejects unknown schemas or malformed nodes. */
         @Suppress("DEPRECATION")
         fun fromBundle(bundle: Bundle): RestorationSnapshot {
             require(bundle.getInt("schema") == 1) { "Unknown restoration schema" }
@@ -73,7 +77,14 @@ class RestorationSnapshot(ids: Map<NodeIdentity, Int>, presentation: Map<NodeIde
     }
 }
 
-/** Apply the authoritative model before register/restoreAfterLayout. Text never comes from UI snapshots. */
+/**
+ * Coordinates stable native View IDs and post-layout presentation restoration (focus, scroll,
+ * selection) within a [UiSession].
+ *
+ * Apply the authoritative application model before calling [register] and [restoreAfterLayout];
+ * text content never comes from UI snapshots. Owner-thread only; closes automatically with
+ * [session].
+ */
 class ViewRestoration(private val session: UiSession, restored: RestorationSnapshot? = null) : AutoCloseable {
     private val ids = StableIdStore(restored?.ids.orEmpty())
     private val assignedIds = HashMap<NodeIdentity, Int>(restored?.ids.orEmpty())
@@ -83,23 +94,38 @@ class ViewRestoration(private val session: UiSession, restored: RestorationSnaps
     private val occupiedScratch = HashSet<Int>()
     private var interactionRevision = 0L
     private var closed = false
-    private val callbacks = mutableListOf<() -> Unit>()
+    private var pendingCancel: (() -> Unit)? = null
     init { session.onClose { close() } }
 
     /** Call from the application's input/event controller before recording a new user intent. */
     fun userInteracted() { session.assertOwner(); check(!closed); interactionRevision++; cancelPending() }
 
+    /**
+     * Assigns or validates a stable native ID for [ref] under unique [path] relative to [root].
+     *
+     * Requires both [session] and its scheduler to be `ACTIVE`; rolls back any partial ID or table
+     * mutations on failure. Automatically unregisters when [ref] is released.
+     */
     fun register(path: String, ref: ViewRef<*>, root: View) {
         session.assertOwner(); check(!closed)
+        check(session.state == io.github.jichuo1.meguviz.ui.SessionState.ACTIVE &&
+            session.scheduler.state == io.github.jichuo1.meguviz.ui.scheduler.SchedulerState.ACTIVE) {
+            "Session is not active"
+        }
         val identity = NodeIdentity(path, ref.component.id, ref.component.schema)
         check(path !in registeredPaths) { "Duplicate restore path" }
         val view = ref.get()
-        check(view.id == View.NO_ID || assignedIds[identity] == view.id) { "Explicit native ID must be managed by the caller's hierarchy restoration" }
+        val previousViewId = view.id
+        val hadSavedId = identity in assignedIds
+        check(previousViewId == View.NO_ID || assignedIds[identity] == previousViewId) { "Explicit native ID must be managed by the caller's hierarchy restoration" }
         val occupied = occupiedScratch
         occupied.clear()
+        var registered = false
+        var allocatedNewId = false
         try {
             collectOccupiedIds(root, view, occupied)
             val assigned = ids.idFor(identity, occupied)
+            if (!hadSavedId) allocatedNewId = true
             view.id = assigned
             assignedIds[identity] = assigned
             registeredPaths.add(path)
@@ -110,8 +136,18 @@ class ViewRestoration(private val session: UiSession, restored: RestorationSnaps
                     registeredPaths.remove(path)
                 }
             }
+            registered = true
         } finally {
             occupied.clear()
+            if (!registered) {
+                if (refs[identity] === ref) refs.remove(identity)
+                registeredPaths.remove(path)
+                if (allocatedNewId) {
+                    assignedIds.remove(identity)
+                    ids.rebuild(path)
+                }
+                if (view.id != previousViewId) view.id = previousViewId
+            }
         }
     }
 
@@ -123,6 +159,7 @@ class ViewRestoration(private val session: UiSession, restored: RestorationSnaps
         }
     }
 
+    /** Captures current stable IDs and presentation state for all registered nodes. Main thread only. */
     fun snapshot(): RestorationSnapshot {
         session.assertOwner(); check(!closed)
         return RestorationSnapshot(ids.snapshot(), refs.mapValues { (_, ref) ->
@@ -132,18 +169,29 @@ class ViewRestoration(private val session: UiSession, restored: RestorationSnaps
         })
     }
 
+    /**
+     * Schedules one-shot restoration of saved focus, scroll, and selection after [root] completes
+     * layout, aborted immediately if [userInteracted] runs first or tokens expire.
+     *
+     * Tracks merged `ViewTreeObserver` transitions across window attach/reattach and clears its
+     * single cancel handle immediately upon completion so neither [root] nor registered [ViewRef]s
+     * are retained past layout.
+     */
     fun restoreAfterLayout(root: View) {
         session.assertOwner(); check(!closed); cancelPending()
         val expectedInput = interactionRevision
         val pending = refs.map { (identity, ref) -> Triple(ref, ref.token(resources = true), saved[identity]) }
         val initialObserver = root.viewTreeObserver
-        val attachObserver = AttachObserver()
         lateinit var listener: ViewTreeObserver.OnGlobalLayoutListener
+        val attachObserver = AttachObserver()
         var canceled = false
-        val cancel = {
+        lateinit var cancel: () -> Unit
+        cancel = {
             if (!canceled) {
                 canceled = true
+                if (pendingCancel === cancel) pendingCancel = null
                 attachObserver.canceled = true
+                attachObserver.listener = null
                 root.removeOnAttachStateChangeListener(attachObserver)
                 if (initialObserver.isAlive) initialObserver.removeOnGlobalLayoutListener(listener)
                 val merged = attachObserver.mergedObserver
@@ -181,7 +229,8 @@ class ViewRestoration(private val session: UiSession, restored: RestorationSnaps
                 saved = emptyMap()
             }
         }
-        callbacks += cancel
+        attachObserver.listener = listener
+        pendingCancel = cancel
         root.addOnAttachStateChangeListener(attachObserver)
         initialObserver.addOnGlobalLayoutListener(listener)
         root.requestLayout()
@@ -189,10 +238,18 @@ class ViewRestoration(private val session: UiSession, restored: RestorationSnaps
 
     private class AttachObserver : View.OnAttachStateChangeListener {
         var mergedObserver: ViewTreeObserver? = null
+        var listener: ViewTreeObserver.OnGlobalLayoutListener? = null
         var canceled: Boolean = false
 
         override fun onViewAttachedToWindow(view: View) {
-            if (!canceled) mergedObserver = view.viewTreeObserver
+            if (!canceled) {
+                val previous = mergedObserver
+                val current = view.viewTreeObserver
+                if (previous != null && previous !== current && previous.isAlive) {
+                    listener?.let(previous::removeOnGlobalLayoutListener)
+                }
+                mergedObserver = current
+            }
         }
 
         override fun onViewDetachedFromWindow(view: View) {
@@ -205,10 +262,9 @@ class ViewRestoration(private val session: UiSession, restored: RestorationSnaps
     }
 
     private fun cancelPending() {
-        if (callbacks.isEmpty()) return
-        val active = callbacks.toList()
-        callbacks.clear()
-        for (i in active.indices) active[i]()
+        val active = pendingCancel ?: return
+        pendingCancel = null
+        active()
     }
 
     override fun close() {

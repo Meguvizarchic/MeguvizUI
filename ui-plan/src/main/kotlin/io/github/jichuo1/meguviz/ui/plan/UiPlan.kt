@@ -33,6 +33,11 @@ class PlanNode(
     val children: List<PlanNode> = if (children.isEmpty()) emptyList() else Collections.unmodifiableList(children.toList())
 }
 
+/**
+ * Pure immutable data plan describing a View tree rooted at [rootKind] under schema `1.0`.
+ *
+ * Execute in explicit phases: [validate] -> [resolve] -> [ResolvedUiPlan.bind] -> [BoundUiPlan.mount].
+ */
 class UiPlan(
     val schemaMajor: Int = 1,
     val schemaMinor: Int = 0,
@@ -42,6 +47,7 @@ class UiPlan(
     val nodes: List<PlanNode> = if (nodes.isEmpty()) emptyList() else Collections.unmodifiableList(nodes.toList())
 }
 
+/** Schema-, depth-, key-, and size-validated [UiPlan] ready for [resolve]. */
 class ValidatedUiPlan internal constructor(internal val plan: UiPlan)
 
 /** Limits prevent unbounded work on input supplied by external configuration. */
@@ -127,6 +133,7 @@ class ResolvedUiPlan internal constructor(internal val rootKind: String, interna
     }
 }
 
+/** Resolves every node's component adapter and direct factory against [registry] once before binding/mounting. */
 fun ValidatedUiPlan.resolve(registry: RegistrySnapshot, components: List<PlanComponent<*, *, *>>): ResolvedUiPlan {
     val byParentKind = HashMap<String, HashMap<String, IndexedPlanComponent>>()
     val typeIdentity = HashMap<String, ComponentType<*>>(components.size)
@@ -239,6 +246,10 @@ class MountedUiPlan internal constructor(
     fun <V : View> ref(path: List<String>, type: ComponentType<V>): ViewRef<V> {
         val session = checkNotNull(owner) { "Plan is closed: ref() was called after the plan (or its session) was closed. Resolve refs only while the plan is open." }
         session.assertOwner()
+        if (session.state == SessionState.DISPOSED) {
+            owner = null; rootRefs = emptyList(); viewRefs = emptyMap()
+            error("Plan is closed: ref() was called after the plan (or its session) was closed. Resolve refs only while the plan is open.")
+        }
         val ref = requireNotNull(viewRefs[path]) { "Unknown plan path: $path. Pass the key path of a node in this plan, starting at a root key." }
         require(ref.component.id == type.id && ref.component.schema == type.schema && ref.component.viewClass === type.viewClass) { "Component type mismatch" }
         @Suppress("UNCHECKED_CAST")
@@ -249,6 +260,7 @@ class MountedUiPlan internal constructor(
         session.assertOwner()
         val roots = rootRefs
         owner = null; rootRefs = emptyList(); viewRefs = emptyMap()
+        if (session.state == SessionState.DISPOSED) return
         var failure: Throwable? = null
         for (i in roots.lastIndex downTo 0) {
             try { session.release(roots[i]) } catch (error: Throwable) {

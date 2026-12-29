@@ -1,94 +1,53 @@
 # 消费者快速上手
 
-本指南面向使用 MeguvizUI 的应用开发者，目标是在约 5 分钟内跑通第一个界面。如果要从源码构建或修改本库，请查看[构建、验证与贡献](development.md)与[安装与接入](installation.md)。
+本页为 1 页速通指南，目标是在约 5 分钟内跑通第一个界面并掌握核心快路径；分步详解见 [五步跑通](#五步跑通)，源码构建与维护请查看 [安装与接入](installation.md) 与 [构建、验证与贡献](development.md)。
 
-## 先决条件
+## 先决条件（双轨基线）
 
-- Android 工程：`compileSdk 37+`、`minSdk 27+`、JDK `17`、Kotlin `2.3+`（库源码以 Kotlin `2.4.21` 编译）。
-- 仓库配置包含 `google()` 与 `mavenCentral()`。
-- 常规应用接入 `meguviz-ui-widgets` 即可，它会传递依赖 `meguviz-ui-core`（参见 `ui-widgets/build.gradle.kts`）。
+- **Android 与 JDK**：`compileSdk 37+`、`minSdk 27+`、JDK `17`（Java 字节码目标 `17`）；仓库启用 `google()` 与 `mavenCentral()`（**零 JitPack**）。
+- **Kotlin 版本**：
+  - 消费 **Maven Central `1.2.0`**：至少需 **Kotlin `2.3+`**（制品以 `2.4.21` 编译，元数据 `2.4.0`）。
+  - 消费 **当前 `main` 本地源码构建**：需 **Kotlin `2.4+`**（推荐 `2.5.0`，源码基线为 Kotlin `2.5.0` / 元数据 `2.5.0` / KSP `2.3.16`）。
+- 常规应用接入 `meguviz-ui-widgets` 即可，它会自动传递依赖 `meguviz-ui-core`（参见 [01 · 添加依赖](quickstart/01-add-dependency.md)）。
 
-## 五步跑通
+## 一行接入（普通 `Activity` 推荐）
 
-1. [01 · 添加依赖](quickstart/01-add-dependency.md) —— `meguviz-bom:1.2.0` 与模块坐标选择。
-2. [02 · 显示第一屏](quickstart/02-first-screen.md) —— 最小 `Activity`、挂载 `TextView`、绑定属性。
-3. [03 · 生命周期与关闭](quickstart/03-lifecycle-and-close.md) —— 主线程约束、`close()`、`detach` / `reattach`。
-4. [04 · 状态与命令](quickstart/04-state-and-commands.md) —— `PropertyBinding`、`UiScheduler`、批次与异步提交。
-5. [05 · 状态保存与恢复](quickstart/05-restoration.md) —— `ViewRestoration` 与 `Bundle`。
-
-## 最小完整示例
+`Activity.openMeguvizUi()` 一步创建根 `FrameLayout`、`UiSession` 与 `FrameScope`，并随 Activity 销毁自动关闭（源码：`ui-widgets/.../UiScope.kt`）：
 
 ```kotlin
 package com.example.demo
 
 import android.app.Activity
 import android.os.Bundle
-import android.widget.FrameLayout
-import io.github.jichuo1.meguviz.ui.CreationEnvironment
-import io.github.jichuo1.meguviz.ui.UiSession
-import io.github.jichuo1.meguviz.ui.ViewKey
-import io.github.jichuo1.meguviz.ui.widgets.FrameScope
 import io.github.jichuo1.meguviz.ui.widgets.Properties
 import io.github.jichuo1.meguviz.ui.widgets.frameParams
+import io.github.jichuo1.meguviz.ui.widgets.openMeguvizUi
 
 class MainActivity : Activity() {
-    private lateinit var session: UiSession
-
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        val root = FrameLayout(this)
-        setContentView(root)
-
-        // 1. 会话绑定到当前 themed Context；必须在主线程创建。
-        session = UiSession(CreationEnvironment(this))
-
-        // 2. 用作用域 DSL 挂载一个 TextView。
-        val title = FrameScope(session, root).text(ViewKey("title"), frameParams()) {
-            text = "Hello, MeguvizUI"
-        }
-
-        // 3. 绑定属性并提交状态。
-        title.bind(Properties.plainText()).submit("Updated")
-    }
-
-    override fun onDestroy() {
-        // 4. 必须在主线程关闭，释放绑定、监听与受管子树。
-        session.close()
-        super.onDestroy()
-    }
-}
-```
-
-## 一行接入（`1.2.0` 推荐）
-
-不想手工装配根视图、会话与作用域时，`Activity.openMeguvizUi()` 可一步完成装配（源码：`ui-widgets/src/main/kotlin/io/github/jichuo1/meguviz/ui/widgets/UiScope.kt`）：
-
-```kotlin
-class MainActivity : Activity() {
-    private lateinit var ui: UiScope
-
-    override fun onCreate(savedInstanceState: Bundle?) {
-        super.onCreate(savedInstanceState)
-        ui = openMeguvizUi()      // 根 FrameLayout + UiSession + FrameScope
+        val ui = openMeguvizUi()      // 根 FrameLayout + UiSession + FrameScope
         setContentView(ui.root)
-        ui.scope.text("title", frameParams()) { text = "Hello" }
-            .bind(Properties.plainText()).submit("Updated")
+
+        val title = ui.scope.text("title", frameParams()) { text = "Hello, MeguvizUI" }
+        // 快路径：一次绑定、多次 submit，自动走内部零闭包 submitStateWithValue 与列式状态表
+        val titleBinding = title.bind(Properties.plainText())
+        titleBinding.submit("Updated")
     }
-    // 无需手写 onDestroy：Activity 销毁时会自动关闭会话。
+    // 无需手写 onDestroy：Activity 销毁时弱引用销毁钩子自动反注册并关闭会话。
 }
 ```
 
-- **幂等**：同一 `Activity` 再次调用返回同一个未关闭实例，在 `onResume` 等重复路径调用也不会叠出第二个会话。
-- **误用报错**：非主线程或已销毁的 `Activity` 会直接抛异常，不会返回一个无人释放的会话。
-- **无 AndroidX 依赖**：裸 `android.app.Activity` 即可使用。
-- **调用方持有根视图**：调用 `setContentView(ui.root)` 后继续通过 `ui.scope` 构建；`ui.close()` 幂等，主动关闭后再次调用 `openMeguvizUi()` 会建立新会话。
-- **窗口集成场景**：需要 `WindowSession` 支撑时，不调用 `openMeguvizUi()`，改用 Android 桥的 `AndroidUiBinding.open(window, root)`（参见 [Android 桥](guides/bridges-android.md)）。
+- **幂等**：同一 `Activity` 再次调用返回同一个未关闭实例；主动 `ui.close()` 后再次调用会建立新会话。
+- **无 AndroidX 依赖**：裸 `android.app.Activity` 即可使用；非主线程或已销毁的 `Activity` 直接抛异常。
+- **非 `Activity` / `Fragment` 宿主**：显式创建 `UiSession(CreationEnvironment(themedContext))` 并在宿主销毁处调用 `session.close()`（完整示例见 [02 · 显示第一屏](quickstart/02-first-screen.md)）。
+- **已有 `WindowSession` 窗口**：不调用 `openMeguvizUi()`，改用 Android 桥的 `AndroidUiBinding.open(window, root)`；仅复用帧通道给独立 `UiScheduler` 时用 `AndroidUiBinding.openFrameDriver(window, root)`（`[main]`，见 [Android 桥](guides/bridges-android.md)）。
 
 > 若工程尚未从 `1.0.0` 升级到 `1.2.0`，旧版没有 `openMeguvizUi()`、`ViewRef.bind(...)` 与 `String` key 重载，需沿用 `session.bind(view, Properties.plainText())` 与 `ViewKey("title")`。升级对照见 [1.0 → 1.2 迁移指南](migration/1.0-to-1.2.md)。
 
 ### Java 一行接入
 
-Java 调用方使用静态入口 `UiScopeKt.openMeguvizUi(this)`：
+Java 调用方使用静态入口 `UiScopeKt.openMeguvizUi(this)` 并通过 `ParentScope` 的 `String` key 重载挂载控件：
 
 ```java
 import android.app.Activity;
@@ -107,30 +66,42 @@ public final class MainActivity extends Activity {
         super.onCreate(savedInstanceState);
         ui = UiScopeKt.openMeguvizUi(this);
         setContentView(ui.getRoot());
-        // Java 端调用 String key 重载挂载控件
+        // Java 必须使用 String key 重载（ViewKey 为 Kotlin value class，JVM 方法名带混淆后缀）
         ViewRef<TextView> title = ui.getScope().text("title", new FrameLayout.LayoutParams(-1, -2));
         title.bind(Properties.INSTANCE.plainText()).submit("Updated");
     }
-    // Activity 销毁时自动托管释放；若需提前释放可调用 ui.close()（幂等）。
 }
 ```
 
-**Java 必须使用 `String` key 的挂载重载**：`ViewKey` 是 Kotlin value class，以它为参数的挂载方法在 JVM 上会生成带 `-` 的混淆名（如 `text-p42mYIk`），Java 源码无法拼写。`ParentScope` 提供的一组以 `String` 为 key 的 `@JvmOverloads` 重载只在内部包装 `ViewKey` 后委托原方法，具有与 `ViewKey` 版本一致的非空校验且不增加额外对象分配。Java 侧可省略末尾的 `configure` 回调；若传 lambda 需返回 `Unit.INSTANCE`。`integration/compile-fixtures/positive-java/JavaConsumer.java` 已纳入 `javac` 编译门禁以保证该路径长期可用。
+`String` key `@JvmOverloads` 重载只在内部包装 `ViewKey` 后委托原方法，与 `ViewKey("title")` 零额外分配等价且共享同一父容器命名域冲突校验；Java 侧可省略末尾 `configure`（若传 lambda 需返回 `Unit.INSTANCE`），并由 `integration/compile-fixtures/positive-java/JavaConsumer.java` 长期锁定 `javac` 编译门禁。
 
-直接使用 `UiScope` / `WindowSession` 组合时，必须按[生命周期与关闭](quickstart/03-lifecycle-and-close.md)顺序先关 binding，再关窗口会话。
+## 场景选型与快路径速览
 
-## 三条关键约定
+| 需求 | 推荐写法（快路径） | 避免的笨拙写法 |
+| --- | --- | --- |
+| 挂载常见原生控件 | `scope.text("id", params)` / `edit` / `button` / `image` / `linear` / `frame` | 再包一层 `mountText` / `mountButton` 工具函数 |
+| 高频展示属性更新 | 一次 `ref.bind(Properties.plainText()/textColor()/visibility())` + 多次 `binding.submit(v)` | 每帧手写 `scheduler.submitState(slot) { view.text = v }`（每次分配闭包） |
+| 后台线程刷新 UI | `session.submitStateAsync(slot, token::isCurrent) { ... }` | 循环 `Handler.post` 产生 N 次主线程派发 |
+| 因果保次交互 | `session.click`、`Properties.checked()`、`scheduler.submitBatch(op1, op2)` | 把点击/焦点放入可合并状态通道导致丢失次数 |
+| 复用 `WindowSession` 帧通道 | `AndroidUiBinding.open(window, root)` / `openFrameDriver(window, root)` `[main]` | 在已有窗口会话下另建孤立 `ChoreographerFrameDriver` |
+| 状态保存与表现恢复 | 业务模型自存 + `ViewRestoration` 恢复焦点/选区/滚动 | 指望 UI 快照恢复 `EditText` 文本 |
 
-1. **主线程独占**：`UiSession` 的构造、挂载、属性提交、释放和 `close()` 都必须在 Android 主线程调用，否则抛出 `IllegalStateException("UI operation requires the main thread")`（源码：`ui-core/.../UiSession.kt`）。后台可做纯模型计算或通过 `submitStateAsync` / `submitCommandAsync` 入队，不可在后台直接构造 View。
-2. **`session.close()` 必须调用**：未使用 `openMeguvizUi()` 时，必须在宿主销毁时调用 `session.close()` 释放绑定、监听和受管子树。后台线程可调用 `session.requestClose()`，通过返回的 `CloseRequest.completed` 观察 owner 清理是否完成。
-3. **状态保存/恢复交给 `ViewRestoration`**：它负责焦点、选择与滚动；业务模型（计数、草稿等）由应用自行保存，不要从 UI 快照恢复文本（源码：`ui-core/.../state/ViewRestoration.kt`）。
+> 完整 9 组反模式对照见 [迁移对照与排障](../.agents/skills/meguviz-ui/references/migration-patterns.md#2-常见笨拙旧写法反模式vs-推荐快路径对照) 与 [性能调优](performance/tuning.md)。
 
-## 推荐写法说明
+## 四条关键约定
 
-- `ParentScope` 已提供 `text`、`edit`、`button`、`image`、`linear`、`frame` 六个挂载方法（源码：`ui-widgets/.../Widgets.kt`），内部均走 `session.mount`，不建议再封装 `mountText` / `mountEdit` / `mountButton` 之类的重复入口。
-- `1.2.0` 中挂载方法的 key 可直接传字符串（如 `ui.scope.text("title", frameParams())`），它与 `ViewKey("title")` 共享同一父容器命名域冲突检查。
-- `ViewRef.bind(PropertySpec)`（源码：`ui-core/.../Identity.kt`）是 `session.bind(ref, property)` 的纯委托简写，与原写法享有完全相同的生命周期和所有权检查。
-- 常用属性优先复用 `Properties.plainText()`、`richText()`、`textColor()`、`visibility()` 与 `checked()`（源码：`ui-widgets/.../Properties.kt`），无需重复手写完整 `PropertySpec`。
+1. **主线程独占**：`UiSession` 的构造、挂载、属性提交、释放和 `close()` 都必须在 Android 主线程调用，否则抛出 `IllegalStateException("UI operation requires the main thread")`。后台只做纯模型计算，或通过 `submitStateAsync` / `submitCommandAsync` / `requestClose()` 安全通信。
+2. **`session.close()` 与逆序关闭**：未使用 `openMeguvizUi()` 时必须在宿主销毁时调用 `session.close()`；组合 `WindowSession` 时须先关 binding 再关窗口会话（详见 [03 · 生命周期与关闭](quickstart/03-lifecycle-and-close.md)）。
+3. **严禁 `WeakHashMap<View, Binding>`**：绑定、注册句柄间接强引用 `View`，作为 value 放入以 `View` 为 key 的 `WeakHashMap` 会造成永久泄漏环，应交给 `UiSession` / `onRelease` 管理。
+4. **状态恢复边界**：`ViewRestoration` 只管焦点、选区与滚动；文本与业务模型由应用先恢复（详见 [05 · 状态保存与恢复](quickstart/05-restoration.md)）。
+
+## 五步跑通
+
+1. [01 · 添加依赖](quickstart/01-add-dependency.md) —— `meguviz-bom:1.2.0`、双轨工具链与模块坐标选择。
+2. [02 · 显示第一屏](quickstart/02-first-screen.md) —— `openMeguvizUi()` 与显式 `UiSession` 挂载、绑定属性。
+3. [03 · 生命周期与关闭](quickstart/03-lifecycle-and-close.md) —— 主线程约束、`close()`、`detach` / `reattach` 与防泄漏红线。
+4. [04 · 状态与命令](quickstart/04-state-and-commands.md) —— `PropertyBinding` 零闭包快路径、`UiScheduler`、批次与异步提交。
+5. [05 · 状态保存与恢复](quickstart/05-restoration.md) —— `ViewRestoration` 与 `Bundle`。
 
 ## 常见报错速查
 
@@ -140,11 +111,11 @@ public final class MainActivity extends Activity {
 | `Session is not active` | 会话已 `close`、`detach` 或调度器 `FAULTED` / `CLOSED` | 检查生命周期与 `session.scheduler.state` |
 | `Duplicate key in parent: <key>` | 同一父容器下重复 `ViewKey` | 换 key 或先 `session.release(ref)` |
 | `Property already owned: <id>` | 同一 View 上重复绑定同一属性 id | 先 `binding.close()` 或换 id |
-| `Conflicting visual property owner` | 与 Lumen / 动画保留的属性冲突 | 用 `session.reserveProperties` 明确所有权 |
+| `Conflicting visual property owner` | 与 Lumen / Drawable 背景或动画保留槽冲突 | 明确归属；前景叠加改用 Drawable `bindRecipeForeground` |
 | `View reference released` | 引用已随节点/会话释放 | 不要跨释放持有 `ViewRef` |
 | `Binding closed` | 绑定已关闭仍提交 | 重新绑定 |
 
-完整异常目录见[异常消息目录](troubleshooting/error-catalog.md)与[核心合同](contracts.md)。
+完整异常目录见 [异常消息目录](troubleshooting/error-catalog.md) 与 [常见问题 FAQ](troubleshooting/faq.md)。
 
 ## 下一步
 

@@ -29,6 +29,7 @@ sealed interface StateValue {
     }
 }
 
+/** Versioned pure-data codec mapping application state [S] to and from [StateValue.Record]. */
 interface StateCodec<S> {
     val id: String
     val version: Int
@@ -37,16 +38,20 @@ interface StateCodec<S> {
     fun decode(version: Int, data: StateValue.Record): S
 }
 
+/** Version-tagged immutable [StateValue.Record] envelope produced by [StateCodec.snapshot]. */
 data class EncodedState(val codecId: String, val version: Int, val data: StateValue.Record) {
     init { require(codecId.isNotBlank()); require(version > 0) }
+    /** Decodes this payload with [codec]; rejects mismatched codec IDs. */
     fun <S> decode(codec: StateCodec<S>): S {
         require(codec.id == codecId) { "Wrong state codec: this state was encoded by codec '$codecId' but decode() was given codec '${codec.id}'. Decode it with the codec whose id matches." }
         return codec.decode(version, data)
     }
 }
 
+/** Encodes [state] into a versioned [EncodedState] envelope tagged with [StateCodec.id] and [StateCodec.version]. */
 fun <S> StateCodec<S>.snapshot(state: S): EncodedState = EncodedState(id, version, encode(state))
 
+/** Stable restoration key pairing a unique [path] with component id and positive [schema]. */
 data class NodeIdentity(val path: String, val component: String, val schema: Int) {
     init { require(path.isNotBlank()); require(component.isNotBlank()); require(schema > 0) }
 }

@@ -31,7 +31,7 @@ import java.util.WeakHashMap
  * ```kotlin
  * val ui = openMeguvizUi()
  * setContentView(ui.root)
- * val title = ui.scope.text(ViewKey("title"), frameParams()) { text = "Ready" }
+ * val title = ui.scope.text("title", frameParams()) { text = "Ready" }
  * title.bind(Properties.plainText()).submit("Updated")
  * ```
  */
@@ -60,7 +60,9 @@ class UiScope(
  * a strong value would keep a destroyed Activity reachable for as long as the map lives. Only the
  * main thread touches this map, matching [UiSession]'s owner-thread contract.
  */
-private val opened = WeakHashMap<Activity, WeakReference<UiScope>>()
+private object OpenedScopes {
+    val map = WeakHashMap<Activity, WeakReference<UiScope>>()
+}
 
 @SuppressLint("UseRequiresApi")
 @TargetApi(Build.VERSION_CODES.Q)
@@ -105,9 +107,15 @@ private class ActivityDestroyHook(
     fun unregister() {
         if (unregistered) return
         unregistered = true
+        val activity = activityRef.get()
+        if (activity != null) {
+            val expected = scopeRef.get()
+            if (expected != null && OpenedScopes.map[activity]?.get() === expected) {
+                OpenedScopes.map.remove(activity)
+            }
+        }
         if (registeredOnActivity) {
             registeredOnActivity = false
-            val activity = activityRef.get()
             if (activity != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 ActivityCallbacksApi29.unregister(activity, this)
             }
@@ -153,13 +161,12 @@ private class ActivityDestroyHook(
  * [UiScope.scope]. For a `WindowSession`-backed session use the Android bridge's
  * `AndroidUiBinding.open(window, root)` instead.
  */
-// No @JvmOverloads: there are no default parameters, so it generated no overloads and only
-// misled readers into expecting a Java-visible variant. The single JVM signature is
-// UiScopeKt.openMeguvizUi(Activity), which Java callers use directly.
 fun Activity.openMeguvizUi(): UiScope {
+    // No @JvmOverloads: there are no default parameters, so the single JVM signature is
+    // UiScopeKt.openMeguvizUi(Activity), which Java callers use directly.
     check(Looper.myLooper() === Looper.getMainLooper()) { "openMeguvizUi must be called on the main thread" }
     check(!isDestroyed) { "${javaClass.name} is destroyed" }
-    opened[this]?.get()?.let { existing ->
+    OpenedScopes.map[this]?.get()?.let { existing ->
         if (!existing.isClosed) return existing
         // The caller closed it; fall through and open a fresh one rather than handing back a corpse.
     }
@@ -173,6 +180,6 @@ fun Activity.openMeguvizUi(): UiScope {
         try { scope.close() } catch (cleanup: Throwable) { if (cleanup !== failure) failure.addSuppressed(cleanup) }
         throw failure
     }
-    opened[this] = WeakReference(scope)
+    OpenedScopes.map[this] = WeakReference(scope)
     return scope
 }

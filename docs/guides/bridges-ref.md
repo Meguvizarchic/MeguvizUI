@@ -75,7 +75,7 @@ fun <V : View> bindView(ref: ViewRef<V>, resources: Boolean = false): RefViewLea
 1. `CodeScope` 的 `state`、`identity` 与 `codeEpoch` 未发生变化；
 2. UI `ViewRef` 的 binding / attach / resource token 仍有效（`resources = true` 时一并检查资源域）。
 
-`bindView` 通过 `ui.onRelease(ref, lease::close)` 绑定节点释放生命周期。`RefMethodHandle.operation` 将方法调用包装为 `ScheduledOperation`，放入所属 `UiSession` 的命令队列或有序批次（按 FIFO 保次执行，不作状态合并）。
+`bindView` 通过 `ui.onRelease(ref)` 绑定节点释放生命周期（`UiSession` 驱动的子树释放会抑制逐租约重复扫描，仅在整批清理后统一 `discardInvalid()` 一次；显式 `lease.close()` 仍立即清理）。`RefMethodHandle.operation` 将方法调用包装为 `ScheduledOperation`，无参调用复用静态空数组，放入所属 `UiSession` 的命令队列或有序批次（按 FIFO 保次执行，不作状态合并）。关闭与回滚路径统一合并异常并优先提升致命 `Error`（防自抑制）。
 
 ## 典型流程
 

@@ -26,15 +26,15 @@ session.scheduler.submitBatch(
 
 示例中的 `Properties` 来自 `io.github.jichuo1.meguviz.ui.widgets`，`ScheduledOperation` 来自 `io.github.jichuo1.meguviz.ui.scheduler`。`ViewRef.bind(property)` 是 `session.bind(ref, property)` 的纯委托成员，Java 与 Kotlin 均可直接调用，属性冲突、关闭或失效引用仍由同一入口拒绝；`1.0.0` 旧用户可继续使用 `session.bind(...)` 与 `submitBatch(List<ScheduledOperation>)`（该 `List` 重载在 `1.2.0` 完整保留）。两种 `submitBatch` 入口都会复制输入、整批入队或整批拒绝，并在每项执行前复核有效性。务必检查返回的 `SubmitResult`，不可忽略容量、暂停或关闭引起的拒绝。
 
-状态组在帧开始建立索引并按组公平轮转，取项不再逐次扫描全部状态；命令按数组游标消费，已执行或失效项立即清空引用。所有快路径均不绕过 validity 检查、错误报告、容量限制、生命周期校验或时间预算。
+在当前 `main` 实现中，状态队列采用紧凑插入序平坦列式表（`StateTable`，按需惰性分配冷数组并配 1 槽 MRU 加速同槽合并），`PropertyBinding.submit` 对 `coalescible = true` 属性自动走内部 `submitStateWithValue` 零闭包快路径；帧内分组轮转采用原语 `IntArray` 环，命令队列采用强类型 `CommandQueue`（惰性批数组），已执行或失效项立即清空引用。所有快路径均不绕过 validity 检查、错误报告、容量限制、生命周期校验或时间预算。
 
 ## 生命周期与调度
 
-View 与会话操作在主线程执行（跨线程后台投递见 `submitStateAsync` / `submitCommandAsync`，后台关闭入口为 `requestClose()`）。`detach` 使旧 attach token 失效并清理待更新引用；`rebind` 先失效旧绑定再清理槽位。`close` 禁止新提交、关闭调度器并释放绑定、监听与受管子树；即使某项清理抛出异常，其余资源仍继续释放。`requestClose()` 区分后台请求受理与 owner 实际清理完成。
+View 与会话操作在主线程执行（跨线程后台投递见 `submitStateAsync` / `submitCommandAsync`，后台关闭入口为 `requestClose()`）。`detach` 使旧 attach token 失效并清理待更新引用；`reattach` 恢复 `PAUSED`（在 `main` 中也允许 `DETACHED` 下已显式 `recover()` 为 `ACTIVE` 的调度器重挂）；`rebind` 先失效旧绑定再清理槽位（不抹除清理回调内重入绑定的新属性）。`close` 禁止新提交、关闭调度器并经重入安全双向链表（`CleanupChain`）释放绑定、监听与受管子树；即使某项清理抛出异常，其余资源仍继续释放并合并上报（致命 `Error` 优先提升）。`requestClose()` 区分后台请求受理与 owner 实际清理完成。
 
-借用的 View 保持调用方所有权。单 listener 槽（如 `session.click` 占用的 `"event:click"`）需明确授权；清理闭包应捕获所需原生 View，避免在引用释放后重新解析。资源、主题、attach、binding 分别管理代际，安装外部资源权威时必须由上游权威触发失效。
+借用的 View 保持调用方所有权。单 listener 槽（如 `session.click` 占用的 `"event:click"`）需明确授权；清理闭包应捕获所需原生 View，避免在引用释放后重新解析；**严禁将绑定/注册句柄作为 value 存入 `WeakHashMap<View, ...>`**，以免反向强引用形成永久泄漏环。资源、主题、attach、binding 分别管理代际，安装外部资源权威时必须由上游权威触发失效。
 
-普通会话只有一个帧驱动；Android 桥将 UI 更新并入上游同一帧通道。Lumen 桥保留 `"background"` 等视觉属性槽，避免两个系统争写背景或动效状态。
+普通会话只有一个帧驱动；Android 桥将 UI 更新并入上游同一帧通道并复用其主线程派发器。Lumen 桥保留 `"background"` 属性槽（与 Drawable 的 `UiSession.bindRecipeBackground` 共享互斥表，与 `UiSession.bindRecipeForeground` 共存），避免两个系统争写背景或动效状态。
 
 ## 恢复与扩展
 

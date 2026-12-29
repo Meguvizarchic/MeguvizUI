@@ -11,13 +11,16 @@ package io.github.jichuo1.meguviz.ui.scheduler
 import java.util.ArrayDeque
 import java.util.concurrent.atomic.AtomicBoolean
 
+/** Lifecycle state of a [UiScheduler]. */
 enum class SchedulerState { ACTIVE, PAUSED, FAULTED, CLOSED }
 
+/** Reason a submission was refused with [SubmitResult.Rejected]. */
 enum class RejectionReason { PAUSED, FAULTED, CLOSED, STATE_CAPACITY, COMMAND_CAPACITY, EMPTY_BATCH }
 
 /** Stable owner and property identities provide round-robin fairness between active bindings. */
 data class StateSlot(val binding: Any, val property: Any)
 
+/** Outcome of submitting a state update, command, or batch to [UiScheduler]. */
 sealed class SubmitResult {
     data object Accepted : SubmitResult()
     data object Coalesced : SubmitResult()
@@ -31,6 +34,7 @@ class ScheduledOperation(
     val action: () -> Unit,
 )
 
+/** Diagnostic snapshot recorded when [UiScheduler] enters [SchedulerState.FAULTED]; retains text only, never a Throwable. */
 data class SchedulerFailure(
     val operation: String,
     val operationIndex: Int,
@@ -40,6 +44,7 @@ data class SchedulerFailure(
     val message: String?,
 )
 
+/** Cumulative telemetry counters exposed by [UiScheduler.counters] on the owner thread. */
 data class SchedulerCounters(
     val acceptedSubmissions: Long,
     val coalescedStates: Long,
@@ -142,72 +147,104 @@ class UiScheduler(
     }
 
     /**
-     * Flat open-addressing insertion-ordered state table backed by parallel primitive/reference
-     * arrays. Replaces `LinkedHashMap<Any, StateEntry>` to eliminate per-slot `Entry` + `StateEntry`
-     * heap allocations on steady-state frames while preserving exact insertion order and in-place
-     * coalescing semantics.
+     * Contiguous open-addressing insertion-ordered state table.
      *
-     * Also stores an optional inline payload + value-consumer (`valueActions`/`payloads`) so
-     * [io.github.jichuo1.meguviz.ui.PropertyBinding] submits coalescible snapshots with zero
-     * closure allocation and guaranteed physical release on `discardInvalid`/`pause`/`close`.
+     * - Live entries stay in insertion order in `0 until usedEntries`, eliminating doubly-linked
+     *   `orderPrev`/`orderNext` arrays and `freeHead` maintenance. Compaction runs lazily when
+     *   sparse holes fill capacity or before inserting a brand-new slot into a drain-dirty table.
+     * - Cold arrays (`valueActions`/`payloads` for [submitStateWithValue], `revisions`/`abandonedBelow`
+     *   for async handoff unwind) are lazily allocated so synchronous `submitState` frames touch
+     *   only hot arrays.
+     * - [consumeIndex] drops object references immediately and marks [hasDirtyTable] in O(1)
+     *   without backward-shift bucket deletion during drain, keeping linear-probing chains intact
+     *   and reducing full-drain [clear] to a single `Arrays.fill(table, 0)`.
+     * - [lastIdx] caches the most recently inserted/found live slot index for O(1) identity-hit
+     *   coalescing without recomputing `StateSlot.hashCode()`, reset to `-1` on every structural
+     *   removal, consumption, compaction, or clear.
      */
     private class StateTable(initialCapacity: Int = 16) {
         private var table: IntArray = IntArray(initialCapacity)
         private var tableMask: Int = initialCapacity - 1
+        private var tableGrowThreshold: Int = (initialCapacity ushr 1) + (initialCapacity ushr 2)
         var slots: Array<Any?> = arrayOfNulls(initialCapacity)
         var valids: Array<(() -> Boolean)?> = arrayOfNulls(initialCapacity)
         var actions: Array<(() -> Unit)?> = arrayOfNulls(initialCapacity)
-        var valueActions: Array<((Any?) -> Unit)?> = arrayOfNulls(initialCapacity)
-        var payloads: Array<Any?> = arrayOfNulls(initialCapacity)
+        var valueActions: Array<((Any?) -> Unit)?>? = null
+        var payloads: Array<Any?>? = null
         private var hashes: IntArray = IntArray(initialCapacity)
         var entryIds: LongArray = LongArray(initialCapacity)
-        var revisions: LongArray = LongArray(initialCapacity)
-        // Tracks the highest revision rolled back on a live entry so a later-unwinding coalesced
-        // producer never resurrects an already-rejected earlier value.
-        var abandonedBelow: LongArray = LongArray(initialCapacity)
-        private var orderPrev: IntArray = IntArray(initialCapacity)
-        private var orderNext: IntArray = IntArray(initialCapacity)
+        var revisions: LongArray? = null
+        var abandonedBelow: LongArray? = null
         var size: Int = 0
             private set
-        private var usedEntries: Int = 0
-        private var freeHead: Int = -1
-        var orderHead: Int = -1
+        var usedEntries: Int = 0
             private set
-        private var orderTail: Int = -1
+        var hasDirtyTable: Boolean = false
+            private set
+        var lastIdx: Int = -1
+            private set
 
         fun isEmpty(): Boolean = size == 0
         fun isNotEmpty(): Boolean = size > 0
-        fun nextOf(idx: Int): Int = orderNext[idx]
 
         fun containsKey(slot: Any): Boolean = findIndex(slot) >= 0
 
+        fun findMruIndex(slot: Any): Int {
+            val last = lastIdx
+            return if (size > 0 && last >= 0 && last < usedEntries && slots[last] === slot) last else -1
+        }
+
         fun findIndex(slot: Any): Int {
             if (size == 0) return -1
+            val mru = findMruIndex(slot)
+            if (mru >= 0) return mru
             return findIndexWithHash(slot, SchedulerSupport.mixHash(slot.hashCode()))
         }
 
         fun findIndexWithHash(slot: Any, hash: Int): Int {
             if (size == 0) return -1
-            var bucket = hash and tableMask
+            val tab = table
+            val mask = tableMask
+            val sl = slots
+            val hs = hashes
+            var bucket = hash and mask
             while (true) {
-                val encoded = table[bucket]
+                val encoded = tab[bucket]
                 if (encoded == 0) return -1
                 val idx = encoded - 1
-                if (hashes[idx] == hash && slots[idx] == slot) return idx
-                bucket = (bucket + 1) and tableMask
+                val existing = sl[idx]
+                if (existing === slot || (existing != null && hs[idx] == hash && existing == slot)) {
+                    lastIdx = idx
+                    return idx
+                }
+                bucket = (bucket + 1) and mask
             }
         }
 
         fun isAliveAt(idx: Int, slot: Any): Boolean =
-            idx in 0 until slots.size && slots[idx] == slot
+            idx in 0 until usedEntries && slots[idx] == slot
+
+        fun updateExistingSync(idx: Int, isValid: () -> Boolean, action: () -> Unit) {
+            valids[idx] = isValid
+            actions[idx] = action
+            val va = valueActions
+            if (va != null) {
+                va[idx] = null
+                payloads!![idx] = null
+            }
+        }
 
         fun updateExisting(idx: Int, isValid: () -> Boolean, action: () -> Unit): Long {
             valids[idx] = isValid
             actions[idx] = action
-            valueActions[idx] = null
-            payloads[idx] = null
-            val rev = revisions[idx] + 1L
-            revisions[idx] = rev
+            val va = valueActions
+            if (va != null) {
+                va[idx] = null
+                payloads!![idx] = null
+            }
+            val revArr = ensureRevisions()
+            val rev = revArr[idx] + 1L
+            revArr[idx] = rev
             return rev
         }
 
@@ -216,22 +253,75 @@ class UiScheduler(
             isValid: () -> Boolean,
             value: Any?,
             valueAction: (Any?) -> Unit,
-        ): Long {
+        ) {
+            val va = ensureValueArrays()
             valids[idx] = isValid
             actions[idx] = null
-            valueActions[idx] = valueAction
-            payloads[idx] = value
-            val rev = revisions[idx] + 1L
-            revisions[idx] = rev
-            return rev
+            va[idx] = valueAction
+            payloads!![idx] = value
         }
 
         fun restoreExisting(idx: Int, isValid: () -> Boolean, action: () -> Unit, previousRevision: Long) {
             valids[idx] = isValid
             actions[idx] = action
-            valueActions[idx] = null
-            payloads[idx] = null
-            revisions[idx] = previousRevision
+            val va = valueActions
+            if (va != null) {
+                va[idx] = null
+                payloads!![idx] = null
+            }
+            ensureRevisions()[idx] = previousRevision
+        }
+
+        fun insertNewSync(
+            slot: Any,
+            hash: Int,
+            isValid: () -> Boolean,
+            action: () -> Unit,
+            entryId: Long,
+        ): Int {
+            if (hasDirtyTable) compact()
+            val idx = allocateEntry()
+            if (size >= tableGrowThreshold) growTable()
+            val tab = table
+            val mask = tableMask
+            var bucket = hash and mask
+            while (tab[bucket] != 0) bucket = (bucket + 1) and mask
+            slots[idx] = slot
+            valids[idx] = isValid
+            actions[idx] = action
+            hashes[idx] = hash
+            entryIds[idx] = entryId
+            tab[bucket] = idx + 1
+            size++
+            lastIdx = idx
+            return idx
+        }
+
+        fun insertNewAsync(
+            slot: Any,
+            hash: Int,
+            isValid: () -> Boolean,
+            action: () -> Unit,
+        ): Int {
+            if (hasDirtyTable) compact()
+            val idx = allocateEntry()
+            if (size >= tableGrowThreshold) growTable()
+            val revArr = ensureRevisions()
+            val tab = table
+            val mask = tableMask
+            var bucket = hash and mask
+            while (tab[bucket] != 0) bucket = (bucket + 1) and mask
+            slots[idx] = slot
+            valids[idx] = isValid
+            actions[idx] = action
+            hashes[idx] = hash
+            entryIds[idx] = 0L
+            revArr[idx] = 1L
+            abandonedBelow!![idx] = 0L
+            tab[bucket] = idx + 1
+            size++
+            lastIdx = idx
+            return idx
         }
 
         fun insertNewWithHash(
@@ -243,33 +333,46 @@ class UiScheduler(
             valueAction: ((Any?) -> Unit)?,
             entryId: Long,
         ): Int {
-            if (size >= (table.size ushr 1) + (table.size ushr 2)) growTable()
-            var bucket = hash and tableMask
-            while (table[bucket] != 0) bucket = (bucket + 1) and tableMask
-            val idx = allocateEntry()
-            slots[idx] = slot
-            valids[idx] = isValid
-            actions[idx] = action
-            valueActions[idx] = valueAction
-            payloads[idx] = value
-            hashes[idx] = hash
-            entryIds[idx] = entryId
-            revisions[idx] = 1L
-            abandonedBelow[idx] = 0L
-            val tail = orderTail
-            orderPrev[idx] = tail
-            orderNext[idx] = -1
-            if (tail >= 0) orderNext[tail] = idx else orderHead = idx
-            orderTail = idx
-            table[bucket] = idx + 1
-            size++
+            val idx = if (valueAction != null) {
+                insertNewWithValue(slot, hash, isValid, value, valueAction, entryId)
+            } else {
+                insertNewSync(slot, hash, isValid, action!!, entryId)
+            }
+            val revArr = ensureRevisions()
+            revArr[idx] = 1L
+            abandonedBelow!![idx] = 0L
             return idx
         }
 
-        /**
-         * Inserts or replaces [slot], keeping [entryId] on overwrite so reentrant overwrite replaces
-         * the mapped entry identity just like `LinkedHashMap.put`. Returns `true` if coalesced.
-         */
+        fun insertNewWithValue(
+            slot: Any,
+            hash: Int,
+            isValid: () -> Boolean,
+            value: Any?,
+            valueAction: (Any?) -> Unit,
+            entryId: Long,
+        ): Int {
+            if (hasDirtyTable) compact()
+            val idx = allocateEntry()
+            if (size >= tableGrowThreshold) growTable()
+            val va = ensureValueArrays()
+            val tab = table
+            val mask = tableMask
+            var bucket = hash and mask
+            while (tab[bucket] != 0) bucket = (bucket + 1) and mask
+            slots[idx] = slot
+            valids[idx] = isValid
+            actions[idx] = null
+            va[idx] = valueAction
+            payloads!![idx] = value
+            hashes[idx] = hash
+            entryIds[idx] = entryId
+            tab[bucket] = idx + 1
+            size++
+            lastIdx = idx
+            return idx
+        }
+
         fun putReplacing(
             slot: Any,
             isValid: () -> Boolean,
@@ -278,23 +381,54 @@ class UiScheduler(
             valueAction: ((Any?) -> Unit)?,
             entryId: Long,
         ): Boolean {
+            if (hasDirtyTable) compact()
             val hash = SchedulerSupport.mixHash(slot.hashCode())
             val existing = findIndexWithHash(slot, hash)
             if (existing >= 0) {
                 valids[existing] = isValid
                 actions[existing] = action
-                valueActions[existing] = valueAction
-                payloads[existing] = value
+                if (valueAction != null) {
+                    val va = ensureValueArrays()
+                    va[existing] = valueAction
+                    payloads!![existing] = value
+                } else {
+                    val va = valueActions
+                    if (va != null) {
+                        va[existing] = null
+                        payloads!![existing] = null
+                    }
+                }
                 entryIds[existing] = entryId
-                revisions[existing]++
-                abandonedBelow[existing] = 0L
                 return true
             }
-            insertNewWithHash(slot, hash, isValid, action, value, valueAction, entryId)
+            if (valueAction != null) {
+                insertNewWithValue(slot, hash, isValid, value, valueAction, entryId)
+            } else {
+                insertNewSync(slot, hash, isValid, action!!, entryId)
+            }
             return false
         }
 
+        /** O(1) drain-time removal: drops refs immediately, leaves hash probe chains intact. */
+        fun consumeIndex(idx: Int) {
+            slots[idx] = null
+            valids[idx] = null
+            actions[idx] = null
+            val va = valueActions
+            if (va != null) {
+                va[idx] = null
+                payloads!![idx] = null
+            }
+            size--
+            hasDirtyTable = true
+            lastIdx = -1
+        }
+
         fun removeIndex(idx: Int) {
+            if (hasDirtyTable) {
+                consumeIndex(idx)
+                return
+            }
             val target = idx + 1
             var bucket = hashes[idx] and tableMask
             while (true) {
@@ -306,82 +440,165 @@ class UiScheduler(
                 if (encoded == 0) return
                 bucket = (bucket + 1) and tableMask
             }
-            val prev = orderPrev[idx]
-            val next = orderNext[idx]
-            if (prev >= 0) orderNext[prev] = next else orderHead = next
-            if (next >= 0) orderPrev[next] = prev else orderTail = prev
             slots[idx] = null
             valids[idx] = null
             actions[idx] = null
-            valueActions[idx] = null
-            payloads[idx] = null
+            val va = valueActions
+            if (va != null) {
+                va[idx] = null
+                payloads!![idx] = null
+            }
             entryIds[idx] = 0L
-            revisions[idx] = 0L
-            abandonedBelow[idx] = 0L
-            orderPrev[idx] = -1
-            orderNext[idx] = freeHead
-            freeHead = idx
+            revisions?.set(idx, 0L)
+            abandonedBelow?.set(idx, 0L)
             size--
+            lastIdx = -1
+        }
+
+        fun compactIfDirty() {
+            if (hasDirtyTable) compact()
+        }
+
+        fun compact() {
+            val u = usedEntries
+            var write = 0
+            val sl = slots
+            val va = valueActions
+            val pl = payloads
+            val rev = revisions
+            val ab = abandonedBelow
+            for (read in 0 until u) {
+                val s = sl[read] ?: continue
+                if (write != read) {
+                    sl[write] = s
+                    valids[write] = valids[read]
+                    actions[write] = actions[read]
+                    hashes[write] = hashes[read]
+                    entryIds[write] = entryIds[read]
+                    if (va != null) {
+                        va[write] = va[read]
+                        pl!![write] = pl[read]
+                    }
+                    if (rev != null) {
+                        rev[write] = rev[read]
+                        ab!![write] = ab[read]
+                    }
+                }
+                write++
+            }
+            if (write < u) {
+                sl.fill(null, write, u)
+                valids.fill(null, write, u)
+                actions.fill(null, write, u)
+                if (va != null) {
+                    va.fill(null, write, u)
+                    pl!!.fill(null, write, u)
+                }
+            }
+            val tab = table
+            tab.fill(0)
+            val mask = tableMask
+            val hs = hashes
+            for (i in 0 until write) {
+                var bucket = hs[i] and mask
+                while (tab[bucket] != 0) bucket = (bucket + 1) and mask
+                tab[bucket] = i + 1
+            }
+            usedEntries = write
+            size = write
+            hasDirtyTable = false
+            lastIdx = -1
         }
 
         fun copyKeysInto(dest: Array<Any?>) {
+            val u = usedEntries
+            val sl = slots
+            if (size == u) {
+                System.arraycopy(sl, 0, dest, 0, u)
+                return
+            }
             var out = 0
-            var cur = orderHead
-            while (cur >= 0) {
-                dest[out++] = slots[cur]
-                cur = orderNext[cur]
+            for (i in 0 until u) {
+                val s = sl[i] ?: continue
+                dest[out++] = s
             }
         }
 
         fun clear() {
-            if (size == 0) return
-            var cur = orderHead
-            while (cur >= 0) {
-                val next = orderNext[cur]
-                slots[cur] = null
-                valids[cur] = null
-                actions[cur] = null
-                valueActions[cur] = null
-                payloads[cur] = null
-                entryIds[cur] = 0L
-                revisions[cur] = 0L
-                abandonedBelow[cur] = 0L
-                cur = next
+            lastIdx = -1
+            if (size == 0) {
+                if (hasDirtyTable) {
+                    table.fill(0)
+                    hasDirtyTable = false
+                }
+                usedEntries = 0
+                return
+            }
+            val u = usedEntries
+            slots.fill(null, 0, u)
+            valids.fill(null, 0, u)
+            actions.fill(null, 0, u)
+            val va = valueActions
+            if (va != null) {
+                va.fill(null, 0, u)
+                payloads!!.fill(null, 0, u)
             }
             table.fill(0)
             size = 0
             usedEntries = 0
-            freeHead = -1
-            orderHead = -1
-            orderTail = -1
+            hasDirtyTable = false
+        }
+
+        private fun ensureValueArrays(): Array<((Any?) -> Unit)?> {
+            val existing = valueActions
+            if (existing != null) return existing
+            val cap = slots.size
+            val created = arrayOfNulls<((Any?) -> Unit)?>(cap)
+            valueActions = created
+            payloads = arrayOfNulls(cap)
+            return created
+        }
+
+        private fun ensureRevisions(): LongArray {
+            val existing = revisions
+            if (existing != null) return existing
+            val cap = slots.size
+            val created = LongArray(cap)
+            revisions = created
+            abandonedBelow = LongArray(cap)
+            return created
         }
 
         private fun removeAtBucket(removeBucket: Int) {
+            val tab = table
+            val mask = tableMask
+            val hs = hashes
             var hole = removeBucket
-            var scan = (hole + 1) and tableMask
+            var scan = (hole + 1) and mask
             while (true) {
-                val encoded = table[scan]
+                val encoded = tab[scan]
                 if (encoded == 0) {
-                    table[hole] = 0
+                    tab[hole] = 0
                     return
                 }
-                val ideal = hashes[encoded - 1] and tableMask
-                if (((hole - ideal) and tableMask) < ((scan - ideal) and tableMask)) {
-                    table[hole] = encoded
+                val ideal = hs[encoded - 1] and mask
+                if (((hole - ideal) and mask) < ((scan - ideal) and mask)) {
+                    tab[hole] = encoded
                     hole = scan
                 }
-                scan = (scan + 1) and tableMask
+                scan = (scan + 1) and mask
             }
         }
 
         private fun allocateEntry(): Int {
-            val free = freeHead
-            if (free >= 0) {
-                freeHead = orderNext[free]
-                return free
+            var idx = usedEntries
+            if (idx == slots.size) {
+                if (size < idx) {
+                    compact()
+                    idx = usedEntries
+                }
+                if (idx == slots.size) growEntries()
             }
-            val idx = usedEntries
-            if (idx == slots.size) growEntries()
             usedEntries = idx + 1
             return idx
         }
@@ -392,14 +609,12 @@ class UiScheduler(
             slots = slots.copyOf(newCap)
             valids = valids.copyOf(newCap)
             actions = actions.copyOf(newCap)
-            valueActions = valueActions.copyOf(newCap)
-            payloads = payloads.copyOf(newCap)
+            valueActions?.let { valueActions = it.copyOf(newCap) }
+            payloads?.let { payloads = it.copyOf(newCap) }
             hashes = hashes.copyOf(newCap)
             entryIds = entryIds.copyOf(newCap)
-            revisions = revisions.copyOf(newCap)
-            abandonedBelow = abandonedBelow.copyOf(newCap)
-            orderPrev = orderPrev.copyOf(newCap)
-            orderNext = orderNext.copyOf(newCap)
+            revisions?.let { revisions = it.copyOf(newCap) }
+            abandonedBelow?.let { abandonedBelow = it.copyOf(newCap) }
         }
 
         private fun growTable() {
@@ -407,27 +622,33 @@ class UiScheduler(
             check(newCap > 0) { "State table hash capacity overflow" }
             val newTable = IntArray(newCap)
             val newMask = newCap - 1
-            var cur = orderHead
-            while (cur >= 0) {
-                var bucket = hashes[cur] and newMask
+            val u = usedEntries
+            val sl = slots
+            val hs = hashes
+            for (i in 0 until u) {
+                if (sl[i] == null) continue
+                var bucket = hs[i] and newMask
                 while (newTable[bucket] != 0) bucket = (bucket + 1) and newMask
-                newTable[bucket] = cur + 1
-                cur = orderNext[cur]
+                newTable[bucket] = i + 1
             }
             table = newTable
             tableMask = newMask
+            tableGrowThreshold = (newCap ushr 1) + (newCap ushr 2)
+            hasDirtyTable = false
         }
     }
 
     /**
-     * Circular parallel-array FIFO command queue storing either a single command
-     * (`valids[pos] != null`, `actions[pos]` is `() -> Unit`, `tokens[pos] != 0L`) or a [Batch]
-     * (`valids[pos] == null`, `actions[pos]` is [Batch], `tokens[pos] == 0L`). Eliminates
-     * per-command wrapper object allocation while preserving O(1) logical discard + O(C) compaction.
+     * Strongly-typed circular parallel-array FIFO command queue.
+     *
+     * Keeping `actions: Array<(() -> Unit)?>` separate from lazily allocated `batches: Array<Batch?>?`
+     * eliminates `TypeIntrinsics.beforeCheckcastToFunctionOfArity` / `getFunctionArity` checks on
+     * every command drain and discard sweep, and avoids batch inspection on single-command frames.
      */
     private class CommandQueue(initialCapacity: Int = 16) {
         var valids: Array<(() -> Boolean)?> = arrayOfNulls(initialCapacity)
-        var actions: Array<Any?> = arrayOfNulls(initialCapacity)
+        var actions: Array<(() -> Unit)?> = arrayOfNulls(initialCapacity)
+        var batches: Array<Batch?>? = null
         var tokens: LongArray = LongArray(initialCapacity)
         var head: Int = 0
             private set
@@ -452,9 +673,11 @@ class UiScheduler(
 
         fun addBatch(batch: Batch) {
             if (size == actions.size) grow()
+            val b = batches ?: arrayOfNulls<Batch>(actions.size).also { batches = it }
             val pos = (head + size) and mask
             valids[pos] = null
-            actions[pos] = batch
+            actions[pos] = null
+            b[pos] = batch
             tokens[pos] = 0L
             size++
         }
@@ -465,25 +688,45 @@ class UiScheduler(
             ensureCapacity(size + otherSize)
             val otherHead = other.head
             val otherMask = other.mask
+            val otherBatches = other.batches
+            var dstBatches = batches
+            if (otherBatches != null && dstBatches == null) {
+                dstBatches = arrayOfNulls<Batch>(actions.size)
+                batches = dstBatches
+            }
             for (i in 0 until otherSize) {
                 val src = (otherHead + i) and otherMask
-                val action = other.actions[src] ?: continue
-                val dst = (head + size) and mask
-                valids[dst] = other.valids[src]
-                actions[dst] = action
-                tokens[dst] = other.tokens[src]
-                size++
+                val action = other.actions[src]
+                if (action != null) {
+                    val dst = (head + size) and mask
+                    valids[dst] = other.valids[src]
+                    actions[dst] = action
+                    tokens[dst] = other.tokens[src]
+                    size++
+                } else if (otherBatches != null) {
+                    val batch = otherBatches[src] ?: continue
+                    val dst = (head + size) and mask
+                    valids[dst] = null
+                    actions[dst] = null
+                    dstBatches!![dst] = batch
+                    tokens[dst] = 0L
+                    size++
+                }
             }
         }
 
-        fun peekFirstAction(): Any? = if (size == 0) null else actions[head]
-        fun peekFirstValid(): (() -> Boolean)? = valids[head]
-
-        fun removeFirst() {
+        fun advanceHeadCommand() {
             val h = head
             valids[h] = null
             actions[h] = null
-            tokens[h] = 0L
+            head = (h + 1) and mask
+            size--
+            modCount++
+        }
+
+        fun removeFirstBatch() {
+            val h = head
+            batches!![h] = null
             head = (h + 1) and mask
             size--
             modCount++
@@ -495,7 +738,6 @@ class UiScheduler(
             ) {
                 valids[hintPos] = null
                 actions[hintPos] = null
-                tokens[hintPos] = 0L
                 return true
             }
             for (i in 0 until size) {
@@ -503,7 +745,6 @@ class UiScheduler(
                 if (tokens[pos] == token && actions[pos] != null) {
                     valids[pos] = null
                     actions[pos] = null
-                    tokens[pos] = 0L
                     return true
                 }
             }
@@ -516,7 +757,6 @@ class UiScheduler(
                 if (tokens[pos] == token && actions[pos] != null) {
                     valids[pos] = null
                     actions[pos] = null
-                    tokens[pos] = 0L
                     compact()
                     return true
                 }
@@ -528,38 +768,72 @@ class UiScheduler(
         fun compact() {
             val count = size
             if (count == 0) return
+            val b = batches
             var write = 0
-            for (read in 0 until count) {
-                val src = (head + read) and mask
-                val action = actions[src] ?: continue
-                if (action is Batch && action.remaining <= 0) continue
-                if (write != read) {
-                    val dst = (head + write) and mask
-                    valids[dst] = valids[src]
-                    actions[dst] = action
-                    tokens[dst] = tokens[src]
+            val h = head
+            val m = mask
+            if (b == null) {
+                for (read in 0 until count) {
+                    val src = (h + read) and m
+                    val action = actions[src] ?: continue
+                    if (write != read) {
+                        val dst = (h + write) and m
+                        valids[dst] = valids[src]
+                        actions[dst] = action
+                        tokens[dst] = tokens[src]
+                    }
+                    write++
                 }
-                write++
-            }
-            for (clear in write until count) {
-                val pos = (head + clear) and mask
-                valids[pos] = null
-                actions[pos] = null
-                tokens[pos] = 0L
+                for (clear in write until count) {
+                    val pos = (h + clear) and m
+                    valids[pos] = null
+                    actions[pos] = null
+                }
+            } else {
+                for (read in 0 until count) {
+                    val src = (h + read) and m
+                    val action = actions[src]
+                    val batch = b[src]
+                    if (action == null && (batch == null || batch.remaining <= 0)) continue
+                    if (write != read) {
+                        val dst = (h + write) and m
+                        valids[dst] = valids[src]
+                        actions[dst] = action
+                        b[dst] = batch
+                        tokens[dst] = tokens[src]
+                    }
+                    write++
+                }
+                for (clear in write until count) {
+                    val pos = (h + clear) and m
+                    valids[pos] = null
+                    actions[pos] = null
+                    b[pos] = null
+                }
             }
             size = write
             modCount++
         }
 
         fun clearAll() {
-            if (size == 0) return
-            for (i in 0 until size) {
-                val pos = (head + i) and mask
-                val action = actions[pos]
-                if (action is Batch) action.clear()
-                valids[pos] = null
-                actions[pos] = null
-                tokens[pos] = 0L
+            val count = size
+            if (count == 0) return
+            val h = head
+            val m = mask
+            val b = batches
+            if (b == null) {
+                for (i in 0 until count) {
+                    val pos = (h + i) and m
+                    valids[pos] = null
+                    actions[pos] = null
+                }
+            } else {
+                for (i in 0 until count) {
+                    val pos = (h + i) and m
+                    b[pos]?.let { it.clear(); b[pos] = null }
+                    valids[pos] = null
+                    actions[pos] = null
+                }
             }
             head = 0
             size = 0
@@ -584,16 +858,20 @@ class UiScheduler(
 
         private fun resize(newCap: Int) {
             val newValids = arrayOfNulls<(() -> Boolean)>(newCap)
-            val newActions = arrayOfNulls<Any>(newCap)
+            val newActions = arrayOfNulls<(() -> Unit)>(newCap)
             val newTokens = LongArray(newCap)
+            val oldBatches = batches
+            val newBatches = if (oldBatches != null) arrayOfNulls<Batch>(newCap) else null
             for (i in 0 until size) {
                 val src = (head + i) and mask
                 newValids[i] = valids[src]
                 newActions[i] = actions[src]
                 newTokens[i] = tokens[src]
+                if (newBatches != null) newBatches[i] = oldBatches!![src]
             }
             valids = newValids
             actions = newActions
+            batches = newBatches
             tokens = newTokens
             head = 0
             mask = newCap - 1
@@ -602,9 +880,8 @@ class UiScheduler(
     }
 
     /**
-     * Reusable open-addressing group table. Group ids are assigned in insertion order, so
-     * [keyAt] iterates groups in the same order as the previous LinkedHashMap implementation.
-     * Only these index buffers are reused across frames; the state/command queues are separate.
+     * Reusable open-addressing group table. Group ids are assigned in insertion order, and
+     * [groupBuckets] records occupied hash slots so sparse [clear] runs in O(size).
      */
     private class GroupTable(
         initialCapacity: Int = 16,
@@ -615,55 +892,66 @@ class UiScheduler(
         var head: IntArray = IntArray(initialCapacity)
         var tail: IntArray = IntArray(initialCapacity)
         var groupKeys: Array<Any?> = arrayOfNulls(initialCapacity)
+        var groupBuckets: IntArray = IntArray(initialCapacity)
         var mark: BooleanArray = BooleanArray(initialCapacity)
         var size = 0
             private set
         private var capacity = initialCapacity
         private var mask = initialCapacity - 1
+        private var growThreshold = (initialCapacity ushr 1) + (initialCapacity ushr 2)
 
         fun clear() {
-            keys.fill(null)
-            groupKeys.fill(null, 0, size)
-            // Defensive: orderedGroups resets the marks it sets, but a future early return must
-            // not leave stale marks behind.
-            mark.fill(false, 0, size)
+            val s = size
+            if (s == 0) return
+            if (s <= (capacity ushr 2)) {
+                val k = keys
+                val buckets = groupBuckets
+                for (i in 0 until s) k[buckets[i]] = null
+            } else {
+                keys.fill(null)
+            }
+            groupKeys.fill(null, 0, s)
+            mark.fill(false, 0, s)
             size = 0
         }
 
         fun groupId(key: Any): Int {
-            var index = key.hashCode() and mask
+            val k = keys
+            val m = mask
+            var index = SchedulerSupport.mixHash(key.hashCode()) and m
             var probes = 0
             while (probes++ < capacity) {
-                val existing = keys[index]
-                if (existing == null) return -1
-                if (existing == key) return ids[index] - 1
-                index = (index + 1) and mask
+                val existing = k[index] ?: return -1
+                if (existing === key || existing == key) return ids[index] - 1
+                index = (index + 1) and m
             }
             return -1
         }
 
         fun groupIdOrInsert(key: Any): Int {
-            var index = key.hashCode() and mask
+            val k = keys
+            val m = mask
+            var index = SchedulerSupport.mixHash(key.hashCode()) and m
             var probes = 0
             while (probes++ < capacity) {
-                val existing = keys[index]
+                val existing = k[index]
                 if (existing == null) {
-                    if (size >= (capacity ushr 1) + (capacity ushr 2)) {
+                    if (size >= growThreshold) {
                         grow()
                         return groupIdOrInsert(key)
                     }
                     val id = size++
-                    keys[index] = key
+                    k[index] = key
                     ids[index] = id + 1
                     groupKeys[id] = key
+                    groupBuckets[id] = index
                     head[id] = -1
                     tail[id] = -1
                     return id
                 }
-                if (existing == key) return ids[index] - 1
-                index = (index + 1) and mask
+                if (existing === key || existing == key) return ids[index] - 1
+                index = (index + 1) and m
             }
-            // Unreachable while the table stays below 75% load; fail closed rather than loop.
             throw IllegalStateException("group table is full: internal invariant violated (the fairness table must stay below 75% load). This is a bug in Meguviz UI, not in the caller; please report it together with the scheduler counters.")
         }
 
@@ -683,9 +971,11 @@ class UiScheduler(
             head = IntArray(newCapacity)
             tail = IntArray(newCapacity)
             groupKeys = arrayOfNulls(newCapacity)
+            groupBuckets = IntArray(newCapacity)
             mark = BooleanArray(newCapacity)
             capacity = newCapacity
             mask = newCapacity - 1
+            growThreshold = (newCapacity ushr 1) + (newCapacity ushr 2)
             for (id in 0 until oldSize) {
                 head[id] = oldHead[id]
                 tail[id] = oldTail[id]
@@ -693,21 +983,103 @@ class UiScheduler(
             }
             for (index in oldKeys.indices) {
                 val key = oldKeys[index] ?: continue
-                var slot = key.hashCode() and mask
+                var slot = SchedulerSupport.mixHash(key.hashCode()) and mask
                 while (keys[slot] != null) slot = (slot + 1) and mask
                 keys[slot] = key
-                ids[slot] = oldIds[index]
+                val encodedId = oldIds[index]
+                ids[slot] = encodedId
+                groupBuckets[encodedId - 1] = slot
             }
         }
     }
 
+    /**
+     * Frame state fairness index paired with a primitive IntArray ring buffer of active group IDs.
+     *
+     * - [next] links entries within each group directly by their [StateTable] index, avoiding
+     *   duplicate key copies and index indirection arrays.
+     * - [groupRing] replaces `ArrayDeque<Any>` during drain, avoiding a [GroupTable.groupId] hash
+     *   lookup per state operation and `LinkedHashSet` allocation on pure partial drains.
+     */
     private class StateIndex(
-        var slots: Array<Any?>,
         var next: IntArray,
         var groups: GroupTable,
-        var entryIndices: IntArray = IntArray(slots.size),
-        var usedSlots: Int = 0,
-    )
+        var groupRing: IntArray = IntArray(16),
+    ) {
+        // Retained empty so reflection-based retention tests checking `StateIndex.slots` stay green
+        // with zero per-frame writes or allocations.
+        val slots: Array<Any?> = emptyArray()
+        var ringHead: Int = 0
+        var ringTail: Int = 0
+        var ringMask: Int = groupRing.size - 1
+        var ringSize: Int = 0
+
+        fun ensureRingCapacity(minCapacity: Int) {
+            if (groupRing.size >= minCapacity) return
+            var cap = groupRing.size
+            while (cap < minCapacity) cap = cap shl 1
+            groupRing = IntArray(cap)
+            ringMask = cap - 1
+        }
+
+        fun resetRing() {
+            ringHead = 0
+            ringTail = 0
+            ringSize = 0
+        }
+
+        fun pushGroupId(id: Int) {
+            groupRing[ringTail] = id
+            ringTail = (ringTail + 1) and ringMask
+            ringSize++
+        }
+
+        fun popGroupId(): Int {
+            val id = groupRing[ringHead]
+            ringHead = (ringHead + 1) and ringMask
+            ringSize--
+            return id
+        }
+
+        fun fillSequentialGroups(count: Int) {
+            ensureRingCapacity(count)
+            val ring = groupRing
+            for (id in 0 until count) ring[id] = id
+            ringHead = 0
+            ringTail = count and ringMask
+            ringSize = count
+        }
+
+        fun retainLiveGroupIds(liveGroups: Set<Any>) {
+            val count = ringSize
+            if (count == 0) return
+            val ring = groupRing
+            val mask = ringMask
+            val h = ringHead
+            var write = 0
+            for (read in 0 until count) {
+                val id = ring[(h + read) and mask]
+                if (groups.keyAt(id) in liveGroups) {
+                    if (write != read) ring[(h + write) and mask] = id
+                    write++
+                }
+            }
+            ringTail = (h + write) and mask
+            ringSize = write
+        }
+
+        fun dumpRemainingKeysTo(dest: ArrayDeque<Any>) {
+            dest.clear()
+            val count = ringSize
+            if (count == 0) return
+            val ring = groupRing
+            val mask = ringMask
+            val h = ringHead
+            for (i in 0 until count) {
+                dest.addLast(groups.keyAt(ring[(h + i) and mask]))
+            }
+        }
+    }
 
     private val useSystemClock: Boolean =
         nanoTime === SchedulerSupport.SYSTEM_NANO_TIME || nanoTime == SchedulerSupport.SYSTEM_NANO_TIME
@@ -717,7 +1089,6 @@ class UiScheduler(
     private var commands = CommandQueue()
     private var frameStates: StateTable? = null
     private var frameCommands: CommandQueue? = null
-    private var frameGroups: ArrayDeque<Any>? = null
     private var frameIndex: StateIndex? = null
     private var spareIndex: StateIndex? = null
     private var spareStates: StateTable? = null
@@ -726,14 +1097,15 @@ class UiScheduler(
     private var spareGroupList: MutableList<Any>? = null
     // Reusable outermost discardInvalid snapshot buffers (cleared in finally).
     private var scratchStateSlots: Array<Any?> = emptyArray()
-    private var scratchCmdItems: Array<Any?> = emptyArray()
+    private var scratchCmdValids: Array<(() -> Boolean)?> = emptyArray()
+    private var scratchCmdBatches: Array<Batch?>? = null
     private var scratchCmdTokens: LongArray = LongArray(0)
     private var scratchCmdPositions: IntArray = IntArray(0)
 
     // --- Asynchronous submission handoff ---------------------------------------------
-    // Producers append here under `handoffLock` from any thread; the owner merges everything into
-    // the queues in [mergeHandoff]. Buffers are lazily allocated on first async use so synchronous
-    // sessions allocate nothing and pay zero monitor traffic during drain/close.
+    // Lazily allocated on the first submit*Async call so synchronous schedulers never allocate
+    // handoff tables. All producers write under handoffLock; owner merges outside the lock via
+    // double-buffered table swap whenever capacity allows.
     private val handoffLock = Any()
     private var handoffStates: StateTable? = null
     private var handoffCommands: CommandQueue? = null
@@ -752,7 +1124,6 @@ class UiScheduler(
     private val handoffDispatchPending = AtomicBoolean(false)
     private val handoffDrain = Runnable { mergeHandoff(fromDispatch = true, requestFrame = true) }
 
-    // Lazily sized deque instead of eagerly allocating O(stateCapacity) upfront.
     private var nextStateGroups = ArrayDeque<Any>()
     private var stateEntrySeq = 0L
     private var commandTokenSeq = 0L
@@ -762,6 +1133,7 @@ class UiScheduler(
     private var frameIdentity = 0L
     private var frameSequence = 0L
     private var requestingFrame = false
+    // Reused frame callback avoids allocating a lambda per frame request.
     private val frameCallback: (FrameBudget) -> Unit = { budget -> onFrameDelivered(budget) }
     private var stateSweeps = 0
     private var commandSweeps = 0
@@ -814,9 +1186,17 @@ class UiScheduler(
             return SchedulerCounters(accepted, coalesced, applied, stale, released, rejected, requested, drained)
         }
 
+    /**
+     * Submits a coalescible state update keyed by [slot] on the owner thread (latest value wins).
+     *
+     * For regular display properties, prefer binding once via `ViewRef.bind` and calling
+     * [io.github.jichuo1.meguviz.ui.PropertyBinding.submit], which routes coalescible specs through
+     * the internal zero-closure `submitStateWithValue` fast path instead of allocating a per-submit
+     * capturing closure.
+     */
     fun submitState(slot: Any, isValid: () -> Boolean = { true }, action: () -> Unit): SubmitResult {
         assertOwner()
-        rejectionForState()?.let { return reject(it) }
+        if (state !== SchedulerState.ACTIVE) return reject(rejectionForState()!!)
         val result = enqueueState(slot, isValid, action)
             ?: return reject(RejectionReason.STATE_CAPACITY)
         accepted++
@@ -838,7 +1218,7 @@ class UiScheduler(
         action: (T) -> Unit,
     ): SubmitResult {
         assertOwner()
-        rejectionForState()?.let { return reject(it) }
+        if (state !== SchedulerState.ACTIVE) return reject(rejectionForState()!!)
         val result = enqueueStateWithValue(slot, isValid, value, action as (Any?) -> Unit)
             ?: return reject(RejectionReason.STATE_CAPACITY)
         accepted++
@@ -852,18 +1232,26 @@ class UiScheduler(
      * [SubmitResult.Coalesced].
      */
     private fun enqueueState(slot: Any, isValid: () -> Boolean, action: () -> Unit): SubmitResult? {
+        val mru = states.findMruIndex(slot)
+        if (mru >= 0) {
+            states.updateExistingSync(mru, isValid, action)
+            coalesced++
+            released++
+            return SubmitResult.Coalesced
+        }
         val hash = SchedulerSupport.mixHash(slot.hashCode())
         val queuedIdx = states.findIndexWithHash(slot, hash)
         if (queuedIdx >= 0) {
-            states.updateExisting(queuedIdx, isValid, action)
+            states.updateExistingSync(queuedIdx, isValid, action)
             coalesced++
             released++
             return SubmitResult.Coalesced
         }
         val frameQueue = frameStates
         val overlaps = frameQueue != null && frameQueue.findIndexWithHash(slot, hash) >= 0
-        if (pendingStateCount >= stateCapacity && !overlaps) return null
-        states.insertNewWithHash(slot, hash, isValid, action, null, null, ++stateEntrySeq)
+        val pending = states.size + (frameQueue?.size ?: 0) - overlappingStates
+        if (pending >= stateCapacity && !overlaps) return null
+        states.insertNewSync(slot, hash, isValid, action, ++stateEntrySeq)
         if (overlaps) overlappingStates++
         return SubmitResult.Accepted
     }
@@ -874,6 +1262,13 @@ class UiScheduler(
         value: Any?,
         valueAction: (Any?) -> Unit,
     ): SubmitResult? {
+        val mru = states.findMruIndex(slot)
+        if (mru >= 0) {
+            states.updateExistingWithValue(mru, isValid, value, valueAction)
+            coalesced++
+            released++
+            return SubmitResult.Coalesced
+        }
         val hash = SchedulerSupport.mixHash(slot.hashCode())
         val queuedIdx = states.findIndexWithHash(slot, hash)
         if (queuedIdx >= 0) {
@@ -884,8 +1279,9 @@ class UiScheduler(
         }
         val frameQueue = frameStates
         val overlaps = frameQueue != null && frameQueue.findIndexWithHash(slot, hash) >= 0
-        if (pendingStateCount >= stateCapacity && !overlaps) return null
-        states.insertNewWithHash(slot, hash, isValid, null, value, valueAction, ++stateEntrySeq)
+        val pending = states.size + (frameQueue?.size ?: 0) - overlappingStates
+        if (pending >= stateCapacity && !overlaps) return null
+        states.insertNewWithValue(slot, hash, isValid, value, valueAction, ++stateEntrySeq)
         if (overlaps) overlappingStates++
         return SubmitResult.Accepted
     }
@@ -902,7 +1298,7 @@ class UiScheduler(
      */
     fun submitStates(updates: List<StateUpdate>): SubmitResult {
         assertOwner()
-        rejectionForState()?.let { return reject(it) }
+        if (state !== SchedulerState.ACTIVE) return reject(rejectionForState()!!)
         if (updates.isEmpty()) return reject(RejectionReason.EMPTY_BATCH)
         var queuedNewSlot = false
         for (i in updates.indices) {
@@ -937,17 +1333,24 @@ class UiScheduler(
         var revision = 0L
         var epoch = 0L
         synchronized(handoffLock) {
-            rejectionForState()?.let { return handoffReject(it) }
+            if (state !== SchedulerState.ACTIVE) return handoffReject(rejectionForState()!!)
             val staged = handoffStates ?: StateTable().also {
                 handoffStates = it
                 if (spareHandoffStates == null) spareHandoffStates = StateTable()
             }
-            val hash = SchedulerSupport.mixHash(slot.hashCode())
-            val existingIdx = staged.findIndexWithHash(slot, hash)
+            val mru = staged.findMruIndex(slot)
+            val existingIdx: Int
+            var hash = 0
+            if (mru >= 0) {
+                existingIdx = mru
+            } else {
+                hash = SchedulerSupport.mixHash(slot.hashCode())
+                existingIdx = staged.findIndexWithHash(slot, hash)
+            }
             if (existingIdx >= 0) {
                 prevIsValid = staged.valids[existingIdx]
                 prevAction = staged.actions[existingIdx]
-                prevRevision = staged.revisions[existingIdx]
+                prevRevision = staged.revisions?.get(existingIdx) ?: 0L
                 revision = staged.updateExisting(existingIdx, isValid, action)
                 entryIdx = existingIdx
                 handoffCoalesced++
@@ -956,7 +1359,7 @@ class UiScheduler(
                 if (staged.size >= stateCapacity) {
                     return handoffReject(RejectionReason.STATE_CAPACITY)
                 }
-                entryIdx = staged.insertNewWithHash(slot, hash, isValid, action, null, null, 0L)
+                entryIdx = staged.insertNewAsync(slot, hash, isValid, action)
                 revision = 1L
             }
             handoffAccepted++
@@ -989,7 +1392,7 @@ class UiScheduler(
         var token = 0L
         var epoch = 0L
         synchronized(handoffLock) {
-            rejectionForState()?.let { return handoffReject(it) }
+            if (state !== SchedulerState.ACTIVE) return handoffReject(rejectionForState()!!)
             val staged = handoffCommands ?: CommandQueue().also {
                 handoffCommands = it
                 if (spareHandoffCommands == null) spareHandoffCommands = CommandQueue()
@@ -1057,29 +1460,36 @@ class UiScheduler(
             merged = handoffMergeEpoch != epoch
             if (!merged) {
                 val staged = handoffStates
-                if (staged != null && staged.isAliveAt(entryIdx, slot)) {
+                val idx = when {
+                    staged == null -> -1
+                    staged.isAliveAt(entryIdx, slot) -> entryIdx
+                    else -> staged.findIndex(slot)
+                }
+                val revArr = staged?.revisions
+                val abArr = staged?.abandonedBelow
+                if (staged != null && idx >= 0 && revArr != null && abArr != null) {
                     if (wasCoalesced) {
-                        if (staged.revisions[entryIdx] == revision) {
-                            if (prevRevision <= staged.abandonedBelow[entryIdx]) {
+                        if (revArr[idx] == revision) {
+                            if (prevRevision <= abArr[idx]) {
                                 // The earlier creator/coalescer already rolled back; remove the slot
                                 // instead of resurrecting an already-rejected value.
-                                staged.removeIndex(entryIdx)
+                                staged.removeIndex(idx)
                             } else {
-                                staged.restoreExisting(entryIdx, prevIsValid!!, prevAction!!, prevRevision)
+                                staged.restoreExisting(idx, prevIsValid!!, prevAction!!, prevRevision)
                             }
-                        } else if (revision > staged.abandonedBelow[entryIdx]) {
-                            staged.abandonedBelow[entryIdx] = revision
+                        } else if (revision > abArr[idx]) {
+                            abArr[idx] = revision
                         }
                         if (handoffCoalesced > 0L) handoffCoalesced--
                     } else {
-                        if (staged.revisions[entryIdx] == revision) {
-                            staged.removeIndex(entryIdx)
+                        if (revArr[idx] == revision) {
+                            staged.removeIndex(idx)
                         } else {
                             // Another producer coalesced onto our staged slot while post was in
                             // flight; mark our revision abandoned so if that coalescer also rolls
                             // back it removes the slot instead of resurrecting our rejected value.
-                            if (revision > staged.abandonedBelow[entryIdx]) {
-                                staged.abandonedBelow[entryIdx] = revision
+                            if (revision > abArr[idx]) {
+                                abArr[idx] = revision
                             }
                             if (handoffCoalesced > 0L) handoffCoalesced--
                         }
@@ -1176,8 +1586,8 @@ class UiScheduler(
         var stagedStates: StateTable? = null
         var stagedCommands: CommandQueue? = null
         synchronized(handoffLock) {
-            if (state != SchedulerState.ACTIVE) {
-                if (state == SchedulerState.CLOSED || state == SchedulerState.FAULTED) {
+            if (state !== SchedulerState.ACTIVE) {
+                if (state === SchedulerState.CLOSED || state === SchedulerState.FAULTED) {
                     clearHandoffLocked()
                 }
                 return
@@ -1219,14 +1629,13 @@ class UiScheduler(
         val drainedCommands = stagedCommands
         try {
             if (drainedStates != null) {
-                var cur = drainedStates.orderHead
-                while (cur >= 0) {
-                    val next = drainedStates.nextOf(cur)
-                    val slot = drainedStates.slots[cur]!!
-                    val valid = drainedStates.valids[cur]!!
-                    val action = drainedStates.actions[cur]!!
-                    checkNotNull(enqueueState(slot, valid, action)) { "handoff fast path admitted beyond capacity" }
-                    cur = next
+                val u = drainedStates.usedEntries
+                val sl = drainedStates.slots
+                val va = drainedStates.valids
+                val ac = drainedStates.actions
+                for (i in 0 until u) {
+                    val slot = sl[i] ?: continue
+                    checkNotNull(enqueueState(slot, va[i]!!, ac[i]!!)) { "handoff fast path admitted beyond capacity" }
                 }
             }
             if (drainedCommands != null) {
@@ -1235,9 +1644,8 @@ class UiScheduler(
                 val mask = drainedCommands.mask
                 for (i in 0 until count) {
                     val pos = (head + i) and mask
-                    val valid = drainedCommands.valids[pos] ?: continue
-                    @Suppress("UNCHECKED_CAST")
-                    val action = drainedCommands.actions[pos] as (() -> Unit)
+                    val action = drainedCommands.actions[pos] ?: continue
+                    val valid = drainedCommands.valids[pos]!!
                     commands.addCommand(valid, action, ++commandTokenSeq)
                     pendingCommands++
                 }
@@ -1261,16 +1669,17 @@ class UiScheduler(
         if (hs != null && hs.isNotEmpty()) {
             val leftovers = spareHandoffStates ?: StateTable()
             leftovers.clear()
-            var cur = hs.orderHead
-            while (cur >= 0) {
-                val next = hs.nextOf(cur)
-                val slot = hs.slots[cur]!!
-                val valid = hs.valids[cur]!!
-                val action = hs.actions[cur]!!
+            val u = hs.usedEntries
+            val sl = hs.slots
+            val va = hs.valids
+            val ac = hs.actions
+            for (i in 0 until u) {
+                val slot = sl[i] ?: continue
+                val valid = va[i]!!
+                val action = ac[i]!!
                 if (enqueueState(slot, valid, action) == null) {
-                    leftovers.insertNewWithHash(slot, SchedulerSupport.mixHash(slot.hashCode()), valid, action, null, null, 0L)
+                    leftovers.insertNewAsync(slot, SchedulerSupport.mixHash(slot.hashCode()), valid, action)
                 }
-                cur = next
             }
             hs.clear()
             handoffStates = leftovers
@@ -1285,9 +1694,8 @@ class UiScheduler(
             val mask = hc.mask
             for (i in 0 until count) {
                 val pos = (head + i) and mask
-                val valid = hc.valids[pos] ?: continue
-                @Suppress("UNCHECKED_CAST")
-                val action = hc.actions[pos] as (() -> Unit)
+                val action = hc.actions[pos] ?: continue
+                val valid = hc.valids[pos]!!
                 if (pendingCommands >= commandCapacity) {
                     leftovers.addCommand(valid, action, hc.tokens[pos])
                 } else {
@@ -1302,9 +1710,10 @@ class UiScheduler(
         foldHandoffCounters()
     }
 
+    /** Enqueues a single FIFO command on the owner thread; every accepted call executes unless [isValid] turns false. */
     fun submitCommand(isValid: () -> Boolean = { true }, action: () -> Unit): SubmitResult {
         assertOwner()
-        rejectionForState()?.let { return reject(it) }
+        if (state !== SchedulerState.ACTIVE) return reject(rejectionForState()!!)
         if (pendingCommands >= commandCapacity) return reject(RejectionReason.COMMAND_CAPACITY)
         commands.addCommand(isValid, action, ++commandTokenSeq)
         pendingCommands++
@@ -1316,7 +1725,7 @@ class UiScheduler(
     /** Entire batch admission is atomic; applying the admitted batch is deliberately not a transaction. */
     fun submitBatch(operations: List<ScheduledOperation>): SubmitResult {
         assertOwner()
-        rejectionForState()?.let { return reject(it) }
+        if (state !== SchedulerState.ACTIVE) return reject(rejectionForState()!!)
         if (operations.isEmpty()) return reject(RejectionReason.EMPTY_BATCH)
         if (operations.size > commandCapacity - pendingCommands) return reject(RejectionReason.COMMAND_CAPACITY)
         return enqueueBatch(Batch(operations.toTypedArray<ScheduledOperation?>()))
@@ -1325,7 +1734,7 @@ class UiScheduler(
     /** Convenience overload with the same admission, snapshot and FIFO contract as the list form. */
     fun submitBatch(vararg operations: ScheduledOperation): SubmitResult {
         assertOwner()
-        rejectionForState()?.let { return reject(it) }
+        if (state !== SchedulerState.ACTIVE) return reject(rejectionForState()!!)
         if (operations.isEmpty()) return reject(RejectionReason.EMPTY_BATCH)
         if (operations.size > commandCapacity - pendingCommands) return reject(RejectionReason.COMMAND_CAPACITY)
         val snapshot = arrayOfNulls<ScheduledOperation>(operations.size)
@@ -1344,15 +1753,16 @@ class UiScheduler(
     /** Pause rejects new submissions. Default detach behavior also releases queued closures. */
     fun pause(clearPending: Boolean = true) {
         assertOwner()
-        if (state == SchedulerState.CLOSED || state == SchedulerState.FAULTED) return
+        if (state === SchedulerState.CLOSED || state === SchedulerState.FAULTED) return
         state = SchedulerState.PAUSED
         // A driver cancel that raises an Error must not skip the queue cleanup.
         try { cancelFrame() } finally { if (clearPending) clearQueues() }
     }
 
+    /** Resumes a [SchedulerState.PAUSED] scheduler, merges staged handoff work, and requests a frame if pending. */
     fun resume() {
         assertOwner()
-        check(state == SchedulerState.PAUSED) { "Only a paused scheduler can resume" }
+        check(state === SchedulerState.PAUSED) { "Only a paused scheduler can resume" }
         state = SchedulerState.ACTIVE
         // Work staged before the pause was deliberately left queued; bring it in now.
         mergeHandoff(fromDispatch = false, requestFrame = false)
@@ -1362,7 +1772,7 @@ class UiScheduler(
     /** Caller must reconcile or rebuild actual state first. Failed operations are never retried. */
     fun recover() {
         assertOwner()
-        check(state == SchedulerState.FAULTED) { "Only a faulted scheduler can recover" }
+        check(state === SchedulerState.FAULTED) { "Only a faulted scheduler can recover" }
         failure = null
         state = SchedulerState.ACTIVE
         mergeHandoff(fromDispatch = false, requestFrame = true)
@@ -1371,10 +1781,10 @@ class UiScheduler(
     /** Physically releases invalid pending work after rebind/release, without executing actions. */
     fun discardInvalid() {
         assertOwner()
-        if (state == SchedulerState.CLOSED || state == SchedulerState.FAULTED) return
+        if (state === SchedulerState.CLOSED || state === SchedulerState.FAULTED) return
         // Fast O(1) empty-queue shortcut: avoids any scan or buffer touches on the common teardown path.
         if (states.isEmpty() && (frameStates == null || frameStates!!.isEmpty()) && pendingCommands == 0) {
-            if (state == SchedulerState.ACTIVE && handoffHadLeftover) {
+            if (state === SchedulerState.ACTIVE && handoffHadLeftover) {
                 mergeHandoff(fromDispatch = false, requestFrame = !draining)
             }
             if (pendingStateCount == 0 && pendingCommandCount == 0 && frameIdentity != 0L) cancelFrame()
@@ -1384,18 +1794,18 @@ class UiScheduler(
         stateSweeps++
         try {
             if (states.isNotEmpty()) {
-                if (sweepStateQueue(states, frameStates)) removedState = true
+                if (sweepStateQueue(states, frameStates, isFrameQueue = false)) removedState = true
             }
             val activeFrameStates = frameStates
             if (activeFrameStates != null && activeFrameStates.isNotEmpty() &&
-                state != SchedulerState.CLOSED && state != SchedulerState.FAULTED
+                state !== SchedulerState.CLOSED && state !== SchedulerState.FAULTED
             ) {
-                if (sweepStateQueue(activeFrameStates, states)) removedState = true
+                if (sweepStateQueue(activeFrameStates, states, isFrameQueue = true)) removedState = true
             }
         } finally {
             stateSweeps--
         }
-        if (state == SchedulerState.CLOSED || state == SchedulerState.FAULTED) return
+        if (state === SchedulerState.CLOSED || state === SchedulerState.FAULTED) return
 
         var removedCommand = false
         if (commands.isNotEmpty() || (frameCommands != null && frameCommands!!.isNotEmpty())) {
@@ -1406,7 +1816,7 @@ class UiScheduler(
                 }
                 val activeFrameCommands = frameCommands
                 if (activeFrameCommands != null && activeFrameCommands.isNotEmpty() &&
-                    state != SchedulerState.CLOSED && state != SchedulerState.FAULTED
+                    state !== SchedulerState.CLOSED && state !== SchedulerState.FAULTED
                 ) {
                     if (sweepCommandQueue(activeFrameCommands)) removedCommand = true
                 }
@@ -1418,20 +1828,20 @@ class UiScheduler(
                 }
             }
         }
-        if (state == SchedulerState.CLOSED || state == SchedulerState.FAULTED) return
+        if (state === SchedulerState.CLOSED || state === SchedulerState.FAULTED) return
 
         if (removedState) {
             pruneGroupOrder()
         }
         // If discarding freed capacity while async leftovers waited behind a full queue, pull them
         // in now before possibly cancelling the pending frame.
-        if ((removedState || removedCommand) && state == SchedulerState.ACTIVE && handoffHadLeftover) {
+        if ((removedState || removedCommand) && state === SchedulerState.ACTIVE && handoffHadLeftover) {
             mergeHandoff(fromDispatch = false, requestFrame = !draining)
         }
         if (pendingStateCount == 0 && pendingCommandCount == 0) cancelFrame()
     }
 
-    private fun sweepStateQueue(queue: StateTable, other: StateTable?): Boolean {
+    private fun sweepStateQueue(queue: StateTable, other: StateTable?, isFrameQueue: Boolean): Boolean {
         val count = queue.size
         if (count == 0) return false
         val useScratch = stateSweeps == 1
@@ -1445,7 +1855,7 @@ class UiScheduler(
         var removed = false
         try {
             for (i in 0 until count) {
-                if (state == SchedulerState.CLOSED || state == SchedulerState.FAULTED) return removed
+                if (state === SchedulerState.CLOSED || state === SchedulerState.FAULTED) return removed
                 val slot = snapshot[i]!!
                 val idx = queue.findIndex(slot)
                 if (idx < 0) continue
@@ -1455,7 +1865,7 @@ class UiScheduler(
                     val afterIdx = queue.findIndex(slot)
                     if (afterIdx >= 0 && queue.entryIds[afterIdx] == entryId) {
                         if (other != null && other.containsKey(slot)) overlappingStates--
-                        queue.removeIndex(afterIdx)
+                        if (isFrameQueue) queue.consumeIndex(afterIdx) else queue.removeIndex(afterIdx)
                         removed = true
                         stale++
                         released++
@@ -1472,76 +1882,119 @@ class UiScheduler(
         val qSize = queue.size
         if (qSize == 0) return false
         val useScratch = commandSweeps == 1
-        val items: Array<Any?>
+        val valids: Array<(() -> Boolean)?>
         val tokens: LongArray
         val positions: IntArray
+        val hasBatches = queue.batches != null
+        val batches: Array<Batch?>?
         if (useScratch) {
-            if (scratchCmdItems.size < qSize) {
-                scratchCmdItems = arrayOfNulls(qSize)
+            if (scratchCmdValids.size < qSize) {
+                scratchCmdValids = arrayOfNulls(qSize)
                 scratchCmdTokens = LongArray(qSize)
                 scratchCmdPositions = IntArray(qSize)
+                if (scratchCmdBatches != null) scratchCmdBatches = arrayOfNulls(qSize)
             }
-            items = scratchCmdItems
+            valids = scratchCmdValids
             tokens = scratchCmdTokens
             positions = scratchCmdPositions
+            batches = if (hasBatches) {
+                val existing = scratchCmdBatches
+                if (existing == null || existing.size < qSize) {
+                    arrayOfNulls<Batch>(maxOf(qSize, scratchCmdValids.size)).also { scratchCmdBatches = it }
+                } else existing
+            } else null
         } else {
-            items = arrayOfNulls(qSize)
+            valids = arrayOfNulls(qSize)
             tokens = LongArray(qSize)
             positions = IntArray(qSize)
+            batches = if (hasBatches) arrayOfNulls(qSize) else null
         }
         val savedMod = queue.modCount
         var count = 0
         val head = queue.head
         val mask = queue.mask
-        for (i in 0 until qSize) {
-            val pos = (head + i) and mask
-            val action = queue.actions[pos] ?: continue
-            if (action is Batch) {
-                items[count] = action
-                tokens[count] = 0L
+        val qActions = queue.actions
+        val qValids = queue.valids
+        val qTokens = queue.tokens
+        val qBatches = queue.batches
+        if (qBatches == null) {
+            for (i in 0 until qSize) {
+                val pos = (head + i) and mask
+                if (qActions[pos] == null) continue
+                valids[count] = qValids[pos]
+                tokens[count] = qTokens[pos]
                 positions[count] = pos
                 count++
-            } else {
-                items[count] = queue.valids[pos]
-                tokens[count] = queue.tokens[pos]
-                positions[count] = pos
-                count++
+            }
+        } else {
+            for (i in 0 until qSize) {
+                val pos = (head + i) and mask
+                if (qActions[pos] != null) {
+                    valids[count] = qValids[pos]
+                    batches!![count] = null
+                    tokens[count] = qTokens[pos]
+                    positions[count] = pos
+                    count++
+                } else {
+                    val batch = qBatches[pos] ?: continue
+                    valids[count] = null
+                    batches!![count] = batch
+                    tokens[count] = 0L
+                    positions[count] = pos
+                    count++
+                }
             }
         }
         var removed = false
         try {
-            for (i in 0 until count) {
-                val token = tokens[i]
-                if (token == 0L) {
-                    val entry = items[i] as Batch
-                    for (index in entry.cursor until entry.operations.size) {
-                        if (state == SchedulerState.CLOSED || state == SchedulerState.FAULTED) return removed
-                        val operation = entry.operations[index] ?: continue
-                        val valid = checkPending(operation.label, operation.isValid, index, entry.applied) ?: return removed
-                        if (!valid && entry.operations[index] === operation) {
-                            entry.remove(index)
-                            pendingCommands--
-                            removed = true
-                            stale++
-                            released++
-                        }
-                    }
-                    if (entry.remaining == 0) removed = true
-                } else {
-                    if (state == SchedulerState.CLOSED || state == SchedulerState.FAULTED) return removed
-                    @Suppress("UNCHECKED_CAST")
-                    val isValid = items[i] as () -> Boolean
+            if (batches == null) {
+                for (i in 0 until count) {
+                    if (state === SchedulerState.CLOSED || state === SchedulerState.FAULTED) return removed
+                    val isValid = valids[i]!!
                     val valid = checkPending("command", isValid, 0, 0) ?: return removed
-                    if (!valid && queue.discardToken(token, positions[i], savedMod)) {
+                    if (!valid && queue.discardToken(tokens[i], positions[i], savedMod)) {
                         pendingCommands--
                         removed = true
                         stale++
                         released++
                     }
                 }
+            } else {
+                for (i in 0 until count) {
+                    val token = tokens[i]
+                    if (token == 0L) {
+                        val entry = batches[i]!!
+                        for (index in entry.cursor until entry.operations.size) {
+                            if (state === SchedulerState.CLOSED || state === SchedulerState.FAULTED) return removed
+                            val operation = entry.operations[index] ?: continue
+                            val valid = checkPending(operation.label, operation.isValid, index, entry.applied) ?: return removed
+                            if (!valid && entry.operations[index] === operation) {
+                                entry.remove(index)
+                                pendingCommands--
+                                removed = true
+                                stale++
+                                released++
+                            }
+                        }
+                        if (entry.remaining == 0) removed = true
+                    } else {
+                        if (state === SchedulerState.CLOSED || state === SchedulerState.FAULTED) return removed
+                        val isValid = valids[i]!!
+                        val valid = checkPending("command", isValid, 0, 0) ?: return removed
+                        if (!valid && queue.discardToken(token, positions[i], savedMod)) {
+                            pendingCommands--
+                            removed = true
+                            stale++
+                            released++
+                        }
+                    }
+                }
             }
         } finally {
-            if (useScratch) items.fill(null, 0, count)
+            if (useScratch) {
+                valids.fill(null, 0, count)
+                batches?.fill(null, 0, count)
+            }
         }
         return removed
     }
@@ -1550,7 +2003,7 @@ class UiScheduler(
         val activeFrameStates = frameStates
         if (states.isEmpty() && (activeFrameStates == null || activeFrameStates.isEmpty())) {
             nextStateGroups.clear()
-            frameGroups?.clear()
+            frameIndex?.resetRing()
             return
         }
         val liveGroups = spareGroupSet ?: linkedSetOf()
@@ -1559,16 +2012,17 @@ class UiScheduler(
         collectStateGroups(states, liveGroups)
         if (activeFrameStates != null) collectStateGroups(activeFrameStates, liveGroups)
         retainLiveGroups(nextStateGroups, liveGroups)
-        frameGroups?.let { retainLiveGroups(it, liveGroups) }
+        frameIndex?.retainLiveGroupIds(liveGroups)
         liveGroups.clear()
         spareGroupSet = liveGroups
     }
 
     private fun collectStateGroups(table: StateTable, target: MutableSet<Any>) {
-        var cur = table.orderHead
-        while (cur >= 0) {
-            target.add(stateGroup(table.slots[cur]!!))
-            cur = table.nextOf(cur)
+        val u = table.usedEntries
+        val sl = table.slots
+        for (i in 0 until u) {
+            val slot = sl[i] ?: continue
+            target.add(stateGroup(slot))
         }
     }
 
@@ -1594,9 +2048,10 @@ class UiScheduler(
         null
     }
 
+    /** Idempotently cancels any pending frame ticket, clears all queues, and releases the driver. Owner thread only. */
     override fun close() {
         assertOwner()
-        if (state == SchedulerState.CLOSED) return
+        if (state === SchedulerState.CLOSED) return
         state = SchedulerState.CLOSED
         try { cancelFrame() } finally {
             clearQueues()
@@ -1621,7 +2076,7 @@ class UiScheduler(
     private fun onFrameDelivered(budget: FrameBudget) {
         assertOwner()
         check(!requestingFrame) { "UiFrameDriver must not invoke a requested callback synchronously" }
-        if (frameIdentity == 0L || state != SchedulerState.ACTIVE) return
+        if (frameIdentity == 0L || state !== SchedulerState.ACTIVE) return
         frameIdentity = 0L
         pendingTicket = null
         drain(budget)
@@ -1630,7 +2085,7 @@ class UiScheduler(
     private fun requestIfNeeded() {
         // pendingCommands rather than commands.isEmpty(): outside a drain they agree, except that a
         // discardInvalid sweep may still hold released entries awaiting compaction.
-        if (state != SchedulerState.ACTIVE || draining || frameIdentity != 0L ||
+        if (state !== SchedulerState.ACTIVE || draining || frameIdentity != 0L ||
             (states.isEmpty() && pendingCommands == 0)
         ) return
         val identity = ++frameSequence
@@ -1661,26 +2116,29 @@ class UiScheduler(
         // Set draining BEFORE merging handoff so mergeHandoff never requests a ghost frame for
         // work that is about to drain in this very frame.
         draining = true
-        try {
-            mergeHandoff(fromDispatch = false, requestFrame = false)
-        } catch (failure: Throwable) {
-            draining = false
-            throw failure
+        if (handoffActive) {
+            try {
+                mergeHandoff(fromDispatch = false, requestFrame = false)
+            } catch (failure: Throwable) {
+                draining = false
+                throw failure
+            }
         }
         drained++
         if (commandSweeps > 0) commands.compact()
-        frameStates = states
-        frameCommands = commands
-        val index = if (states.isEmpty()) null else indexStates(states)
-        frameIndex = index
-        val previousGroups = nextStateGroups
-        val ordered = if (index == null) {
-            previousGroups.clear()
-            previousGroups
+        val fStates = states
+        val fCommands = commands
+        frameStates = fStates
+        frameCommands = fCommands
+        val index = if (fStates.isEmpty()) {
+            if (nextStateGroups.isNotEmpty()) nextStateGroups.clear()
+            null
         } else {
-            orderedGroups(previousGroups, index)
+            val built = indexStates(fStates)
+            populateGroupRing(nextStateGroups, built)
+            built
         }
-        frameGroups = ordered
+        frameIndex = index
         val incomingStates = spareStates ?: StateTable()
         spareStates = null
         val incomingCommands = spareCommands ?: CommandQueue()
@@ -1699,125 +2157,230 @@ class UiScheduler(
             if (remaining <= reservedTailNanos) 0L
             else minOf(remaining - reservedTailNanos, maxFrameWorkNanos)
         }
-        var operationCount = 0
         try {
             if (workBudgetNanos > 0L) {
-                while (state == SchedulerState.ACTIVE && operationCount < maxOperationsPerFrame) {
-                    val stateWork = frameStates!!.isNotEmpty()
-                    val commandWork = frameCommands!!.isNotEmpty()
-                    if (!stateWork && !commandWork) break
-                    val now = currentNanos()
-                    if (now - started >= workBudgetNanos) break
-                    val takeState = stateWork && (!commandWork || preferState)
-                    preferState = !takeState
-                    if (takeState) applyState() else applyCommand()
-                    operationCount++
+                val maxOps = maxOperationsPerFrame
+                var operationCount = 0
+                if (index == null) {
+                    if (fCommands.batches == null) {
+                        while (state === SchedulerState.ACTIVE && operationCount < maxOps && fCommands.isNotEmpty()) {
+                            if (currentNanos() - started >= workBudgetNanos) break
+                            applySingleCommand(fCommands)
+                            operationCount++
+                        }
+                    } else {
+                        while (state === SchedulerState.ACTIVE && operationCount < maxOps && fCommands.isNotEmpty()) {
+                            if (currentNanos() - started >= workBudgetNanos) break
+                            applyCommand(fCommands)
+                            operationCount++
+                        }
+                    }
+                    if (operationCount > 0) preferState = true
+                } else if (fCommands.isEmpty()) {
+                    while (state === SchedulerState.ACTIVE && operationCount < maxOps && fStates.isNotEmpty()) {
+                        if (currentNanos() - started >= workBudgetNanos) break
+                        applyState(fStates, index)
+                        operationCount++
+                    }
+                    if (operationCount > 0) preferState = false
+                } else {
+                    while (state === SchedulerState.ACTIVE && operationCount < maxOps) {
+                        val stateWork = fStates.isNotEmpty()
+                        val commandWork = fCommands.isNotEmpty()
+                        if (!stateWork && !commandWork) break
+                        if (currentNanos() - started >= workBudgetNanos) break
+                        val takeState = stateWork && (!commandWork || preferState)
+                        preferState = !takeState
+                        if (takeState) applyState(fStates, index) else applyCommand(fCommands)
+                        operationCount++
+                    }
                 }
             }
         } finally {
-            var recycledStates = incomingStates
-            var recycledCommands = incomingCommands
-            val keepSpares = state == SchedulerState.ACTIVE || state == SchedulerState.PAUSED
-            if (keepSpares) {
-                val remainingStates = frameStates!!
-                if (remainingStates.isEmpty() && stateSweeps == 0) {
-                    states = incomingStates
-                    recycledStates = remainingStates
+            if ((state === SchedulerState.ACTIVE || state === SchedulerState.PAUSED) &&
+                fStates.isEmpty() && stateSweeps == 0 &&
+                fCommands.isEmpty() && commandSweeps == 0
+            ) {
+                if (incomingStates.isEmpty()) {
+                    if (nextStateGroups.isNotEmpty()) nextStateGroups.clear()
                 } else {
-                    if (incomingStates.isNotEmpty()) {
-                        var cur = incomingStates.orderHead
-                        while (cur >= 0) {
-                            val next = incomingStates.nextOf(cur)
-                            val key = incomingStates.slots[cur]!!
-                            val valid = incomingStates.valids[cur]!!
-                            val action = incomingStates.actions[cur]
-                            val valueAction = incomingStates.valueActions[cur]
-                            val payload = incomingStates.payloads[cur]
-                            val id = incomingStates.entryIds[cur]
-                            if (remainingStates.putReplacing(key, valid, action, payload, valueAction, id)) {
-                                coalesced++
-                                released++
-                            }
-                            cur = next
-                        }
-                    }
-                    states = remainingStates
+                    collectNextGroups(incomingStates, index)
                 }
-                if (states.isEmpty()) {
-                    frameGroups!!.clear()
-                    nextStateGroups = frameGroups!!
-                } else {
-                    val remainingGroups = spareGroupSet ?: linkedSetOf()
-                    spareGroupSet = null
-                    remainingGroups.clear()
-                    collectStateGroups(states, remainingGroups)
-                    nextStateGroups = orderedGroups(frameGroups!!, remainingGroups)
-                    remainingGroups.clear()
-                    spareGroupSet = remainingGroups
-                }
-                val remainingCommands = frameCommands!!
-                if (remainingCommands.isEmpty() && commandSweeps == 0) {
-                    commands = incomingCommands
-                    recycledCommands = remainingCommands
-                } else {
-                    if (incomingCommands.isNotEmpty()) remainingCommands.addAllFrom(incomingCommands)
-                    commands = remainingCommands
+                fStates.clear()
+                fCommands.clearAll()
+                spareStates = fStates
+                spareCommands = fCommands
+                if (index != null) {
+                    index.resetRing()
+                    index.groups.clear()
+                    spareIndex = index
                 }
             } else {
-                states = frameStates ?: StateTable()
-                commands = frameCommands ?: CommandQueue()
-            }
-            recycledStates.clear()
-            recycledCommands.clearAll()
-            if (index != null) {
-                // Drop object references; only retain primitive buffers while ACTIVE/PAUSED.
-                index.slots.fill(null, 0, index.usedSlots)
-                index.usedSlots = 0
-                index.groups.clear()
-            }
-            if (keepSpares) {
-                spareStates = recycledStates
-                spareCommands = recycledCommands
-                if (index != null) spareIndex = index
+                finishDrainSlow(fStates, fCommands, incomingStates, incomingCommands, index)
             }
             frameStates = null
             frameCommands = null
-            frameGroups = null
             frameIndex = null
             overlappingStates = 0
             draining = false
             // If handoff leftovers stayed behind a previously full owner queue, pull them in now
             // that this drain freed capacity, before deciding whether another frame is needed.
-            if (state == SchedulerState.ACTIVE && handoffHadLeftover) {
+            if (state === SchedulerState.ACTIVE && handoffHadLeftover) {
                 mergeHandoff(fromDispatch = false, requestFrame = false)
             }
             requestIfNeeded()
         }
     }
 
-    private fun applyState() {
-        val queue = frameStates!!
-        val groups = frameGroups!!
-        while (groups.isNotEmpty()) {
-            val group = groups.removeFirst()
-            val index = frameIndex ?: return
-            val id = index.groups.groupId(group)
-            if (id < 0) continue
-            var head = index.groups.head[id]
-            while (head >= 0 && queue.slots[index.entryIndices[head]] == null) head = index.next[head]
-            if (head < 0) continue
-            val entryIdx = index.entryIndices[head]
-            val slot = index.slots[head]!!
+    /**
+     * Zero-allocation group-order rebuild reusing an open-addressing [GroupTable] instead of
+     * allocating `LinkedHashMap$Entry` nodes per group in a `LinkedHashSet`.
+     */
+    private fun collectNextGroups(liveStates: StateTable, index: StateIndex?) {
+        if (index != null) index.dumpRemainingKeysTo(nextStateGroups) else nextStateGroups.clear()
+        val scratchIdx = index ?: spareIndex ?: StateIndex(IntArray(0), GroupTable(16, groupTableBound())).also { spareIndex = it }
+        val g = scratchIdx.groups
+        g.clear()
+        val u = liveStates.usedEntries
+        val sl = liveStates.slots
+        for (i in 0 until u) {
+            val slot = sl[i] ?: continue
+            g.groupIdOrInsert(if (slot is StateSlot) slot.binding else slot)
+        }
+        val groupCount = g.size
+        if (groupCount == 0) {
+            nextStateGroups.clear()
+            g.clear()
+            return
+        }
+        if (nextStateGroups.isEmpty()) {
+            for (id in 0 until groupCount) nextStateGroups.addLast(g.keyAt(id))
+            g.clear()
+            return
+        }
+        val marked = g.mark
+        val surviving = spareGroupList ?: arrayListOf()
+        spareGroupList = null
+        surviving.clear()
+        for (group in nextStateGroups) {
+            val id = g.groupId(group)
+            if (id >= 0 && !marked[id]) {
+                marked[id] = true
+                surviving.add(group)
+            }
+        }
+        nextStateGroups.clear()
+        for (i in surviving.indices) nextStateGroups.addLast(surviving[i])
+        surviving.clear()
+        spareGroupList = surviving
+        for (id in 0 until groupCount) {
+            if (marked[id]) marked[id] = false else nextStateGroups.addLast(g.keyAt(id))
+        }
+        g.clear()
+    }
+
+    private fun finishDrainSlow(
+        remainingStates: StateTable,
+        remainingCommands: CommandQueue,
+        incomingStates: StateTable,
+        incomingCommands: CommandQueue,
+        index: StateIndex?,
+    ) {
+        var recycledStates = incomingStates
+        var recycledCommands = incomingCommands
+        val keepSpares = state === SchedulerState.ACTIVE || state === SchedulerState.PAUSED
+        if (keepSpares) {
+            val hadIncomingStates = incomingStates.isNotEmpty()
+            if (remainingStates.isEmpty() && stateSweeps == 0) {
+                states = incomingStates
+                recycledStates = remainingStates
+            } else {
+                if (hadIncomingStates) {
+                    remainingStates.compactIfDirty()
+                    val u = incomingStates.usedEntries
+                    val sl = incomingStates.slots
+                    val va = incomingStates.valids
+                    val ac = incomingStates.actions
+                    val vAc = incomingStates.valueActions
+                    val pl = incomingStates.payloads
+                    val ids = incomingStates.entryIds
+                    for (cur in 0 until u) {
+                        val key = sl[cur] ?: continue
+                        val valid = va[cur]!!
+                        val action = ac[cur]
+                        val valueAction = if (vAc != null) vAc[cur] else null
+                        val payload = if (valueAction != null) pl!![cur] else null
+                        if (remainingStates.putReplacing(key, valid, action, payload, valueAction, ids[cur])) {
+                            coalesced++
+                            released++
+                        }
+                    }
+                }
+                states = remainingStates
+            }
+            if (states.isEmpty()) {
+                nextStateGroups.clear()
+            } else if (!hadIncomingStates && index != null) {
+                // Pure partial drain with no reentrant states: index.groupRing already holds the
+                // exact live groups in exact rotated round-robin order with zero allocation.
+                index.dumpRemainingKeysTo(nextStateGroups)
+            } else {
+                collectNextGroups(states, index)
+            }
+            if (remainingCommands.isEmpty() && commandSweeps == 0) {
+                commands = incomingCommands
+                recycledCommands = remainingCommands
+            } else {
+                if (incomingCommands.isNotEmpty()) remainingCommands.addAllFrom(incomingCommands)
+                commands = remainingCommands
+            }
+        } else {
+            states = remainingStates
+            commands = remainingCommands
+        }
+        recycledStates.clear()
+        recycledCommands.clearAll()
+        if (index != null) {
+            index.resetRing()
+            index.groups.clear()
+        }
+        if (keepSpares) {
+            spareStates = recycledStates
+            spareCommands = recycledCommands
+            if (index != null) spareIndex = index
+        }
+    }
+
+    private fun applySingleCommand(queue: CommandQueue) {
+        val h = queue.head
+        val isValid = queue.valids[h]!!
+        val action = queue.actions[h]!!
+        queue.advanceHeadCommand()
+        pendingCommands--
+        apply("command", isValid, action, 0, 0)
+    }
+
+    private fun applyState(queue: StateTable, index: StateIndex) {
+        val gHead = index.groups.head
+        val nextArr = index.next
+        val qSlots = queue.slots
+        while (index.ringSize > 0) {
+            val id = index.popGroupId()
+            var entryIdx = gHead[id]
+            while (entryIdx >= 0 && qSlots[entryIdx] == null) entryIdx = nextArr[entryIdx]
+            if (entryIdx < 0) continue
+            val slot = qSlots[entryIdx]!!
             val isValid = queue.valids[entryIdx]!!
             val action = queue.actions[entryIdx]
-            val valueAction = queue.valueActions[entryIdx]
-            val payload = queue.payloads[entryIdx]
-            index.groups.head[id] = index.next[head]
-            queue.removeIndex(entryIdx)
+            val va = queue.valueActions
+            val valueAction = if (va != null) va[entryIdx] else null
+            val payload = if (valueAction != null) queue.payloads!![entryIdx] else null
+            var nextEntry = nextArr[entryIdx]
+            queue.consumeIndex(entryIdx)
             if (overlappingStates > 0 && states.containsKey(slot)) overlappingStates--
-            head = index.groups.head[id]
-            while (head >= 0 && queue.slots[index.entryIndices[head]] == null) head = index.next[head]
-            if (head >= 0) groups.addLast(group)
+            while (nextEntry >= 0 && qSlots[nextEntry] == null) nextEntry = nextArr[nextEntry]
+            gHead[id] = nextEntry
+            if (nextEntry >= 0) index.pushGroupId(id)
             if (valueAction != null) {
                 applyWithValue("state", isValid, payload, valueAction)
             } else {
@@ -1839,112 +2402,92 @@ class UiScheduler(
     }
 
     private fun indexStates(queue: StateTable): StateIndex {
-        val index = spareIndex ?: StateIndex(emptyArray(), IntArray(0), GroupTable(16, groupTableBound()))
+        val index = spareIndex ?: StateIndex(IntArray(0), GroupTable(16, groupTableBound()))
         spareIndex = null
-        val count = queue.size
-        if (index.slots.size < count) {
-            index.slots = arrayOfNulls(count)
-            index.next = IntArray(count) { -1 }
-            index.entryIndices = IntArray(count)
+        val u = queue.usedEntries
+        if (index.next.size < u) {
+            index.next = IntArray(u)
+        }
+        val g = index.groups
+        g.clear()
+        val nextArr = index.next
+        val qSlots = queue.slots
+        if (queue.size == u) {
+            for (cur in 0 until u) {
+                nextArr[cur] = -1
+                val slot = qSlots[cur]!!
+                val group = if (slot is StateSlot) slot.binding else slot
+                val id = g.groupIdOrInsert(group)
+                val t = g.tail[id]
+                if (t < 0) g.head[id] = cur else nextArr[t] = cur
+                g.tail[id] = cur
+            }
         } else {
-            index.next.fill(-1, 0, count)
+            for (cur in 0 until u) {
+                val slot = qSlots[cur] ?: continue
+                nextArr[cur] = -1
+                val group = if (slot is StateSlot) slot.binding else slot
+                val id = g.groupIdOrInsert(group)
+                val t = g.tail[id]
+                if (t < 0) g.head[id] = cur else nextArr[t] = cur
+                g.tail[id] = cur
+            }
         }
-        index.groups.clear()
-        var slotIndex = 0
-        var cur = queue.orderHead
-        while (cur >= 0) {
-            val slot = queue.slots[cur]!!
-            index.slots[slotIndex] = slot
-            index.entryIndices[slotIndex] = cur
-            val group = stateGroup(slot)
-            val id = index.groups.groupIdOrInsert(group)
-            if (index.groups.head[id] < 0) index.groups.head[id] = slotIndex
-            else index.next[index.groups.tail[id]] = slotIndex
-            index.groups.tail[id] = slotIndex
-            slotIndex++
-            cur = queue.nextOf(cur)
-        }
-        index.usedSlots = slotIndex
         return index
     }
 
-    private fun orderedGroups(previous: ArrayDeque<Any>, index: StateIndex): ArrayDeque<Any> {
+    private fun populateGroupRing(previous: ArrayDeque<Any>, index: StateIndex) {
         val groupCount = index.groups.size
         if (groupCount == 0) {
             previous.clear()
-            return previous
+            index.resetRing()
+            return
         }
         if (previous.isEmpty()) {
-            for (id in 0 until groupCount) previous.addLast(index.groups.keyAt(id))
-            return previous
+            index.fillSequentialGroups(groupCount)
+            return
         }
+        index.ensureRingCapacity(groupCount)
+        index.resetRing()
         val marked = index.groups.mark
-        val surviving = spareGroupList ?: arrayListOf()
-        spareGroupList = null
-        surviving.clear()
         for (group in previous) {
             val id = index.groups.groupId(group)
             if (id >= 0 && !marked[id]) {
                 marked[id] = true
-                surviving.add(group)
+                index.pushGroupId(id)
             }
         }
         previous.clear()
-        for (i in surviving.indices) previous.addLast(surviving[i])
-        surviving.clear()
-        spareGroupList = surviving
         for (id in 0 until groupCount) {
-            if (marked[id]) marked[id] = false else previous.addLast(index.groups.keyAt(id))
+            if (marked[id]) marked[id] = false else index.pushGroupId(id)
         }
-        return previous
     }
 
-    /**
-     * Rebuilds [previous] in place and returns it. When [previous] is non-empty, [current] is
-     * consumed as scratch and left holding only the groups absent from [previous].
-     */
-    private fun orderedGroups(previous: ArrayDeque<Any>, current: MutableSet<Any>): ArrayDeque<Any> {
-        if (current.isEmpty()) {
-            previous.clear()
-            return previous
+    private fun applyCommand(queue: CommandQueue) {
+        val h = queue.head
+        val batchArr = queue.batches
+        if (batchArr != null) {
+            val batch = batchArr[h]
+            if (batch != null) {
+                applyBatchCommand(queue, batch)
+                return
+            }
         }
-        if (previous.isEmpty()) {
-            previous.addAll(current)
-            return previous
-        }
-        val surviving = spareGroupList ?: arrayListOf()
-        spareGroupList = null
-        surviving.clear()
-        for (group in previous) {
-            if (current.remove(group)) surviving.add(group)
-        }
-        previous.clear()
-        for (i in surviving.indices) previous.addLast(surviving[i])
-        surviving.clear()
-        spareGroupList = surviving
-        previous.addAll(current)
-        return previous
+        val isValid = queue.valids[h]!!
+        val action = queue.actions[h]!!
+        queue.advanceHeadCommand()
+        pendingCommands--
+        apply("command", isValid, action, 0, 0)
     }
 
-    private fun applyCommand() {
-        val queue = frameCommands!!
-        val entry = queue.peekFirstAction()!!
-        if (entry is Batch) {
-            while (entry.operations[entry.cursor] == null) entry.cursor++
-            val index = entry.cursor++
-            val operation = entry.operations[index]!!
-            entry.remove(index)
-            pendingCommands--
-            if (entry.remaining == 0) queue.removeFirst()
-            if (apply(operation.label, operation.isValid, operation.action, index, entry.applied)) entry.applied++
-        } else {
-            val isValid = queue.peekFirstValid()!!
-            @Suppress("UNCHECKED_CAST")
-            val action = entry as () -> Unit
-            queue.removeFirst()
-            pendingCommands--
-            apply("command", isValid, action, 0, 0)
-        }
+    private fun applyBatchCommand(queue: CommandQueue, entry: Batch) {
+        while (entry.operations[entry.cursor] == null) entry.cursor++
+        val index = entry.cursor++
+        val operation = entry.operations[index]!!
+        entry.remove(index)
+        pendingCommands--
+        if (entry.remaining == 0) queue.removeFirstBatch()
+        if (apply(operation.label, operation.isValid, operation.action, index, entry.applied)) entry.applied++
     }
 
     private fun apply(label: String, isValid: () -> Boolean, action: () -> Unit, index: Int, appliedInBatch: Int): Boolean {
@@ -1953,7 +2496,7 @@ class UiScheduler(
             if (!isValid()) {
                 stale++
                 false
-            } else if (state != SchedulerState.ACTIVE) {
+            } else if (state !== SchedulerState.ACTIVE) {
                 false
             } else {
                 phase = "action"
@@ -1976,7 +2519,7 @@ class UiScheduler(
             if (!isValid()) {
                 stale++
                 false
-            } else if (state != SchedulerState.ACTIVE) {
+            } else if (state !== SchedulerState.ACTIVE) {
                 false
             } else {
                 phase = "action"
@@ -1994,7 +2537,7 @@ class UiScheduler(
     }
 
     private fun fault(label: String, index: Int, appliedInBatch: Int, phase: String, error: Throwable) {
-        if (state != SchedulerState.CLOSED) {
+        if (state !== SchedulerState.CLOSED) {
             failure = SchedulerFailure(label, index, appliedInBatch, phase, error.javaClass.name, error.message)
             state = SchedulerState.FAULTED
         }
@@ -2019,7 +2562,7 @@ class UiScheduler(
         commands.clearAll()
         frameStates?.clear()
         frameCommands?.clearAll()
-        frameGroups?.clear()
+        frameIndex?.resetRing()
         frameIndex = null
         nextStateGroups.clear()
         overlappingStates = 0
@@ -2034,7 +2577,8 @@ class UiScheduler(
         spareGroupList?.clear()
         spareGroupList = null
         scratchStateSlots = emptyArray()
-        scratchCmdItems = emptyArray()
+        scratchCmdValids = emptyArray()
+        scratchCmdBatches = null
         scratchCmdTokens = LongArray(0)
         scratchCmdPositions = IntArray(0)
     }

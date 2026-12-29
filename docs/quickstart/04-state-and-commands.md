@@ -9,9 +9,9 @@
 
 点击、焦点、开关切换及伴随业务回调的写入属于命令语义，不可为去重擅自合并；需要严格先后顺序时使用批次。
 
-## 常用属性：优先复用 `Properties`
+## 常用属性：优先复用 `Properties`（零闭包快路径）
 
-源码：`ui-widgets/src/main/kotlin/io/github/jichuo1/meguviz/ui/widgets/Properties.kt`。
+源码：`ui-widgets/src/main/kotlin/io/github/jichuo1/meguviz/ui/widgets/Properties.kt`（5 个内置工厂均返回缓存单例，零重复分配）。
 
 | 方法 | 类型 | 适用场景 |
 | --- | --- | --- |
@@ -25,6 +25,8 @@
 val title = FrameScope(session, root).text("title", frameParams()) { text = "Ready" }
 val button = FrameScope(session, root).button("button", frameParams()) { text = "Action" }
 val binding = title.bind(Properties.plainText())
+// 一次绑定、多次 submit：coalescible = true 自动走内部 submitStateWithValue 零闭包快路径，
+// 远优于每次手写 session.scheduler.submitState(slot) { title.get().text = v }。
 val result: SubmitResult = binding.submit("Updated")
 ```
 

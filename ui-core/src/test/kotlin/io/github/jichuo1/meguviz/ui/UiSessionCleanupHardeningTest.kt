@@ -91,4 +91,49 @@ class UiSessionCleanupHardeningTest {
         assertNull(drain.invoke(chain))
         assertEquals(listOf("last", "first"), log)
     }
+
+    @Test
+    fun reattachSucceedsAfterFaultedDetachAndExplicitRecoverButStillRejectsFaulted() {
+        val unsafeClass = Class.forName("sun.misc.Unsafe")
+        val unsafe = unsafeClass.getDeclaredField("theUnsafe").apply { isAccessible = true }.get(null)
+        val allocate = unsafeClass.getMethod("allocateInstance", Class::class.java)
+        val context = allocate.invoke(unsafe, android.content.ContextWrapper::class.java) as android.content.Context
+        val driver = io.github.jichuo1.meguviz.ui.testkit.VirtualFrameDriver()
+        val dispatcher = io.github.jichuo1.meguviz.ui.scheduler.OwnerThreadDispatcher { true }
+        val ctor = UiSession::class.java.getDeclaredConstructor(
+            CreationEnvironment::class.java,
+            io.github.jichuo1.meguviz.ui.scheduler.UiFrameDriver::class.java,
+            Thread::class.java,
+            io.github.jichuo1.meguviz.ui.scheduler.OwnerThreadDispatcher::class.java,
+        ).apply { isAccessible = true }
+        val session = ctor.newInstance(CreationEnvironment(context), driver, Thread.currentThread(), dispatcher)
+        try {
+            // Fault the scheduler while session is ACTIVE.
+            session.scheduler.submitCommand { error("boom") }
+            driver.tick()
+            assertEquals(io.github.jichuo1.meguviz.ui.scheduler.SchedulerState.FAULTED, session.scheduler.state)
+
+            // Detach while FAULTED leaves scheduler FAULTED and session DETACHED.
+            session.detach()
+            assertEquals(SessionState.DETACHED, session.state)
+            assertEquals(io.github.jichuo1.meguviz.ui.scheduler.SchedulerState.FAULTED, session.scheduler.state)
+
+            // Reattach while still FAULTED must remain refused.
+            val refused = org.junit.Assert.assertThrows(IllegalStateException::class.java) { session.reattach() }
+            assertEquals("Only a paused scheduler can resume", refused.message)
+            assertEquals(SessionState.DETACHED, session.state)
+
+            // Explicitly recover the scheduler, then reattach must succeed and advance attachDomain.
+            val attachDomainField = UiSession::class.java.getDeclaredField("attachDomain").apply { isAccessible = true }
+            val beforeAttach = (attachDomainField.get(session) as EpochDomain).token()
+            session.scheduler.recover()
+            assertEquals(io.github.jichuo1.meguviz.ui.scheduler.SchedulerState.ACTIVE, session.scheduler.state)
+            session.reattach()
+            assertEquals(SessionState.ACTIVE, session.state)
+            val afterAttach = (attachDomainField.get(session) as EpochDomain).token()
+            assertTrue("reattach must advance attachDomain", beforeAttach != afterAttach)
+        } finally {
+            session.scheduler.close()
+        }
+    }
 }

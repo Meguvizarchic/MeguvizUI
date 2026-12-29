@@ -79,6 +79,7 @@ class LumenUiBridgeContractTest {
 
         // SurfaceRegistration legacy + additive controls
         val surfaceReg = SurfaceRegistration::class.java
+        assertNotNull(surfaceReg.getMethod("isClosed"))
         assertNotNull(surfaceReg.getMethod("update", LumenSurfaceOptions::class.java))
         assertNotNull(surfaceReg.getMethod("updateEnhancements", LumenSurfaceEnhancements::class.java))
         assertNotNull(surfaceReg.getMethod("setQualityPressure", Float::class.javaPrimitiveType))

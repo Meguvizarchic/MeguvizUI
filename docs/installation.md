@@ -31,20 +31,22 @@ dependencies {
   - `meguviz-ui-lumen-bridge` 暂未发布到 Maven Central，仅支持从源码构建启用 `-PenableLumen=true` 并通过本地候选仓库消费（参见 [Lumen 桥接指南](guides/bridges-lumen.md)）。
 - 已发布版本遵循不可变原则，不会以不同内容覆盖同一版本号。
 
-### 消费方编译器与 SDK 要求
+### 消费方编译器与 SDK 要求（双轨）
 
-- **Android SDK**：`compileSdk 37` 或更高，声明最低 `minSdk 27`，Java 字节码目标 `17`（JDK `17`）。
-- **Kotlin 版本**：`1.2.0` 模块以 Kotlin `2.4.21` 编译，类文件内的 Kotlin 元数据版本为 `2.4.0`。Kotlin `2.2` 编译器无法读取 `2.4.0` 元数据；按 Kotlin「高一个大次版本」兼容规则，消费工程至少需要 **Kotlin `2.3+`**（源码及示例统一在 Kotlin `2.4.21` 下验证）。
-- **KSP 版本**：使用 `meguviz-ui-codegen` 时，仓库验证的 KSP 插件版本为 `2.3.12`。
+- **Android SDK 与 JDK**：`compileSdk 37` 或更高，声明最低 `minSdk 27`，Java 字节码目标固定 `17`（JDK `17`，`major = 61`）；仅需配置 `google()` 与 `mavenCentral()`（**零 JitPack**）。
+- **Kotlin 版本（按发布轨区分）**：
+  - **已发布 Maven Central `1.2.0`**：以 Kotlin `2.4.21` 编译，字节码元数据为 `2.4.0`；按 Kotlin「高一个大次版本」兼容规则，消费工程至少需要 **Kotlin `2.3+`**。
+  - **当前 `main` 源码构建（下一发布版预备）**：以 Kotlin `2.5.0` 编译，字节码元数据为 `2.5.0`；消费本地 `publishCandidate` 产物至少需要 **Kotlin `2.4+`**（源码及示例统一在 **Kotlin `2.5.0`** 下验证）。
+- **KSP 版本**：使用 `meguviz-ui-codegen` 时，当前 `main` 源码验证的 KSP 插件版本为 **`2.3.16`**（Central `1.2.0` 基线为 `2.3.12`）。
 
 ## 从源码构建与本地 Maven 消费
 
-当需要修改库源码或使用未上 Central 的 `ui-lumen-bridge` 时，可在本地构建并发布到 `build/repo/`。
+当需要修改库源码、提前试用 `main` 新增能力或使用未上 Central 的 `ui-lumen-bridge` 时，可在本地构建并发布到 `build/repo/`。
 
-### 源码构建工具链
+### 源码构建工具链（当前 `main`）
 
 - JDK `17`、Android SDK `37`、Build Tools `37.0.0`
-- Gradle Wrapper 固定为 `9.8.2`，AGP 为 `9.4.1`，Kotlin 编译器为 `2.4.21`（Android 模块使用 AGP 内置 Kotlin）
+- Gradle Wrapper 固定为 **`9.9.4`**，AGP 为 **`9.5.3`**，Kotlin 编译器为 **`2.5.0`**（Android 模块使用 AGP 内置 Kotlin），KSP 为 **`2.3.16`**
 - 在仓库根目录的 `local.properties` 中配置本机 `sdk.dir`（不要提交此文件）
 
 执行主机校验并发布到本地仓库：
@@ -53,7 +55,7 @@ dependencies {
 ./gradlew verifyHost publishCandidate --no-daemon --max-workers=2
 ```
 
-如需一并打包 `ui-lumen-bridge`，追加 `-PenableLumen=true`（需能访问 JitPack 解析 `lumen-engine`）。
+如需一并打包 `ui-lumen-bridge`，追加 `-PenableLumen=true`；上游 `io.github.jichuo1:lumen-engine:1.6.6` 直接从 `mavenCentral()` 解析，无需 JitPack。
 
 ### 消费本地候选仓库
 

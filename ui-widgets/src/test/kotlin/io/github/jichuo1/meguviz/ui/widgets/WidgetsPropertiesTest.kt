@@ -8,10 +8,12 @@
 
 package io.github.jichuo1.meguviz.ui.widgets
 
+import android.content.Context
 import org.junit.Assert.assertSame
+import org.junit.Assert.assertThrows
 import org.junit.Test
 
-/** Verifies built-in immutable PropertySpec factories reuse cached singletons. */
+/** Verifies built-in immutable PropertySpec factories and dimension guards. */
 class WidgetsPropertiesTest {
 
     @Test
@@ -21,5 +23,19 @@ class WidgetsPropertiesTest {
         assertSame(Properties.textColor(), Properties.textColor())
         assertSame(Properties.visibility(), Properties.visibility())
         assertSame(Properties.checked(), Properties.checked())
+    }
+
+    @Test
+    fun dpAndSpRejectNonFiniteValuesBeforeTouchingContext() {
+        val unsafeClass = Class.forName("sun.misc.Unsafe")
+        val unsafe = unsafeClass.getDeclaredField("theUnsafe").apply { isAccessible = true }.get(null)
+        val allocate = unsafeClass.getMethod("allocateInstance", Class::class.java)
+        val unusedContext = allocate.invoke(unsafe, android.content.ContextWrapper::class.java) as Context
+        assertThrows(IllegalArgumentException::class.java) { Dp(Float.NaN).pixels(unusedContext) }
+        assertThrows(IllegalArgumentException::class.java) { Dp(Float.POSITIVE_INFINITY).pixels(unusedContext) }
+        assertThrows(IllegalArgumentException::class.java) { Dp(Float.NEGATIVE_INFINITY).pixels(unusedContext) }
+        assertThrows(IllegalArgumentException::class.java) { Sp(Float.NaN).pixels(unusedContext) }
+        assertThrows(IllegalArgumentException::class.java) { Sp(Float.POSITIVE_INFINITY).pixels(unusedContext) }
+        assertThrows(IllegalArgumentException::class.java) { Sp(Float.NEGATIVE_INFINITY).pixels(unusedContext) }
     }
 }

@@ -18,7 +18,14 @@ import io.github.jichuo1.meguviz.ui.UiSession
 import io.github.jichuo1.meguviz.ui.scheduler.OwnerThreadDispatcher
 import io.github.jichuo1.meguviz.ui.scheduler.SchedulerState
 
-/** Owns a new upstream ViewScope and a UI session; the caller retains its WindowSession and root. */
+/**
+ * Owns a new upstream [ViewScope], an [AndroidWindowFrameDriver], and a [UiSession] bound to a
+ * caller-owned [WindowSession] and [root] View.
+ *
+ * Always close this binding before closing the shared [WindowSession] or its `FrameScheduler`
+ * (closing [WindowSession] cascades into this binding via its owned [Registration]). Do not store
+ * an [AndroidUiBinding] as a `WeakHashMap<View, ...>` value because it retains [root].
+ */
 class AndroidUiBinding private constructor(
     val ui: UiSession,
     root: View,
@@ -45,8 +52,14 @@ class AndroidUiBinding private constructor(
             // Attach first so reattach's scheduler.resume() issues the frame request directly
             // instead of relying on setAttached to replay it.
             activeDriver.setAttached(true)
-            // scheduler.resume() requires PAUSED; a FAULTED scheduler must be recovered explicitly.
-            if (ui.state == SessionState.DETACHED && ui.scheduler.state == SchedulerState.PAUSED) ui.reattach()
+            // scheduler.resume() requires PAUSED; a recovered ACTIVE scheduler may also reattach,
+            // while a FAULTED scheduler must still be recovered explicitly first.
+            val schedulerState = ui.scheduler.state
+            if (ui.state == SessionState.DETACHED &&
+                (schedulerState == SchedulerState.PAUSED || schedulerState == SchedulerState.ACTIVE)
+            ) {
+                ui.reattach()
+            }
         }
     }
 
@@ -60,6 +73,10 @@ class AndroidUiBinding private constructor(
         ui.onClose { close() }
     }
 
+    /**
+     * Idempotently removes the attach listener, closes [ui], the window frame driver, and the owned
+     * [ViewScope] on the window owner thread. Call before closing the shared [WindowSession].
+     */
     override fun close() {
         dispatcher.checkOwner()
         if (closed) return
@@ -86,7 +103,16 @@ class AndroidUiBinding private constructor(
     }
 
     companion object {
-        /** The supplied root must not already be owned by another ViewScope in this window. */
+        /**
+         * Opens a [UiSession] backed by [window]'s frame channel, [androidResourceAuthority], and
+         * [ViewScope.dispatcher] (reusing the upstream owner dispatcher directly with zero extra
+         * `Handler`). Automatically forwards [root]'s attach/detach events to [UiSession.detach] /
+         * [UiSession.reattach].
+         *
+         * Requires [WindowSession.Permission.APPLY_LOCAL]. The supplied [root] must not already be
+         * owned by another [ViewScope] in this window. Close the returned binding before closing
+         * [window].
+         */
         fun open(window: WindowSession, root: View): AndroidUiBinding {
             window.requirePermission(WindowSession.Permission.APPLY_LOCAL)
             val scope = window.scope(root)
@@ -117,6 +143,60 @@ class AndroidUiBinding private constructor(
                 } catch (cleanup: Throwable) { primary = FrameRequestSlot.combineFailure(primary, cleanup) }
                 throw primary
             }
+        }
+
+        /**
+         * Opens a lightweight [AndroidWindowFrameDriver] on [window]'s frame channel without
+         * creating a full [UiSession] or claiming a [ViewScope]. Tracks [root]'s attach/detach
+         * state automatically and unregisters the attach listener on [AndroidWindowFrameDriver.close],
+         * leaving [AndroidWindowFrameDriver.onClose] free for the caller's scheduler cleanup.
+         */
+        fun openFrameDriver(window: WindowSession, root: View): AndroidWindowFrameDriver {
+            window.dispatcher().checkOwner()
+            val driver = AndroidWindowFrameDriver(window, root, root.isAttachedToWindow)
+            val listener = WindowAttachListener(driver)
+            var target: View? = root
+            try {
+                root.addOnAttachStateChangeListener(listener)
+                driver.onInternalClose {
+                    val attachedView = target
+                    target = null
+                    attachedView?.removeOnAttachStateChangeListener(listener)
+                }
+                return driver
+            } catch (failure: Throwable) {
+                var primary = failure
+                val attachedView = target
+                target = null
+                if (attachedView != null) {
+                    try { attachedView.removeOnAttachStateChangeListener(listener) } catch (c: Throwable) { primary = FrameRequestSlot.combineFailure(primary, c) }
+                }
+                try { driver.close() } catch (c: Throwable) { primary = FrameRequestSlot.combineFailure(primary, c) }
+                throw primary
+            }
+        }
+
+        /**
+         * Opens a lightweight [AndroidWindowFrameDriver] on [window]'s frame channel for a custom
+         * [identity] without attaching to a [View]. Callers drive [AndroidWindowFrameDriver.setAttached]
+         * explicitly if attachment gating is needed.
+         */
+        fun openFrameDriver(
+            window: WindowSession,
+            identity: Any,
+            initiallyAttached: Boolean,
+        ): AndroidWindowFrameDriver = AndroidWindowFrameDriver(window, identity, initiallyAttached)
+    }
+
+    private class WindowAttachListener(
+        private val driver: AndroidWindowFrameDriver,
+    ) : View.OnAttachStateChangeListener {
+        override fun onViewAttachedToWindow(view: View) {
+            if (!driver.isClosed) driver.setAttached(true)
+        }
+
+        override fun onViewDetachedFromWindow(view: View) {
+            if (!driver.isClosed) driver.setAttached(false)
         }
     }
 }

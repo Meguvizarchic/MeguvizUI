@@ -13,6 +13,7 @@ import io.github.jichuo1.meguviz.ui.scheduler.ScheduledOperation
 import io.github.jichuo1.meguviz.ui.scheduler.StateSlot
 import io.github.jichuo1.meguviz.ui.scheduler.SubmitResult
 
+/** Declared visual/layout/structural side-effect mask for a [PropertySpec]; advisory only. */
 @JvmInline
 value class EffectMask(val bits: Int) {
     infix fun or(other: EffectMask) = EffectMask(bits or other.bits)
@@ -25,6 +26,12 @@ value class EffectMask(val bits: Int) {
     }
 }
 
+/**
+ * Declares how [PropertyBinding] compares incoming values before invoking [PropertySpec.write]:
+ * - [EXCLUSIVE]: caches the last confirmed value (reading back via [PropertySpec.read] if given).
+ * - [SHARED_READ]: reads the live getter immediately before each write; requires [PropertySpec.read].
+ * - [ALWAYS_WRITE]: never skips writes or caches a read-back (safest default for side effects).
+ */
 enum class PropertyOwnership { EXCLUSIVE, SHARED_READ, ALWAYS_WRITE }
 
 private object PropertySentinels {
@@ -50,6 +57,13 @@ class PropertySpec<V : View, T>(
     }
 }
 
+/**
+ * Owned handle binding a single [PropertySpec] slot on a [ViewRef].
+ *
+ * Owner-thread only. Bind once and reuse across frames: when [PropertySpec.coalescible] is `true`,
+ * [submit] routes through the scheduler's internal zero-closure `submitStateWithValue` fast path
+ * and reuses cached validity/apply closures. Do not store as a `WeakHashMap<View, ...>` value.
+ */
 class PropertyBinding<V : View, T> internal constructor(
     private val ref: ViewRef<V>,
     spec: PropertySpec<V, T>,
@@ -64,11 +78,21 @@ class PropertyBinding<V : View, T> internal constructor(
     private var validity: (() -> Boolean)? = null
     private var applyAction: ((T) -> Unit)? = null
 
+    /** Number of times [PropertySpec.write] actually ran through this binding. */
     var writes: Long = 0; private set
+    /** Number of writes skipped by [PropertySpec.equivalent] comparison. */
     var skips: Long = 0; private set
 
+    /** Clears the [PropertyOwnership.EXCLUSIVE] confirmed-value cache so the next submit writes. */
     fun invalidate() { ref.session.assertOwner(); applied = PropertySentinels.UNSET }
 
+    /**
+     * Enqueues [value] on the owning [UiSession.scheduler] (main thread only).
+     *
+     * When [PropertySpec.coalescible] is `true`, merges by slot using the internal zero-closure
+     * value path; otherwise preserves every call in FIFO command order. Inspect the returned
+     * [SubmitResult] to handle capacity, pause, fault, or close rejections.
+     */
     fun submit(value: T): SubmitResult {
         ref.session.assertOwner()
         check(!closed) { "Binding closed: this property binding was already released (its view ref or session was released or closed), so submit() is refused. Bind the property again on a live view ref." }
@@ -85,7 +109,7 @@ class PropertyBinding<V : View, T> internal constructor(
     /** Used by ordered batches; the batch preserves calls and is not a transaction. */
     fun operation(value: T): ScheduledOperation {
         ref.session.assertOwner()
-        check(!closed)
+        check(!closed) { "Binding closed: this property binding was already released (its view ref or session was released or closed), so operation() is refused. Bind the property again on a live view ref." }
         val spec = checkNotNull(property)
         val snapshot = spec.snapshot(value)
         return ScheduledOperation(isValid = validityOf(ref.token(resources = spec.resourceSensitive)), action = { apply(snapshot) })
