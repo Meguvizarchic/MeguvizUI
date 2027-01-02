@@ -328,4 +328,172 @@ class UiScopeAndPropertiesWave2Test {
             assertThrows(IllegalArgumentException::class.java) { Sp(8f).pixels(badScaledCtx) }
         }
     }
+
+    @Test
+    fun textColorComparisonAllowedChecksNonNullAndNonStatefulTextColors() {
+        val spec = Properties.textColor()
+        val view = allocateUnsafe(FakeTextView::class.java) as FakeTextView
+
+        // Unlike default comparisonAllowed (e.g. visibility, which unconditionally returns true),
+        // TEXT_COLOR must actually query view.textColors (which hits the Android stub on pure JVM).
+        assertTrue(Properties.visibility().comparisonAllowed(view))
+        assertThrows(RuntimeException::class.java) {
+            spec.comparisonAllowed(view)
+            Unit
+        }
+
+        // Verify the compiled TEXT_COLOR comparisonAllowed lambda checks getTextColors() != null
+        // and !ColorStateList.isStateful() in bytecode.
+        val stream = Properties::class.java.getResourceAsStream("Properties.class")
+            ?: throw AssertionError("Properties.class resource missing")
+        val verified = stream.use { input ->
+            val data = java.io.DataInputStream(input)
+            assertEquals(0xCAFEBABE.toInt(), data.readInt())
+            data.readUnsignedShort() // minor
+            data.readUnsignedShort() // major
+            val cpCount = data.readUnsignedShort()
+            val utf8 = HashMap<Int, String>()
+            val classNameIndex = HashMap<Int, Int>()
+            val nameAndType = HashMap<Int, Pair<Int, Int>>()
+            val methodRef = HashMap<Int, Pair<Int, Int>>()
+            var idx = 1
+            while (idx < cpCount) {
+                when (val tag = data.readUnsignedByte()) {
+                    1 -> utf8[idx] = data.readUTF()
+                    3, 4 -> data.skipBytes(4)
+                    5, 6 -> { data.skipBytes(8); idx++ }
+                    7 -> classNameIndex[idx] = data.readUnsignedShort()
+                    8, 16, 19, 20 -> data.skipBytes(2)
+                    9 -> data.skipBytes(4)
+                    10, 11 -> methodRef[idx] = data.readUnsignedShort() to data.readUnsignedShort()
+                    12 -> nameAndType[idx] = data.readUnsignedShort() to data.readUnsignedShort()
+                    15 -> data.skipBytes(3)
+                    17, 18 -> data.skipBytes(4)
+                    else -> error("Unsupported constant pool tag $tag")
+                }
+                idx++
+            }
+            data.skipBytes(6) // access, this, super
+            data.skipBytes(data.readUnsignedShort() * 2) // interfaces
+            val fields = data.readUnsignedShort()
+            repeat(fields) {
+                data.skipBytes(6)
+                repeat(data.readUnsignedShort()) { data.skipBytes(2); data.skipBytes(data.readInt()) }
+            }
+            var foundGuard = false
+            val methods = data.readUnsignedShort()
+            repeat(methods) {
+                data.skipBytes(2) // access
+                val name = utf8[data.readUnsignedShort()] ?: ""
+                val desc = utf8[data.readUnsignedShort()] ?: ""
+                val attrs = data.readUnsignedShort()
+                repeat(attrs) {
+                    val attrName = utf8[data.readUnsignedShort()] ?: ""
+                    val attrLen = data.readInt()
+                    if (attrName == "Code" && name.contains("TEXT_COLOR") && desc == "(Landroid/widget/TextView;)Z") {
+                        val bytes = ByteArray(attrLen)
+                        data.readFully(bytes)
+                        val codeIn = java.io.DataInputStream(bytes.inputStream())
+                        codeIn.skipBytes(4) // max_stack, max_locals
+                        val codeLen = codeIn.readInt()
+                        val code = ByteArray(codeLen)
+                        codeIn.readFully(code)
+                        var calledGetTextColors = false
+                        var calledIsStateful = false
+                        var hasNullBranch = false
+                        var i = 0
+                        while (i < code.size) {
+                            val op = code[i].toInt() and 0xFF
+                            if (op == 0xC6 || op == 0xC7) hasNullBranch = true // ifnull / ifnonnull
+                            if (op == 0xB6 && i + 2 < code.size) { // invokevirtual
+                                val cpIdx = ((code[i + 1].toInt() and 0xFF) shl 8) or (code[i + 2].toInt() and 0xFF)
+                                val ref = methodRef[cpIdx]
+                                if (ref != null) {
+                                    val owner = classNameIndex[ref.first]?.let { utf8[it] }
+                                    val nt = nameAndType[ref.second]
+                                    val mName = nt?.first?.let { utf8[it] }
+                                    if (owner == "android/widget/TextView" && mName == "getTextColors") {
+                                        calledGetTextColors = true
+                                    }
+                                    if (owner == "android/content/res/ColorStateList" && mName == "isStateful") {
+                                        calledIsStateful = true
+                                    }
+                                }
+                            }
+                            i++
+                        }
+                        if (calledGetTextColors && calledIsStateful && hasNullBranch) foundGuard = true
+                    } else {
+                        data.skipBytes(attrLen)
+                    }
+                }
+            }
+            foundGuard
+        }
+        assertTrue("TEXT_COLOR comparisonAllowed must guard on view.textColors != null && !isStateful", verified)
+    }
+
+    @Test
+    fun activityDestroyHookLightPausesOnStopAndResumesOnStartWithoutDetachOrOverwritingHostPause() {
+        val hookClass = Class.forName("io.github.jichuo1.meguviz.ui.widgets.ActivityDestroyHook")
+        val hookCtor = hookClass.getDeclaredConstructor(Activity::class.java, UiScope::class.java)
+            .apply { isAccessible = true }
+        val onStopped = hookClass.getMethod("onActivityStopped", Activity::class.java)
+        val onStarted = hookClass.getMethod("onActivityStarted", Activity::class.java)
+        val onDestroyed = hookClass.getMethod("onActivityDestroyed", Activity::class.java)
+
+        val activity = allocateUnsafe(FakeActivity::class.java) as FakeActivity
+        val otherActivity = allocateUnsafe(FakeActivity::class.java) as FakeActivity
+        val session = newSession(activity)
+        val scope = UiScope(session, allocateUnsafe(FakeFrameLayout::class.java) as FrameLayout)
+        val hook = hookCtor.newInstance(activity, scope)
+
+        try {
+            // Queue pending work before stop so we verify light pause does not clear pending work or detach.
+            session.scheduler.submitState("slot") {}
+            assertEquals(1, session.scheduler.pendingStateCount)
+
+            // Unrelated activity callbacks are ignored.
+            onStopped.invoke(hook, otherActivity)
+            assertEquals(SessionState.ACTIVE, session.state)
+            assertEquals(io.github.jichuo1.meguviz.ui.scheduler.SchedulerState.ACTIVE, session.scheduler.state)
+
+            // Stop performs lossless light pause: session stays ACTIVE, scheduler becomes PAUSED, pending kept.
+            onStopped.invoke(hook, activity)
+            assertEquals(SessionState.ACTIVE, session.state)
+            assertEquals(io.github.jichuo1.meguviz.ui.scheduler.SchedulerState.PAUSED, session.scheduler.state)
+            assertEquals(1, session.scheduler.pendingStateCount)
+
+            // Start restores the scheduler paused by lifecycle.
+            onStarted.invoke(hook, activity)
+            assertEquals(SessionState.ACTIVE, session.state)
+            assertEquals(io.github.jichuo1.meguviz.ui.scheduler.SchedulerState.ACTIVE, session.scheduler.state)
+            assertEquals(1, session.scheduler.pendingStateCount)
+
+            // Explicit host pause before onActivityStopped must NOT be overwritten by onActivityStarted.
+            session.scheduler.pause(clearPending = false)
+            assertEquals(io.github.jichuo1.meguviz.ui.scheduler.SchedulerState.PAUSED, session.scheduler.state)
+            onStopped.invoke(hook, activity)
+            onStarted.invoke(hook, activity)
+            assertEquals(
+                "onActivityStarted must not resume a scheduler explicitly paused by the host",
+                io.github.jichuo1.meguviz.ui.scheduler.SchedulerState.PAUSED,
+                session.scheduler.state,
+            )
+
+            // Recover host pause, then detach while stopped: onActivityStarted must not resume detached session.
+            session.scheduler.resume()
+            onStopped.invoke(hook, activity)
+            assertEquals(io.github.jichuo1.meguviz.ui.scheduler.SchedulerState.PAUSED, session.scheduler.state)
+            session.detach()
+            onStarted.invoke(hook, activity)
+            assertEquals(SessionState.DETACHED, session.state)
+            assertEquals(io.github.jichuo1.meguviz.ui.scheduler.SchedulerState.PAUSED, session.scheduler.state)
+
+            onDestroyed.invoke(hook, activity)
+            assertEquals(SessionState.DISPOSED, session.state)
+        } finally {
+            session.close()
+        }
+    }
 }

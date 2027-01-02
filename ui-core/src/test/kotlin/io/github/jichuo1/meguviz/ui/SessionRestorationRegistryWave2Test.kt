@@ -382,4 +382,196 @@ class SessionRestorationRegistryWave2Test {
             StateValue.Record(mapOf<String, StateValue?>("k" to null) as Map<String, StateValue>)
         }
     }
+
+    @Test
+    fun detachReentrantReattachKeepsSessionAndSchedulerActiveAndReentrantCloseSkipsPause() {
+        // Case 1: listener calls reattach() during detach -> finally must NOT pause scheduler.
+        run {
+            val session = newSession()
+            try {
+                var reattached = false
+                session.onDetach {
+                    if (!reattached) {
+                        reattached = true
+                        session.reattach()
+                    }
+                }
+                session.detach()
+                assertEquals(SessionState.ACTIVE, session.state)
+                assertEquals(SchedulerState.ACTIVE, session.scheduler.state)
+            } finally {
+                session.close()
+            }
+        }
+        // Case 2: listener calls close() during detach -> finally must NOT call pause on closed scheduler.
+        run {
+            val session = newSession()
+            session.onDetach { session.close() }
+            session.detach()
+            assertEquals(SessionState.DISPOSED, session.state)
+            assertEquals(SchedulerState.CLOSED, session.scheduler.state)
+        }
+    }
+
+    @Test
+    fun reattachRefusesToActivateWhenSchedulerFaultsDuringResume() {
+        val driver = object : UiFrameDriver {
+            override val owner = "test.fault-on-resume"
+            var shouldThrow = false
+            override fun requestFrame(callback: (io.github.jichuo1.meguviz.ui.scheduler.FrameBudget) -> Unit) =
+                if (shouldThrow) throw IllegalStateException("frame request boom")
+                else io.github.jichuo1.meguviz.ui.scheduler.FrameTicket { }
+        }
+        val context = allocateUnsafe(ContextWrapper::class.java) as Context
+        val dispatcher = OwnerThreadDispatcher { true }
+        val ctor = UiSession::class.java.getDeclaredConstructor(
+            CreationEnvironment::class.java,
+            UiFrameDriver::class.java,
+            Thread::class.java,
+            OwnerThreadDispatcher::class.java,
+        ).apply { isAccessible = true }
+        val session = ctor.newInstance(CreationEnvironment(context), driver, Thread.currentThread(), dispatcher)
+        val fakeNodes = allocateUnsafe(FakeLongSparseArray::class.java) as FakeLongSparseArray<*>
+        FakeLongSparseArray::class.java.getDeclaredField("map").apply { isAccessible = true }
+            .set(fakeNodes, LinkedHashMap<Long, Any>())
+        UiSession::class.java.getDeclaredField("nodes").apply { isAccessible = true }.set(session, fakeNodes)
+        try {
+            session.detach()
+            // Reattach, enqueue a command, and pause without clearing so resume() re-requests a frame.
+            session.reattach()
+            session.scheduler.submitCommand {}
+            assertTrue(session.pauseForStop())
+            // Force DETACHED while preserving queued command via state reflection so resume() invokes requestFrame().
+            UiSession::class.java.getDeclaredField("state").apply { isAccessible = true }.set(session, SessionState.DETACHED)
+            driver.shouldThrow = true
+            assertThrows(IllegalStateException::class.java) { session.reattach() }
+            assertEquals("reattach must never leave ACTIVE + FAULTED", SessionState.DETACHED, session.state)
+            assertEquals(SchedulerState.FAULTED, session.scheduler.state)
+        } finally {
+            session.close()
+        }
+    }
+
+    @Test
+    fun invalidateThemeNotifiesResourceListeners() {
+        val session = newSession()
+        try {
+            var count = 0
+            val handle = session.onResourcesChanged { count++ }
+            session.invalidateTheme()
+            assertEquals(1, count)
+            handle.close()
+            session.invalidateTheme()
+            assertEquals(1, count)
+        } finally {
+            session.close()
+        }
+    }
+
+    @Test
+    fun pauseForStopAndResumeFromStopPreserveAttachEpochAndRespectExplicitPauseAndClosedState() {
+        val session = newSession()
+        try {
+            val view = newFakeView()
+            val ref = registerFake(session, view, "node", ComponentType("test.view", View::class.java))
+            val token = ref.token()
+            val ran = mutableListOf<String>()
+            session.scheduler.submitCommand { ran += "kept" }
+
+            // Transient stop pauses scheduler without clearing work or advancing attachDomain.
+            assertTrue(session.pauseForStop())
+            assertEquals(SessionState.ACTIVE, session.state)
+            assertEquals(SchedulerState.PAUSED, session.scheduler.state)
+            assertTrue("pauseForStop must not advance attach epoch", token.isCurrent())
+            assertEquals(1, session.scheduler.pendingCommandCount)
+
+            // Calling pauseForStop again is a no-op returning false.
+            org.junit.Assert.assertFalse(session.pauseForStop())
+            assertTrue(session.resumeFromStop())
+            assertEquals(SchedulerState.ACTIVE, session.scheduler.state)
+            assertTrue(token.isCurrent())
+            assertEquals(1, session.scheduler.pendingCommandCount)
+
+            // Host explicit pause before stop -> pauseForStop returns false.
+            session.scheduler.pause(clearPending = false)
+            org.junit.Assert.assertFalse(session.pauseForStop())
+            session.scheduler.resume()
+
+            // Detached / disposed states are never overwritten.
+            session.detach()
+            org.junit.Assert.assertFalse(session.pauseForStop())
+            org.junit.Assert.assertFalse(session.resumeFromStop())
+            assertEquals(SessionState.DETACHED, session.state)
+
+            session.close()
+            org.junit.Assert.assertFalse(session.pauseForStop())
+            org.junit.Assert.assertFalse(session.resumeFromStop())
+            assertEquals(SessionState.DISPOSED, session.state)
+        } finally {
+            session.close()
+        }
+    }
+
+    @Test
+    fun onReleaseHandleUnlinksImmediatelyWithoutAccumulatingAndIsIdempotent() {
+        val session = newSession()
+        try {
+            val view = newFakeView()
+            val ref = registerFake(session, view, "node", ComponentType("test.view", View::class.java))
+            var unlinkedRan = 0
+            var keptRan = 0
+            val handle = session.onReleaseHandle(ref) { unlinkedRan++ }
+            session.onRelease(ref) { keptRan++ }
+
+            handle.close()
+            handle.close() // idempotent
+
+            val nodesMap = UiSession::class.java.getDeclaredField("nodes").apply { isAccessible = true }.get(session) as FakeLongSparseArray<*>
+            val node = nodesMap.get(ref.identity)!!
+            val cleanupChain = node.javaClass.getDeclaredField("cleanup").apply { isAccessible = true }.get(node)!!
+            val head = cleanupChain.javaClass.getDeclaredField("head").apply { isAccessible = true }.get(cleanupChain)!!
+            val tail = cleanupChain.javaClass.getDeclaredField("tail").apply { isAccessible = true }.get(cleanupChain)!!
+            org.junit.Assert.assertSame("unlinked entry must be removed from cleanup chain", head, tail)
+
+            session.release(ref)
+            assertEquals(0, unlinkedRan)
+            assertEquals(1, keptRan)
+        } finally {
+            session.close()
+        }
+    }
+
+    @Test
+    fun viewRestorationRestoreAfterLayoutEarlyExitsWhenSavedIsEmptyAndShrinksOccupiedScratch() {
+        val session = newSession()
+        try {
+            var layoutRequests = 0
+            val root = object : FakeView() {
+                override fun requestLayout() {
+                    layoutRequests++
+                }
+            }
+            FakeView::class.java.getDeclaredField("attachListeners").apply { isAccessible = true }
+                .set(root, mutableListOf<View.OnAttachStateChangeListener>())
+            val vto = newStubVto()
+            root.fakeVto = vto
+            val restoration = ViewRestoration(session)
+            restoration.restoreAfterLayout(root)
+            assertEquals("empty saved map must skip requestLayout", 0, layoutRequests)
+            assertTrue("empty saved map must skip attach listener", root.attachListeners.isEmpty())
+
+            // Exceed scratch shrink threshold (64) and verify clearOccupiedScratch replaces occupiedScratch.
+            val scratchField = ViewRestoration::class.java.getDeclaredField("occupiedScratch").apply { isAccessible = true }
+            val originalScratch = scratchField.get(restoration)
+            val clearMethod = ViewRestoration::class.java.getDeclaredMethod("clearOccupiedScratch", Int::class.javaPrimitiveType)
+                .apply { isAccessible = true }
+            clearMethod.invoke(restoration, 80)
+            val replacedScratch = scratchField.get(restoration) as Set<*>
+            org.junit.Assert.assertNotSame("oversized occupiedScratch must be replaced", originalScratch, replacedScratch)
+            assertTrue(replacedScratch.isEmpty())
+            restoration.close()
+        } finally {
+            session.close()
+        }
+    }
 }

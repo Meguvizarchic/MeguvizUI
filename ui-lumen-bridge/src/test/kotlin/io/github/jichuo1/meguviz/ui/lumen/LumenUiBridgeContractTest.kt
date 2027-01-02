@@ -179,15 +179,25 @@ class LumenUiBridgeContractTest {
         order.clear()
         val firstErr = IllegalStateException("target")
         val secondErr = IllegalArgumentException("lease")
+        val marker = Any()
+        var receivedMarker: Any? = null
         val regFailure = LumenBridgeSupport.closeRegistrationParts(
             AutoCloseable { order += "target"; throw firstErr },
             AutoCloseable { order += "lease"; throw secondErr },
-            Runnable { order += "callback" },
+            { reg: Any -> receivedMarker = reg; order += "callback" },
+            marker,
         )
+        assertSame(marker, receivedMarker)
         assertEquals(listOf("target", "lease", "callback"), order)
         assertSame(firstErr, regFailure)
         assertEquals(1, firstErr.suppressed.size)
         assertSame(secondErr, firstErr.suppressed[0])
+        assertTrue(
+            "unused 3-arg closeRegistrationParts(AutoCloseable, AutoCloseable, Runnable) must be removed",
+            LumenBridgeSupport::class.java.declaredMethods.none {
+                it.name == "closeRegistrationParts" && it.parameterCount == 3
+            },
+        )
 
         // closeAllReversed tears down registrations LIFO before closing the owned session.
         order.clear()
@@ -305,16 +315,179 @@ class LumenUiBridgeContractTest {
             assertEquals(1, onClosedCount2)
             session.reserveProperties(ref, setOf("background")).close()
 
-            // Case 3: SurfaceRegistration equality short-circuit skips native update()/updateEnhancements().
-            val fakeBinding = allocateUnsafe(com.lumen.coacervation.engine.host.LumenSurfaceBinding::class.java)
-                as com.lumen.coacervation.engine.host.LumenSurfaceBinding
+            // Case 3: SurfaceRegistration observing !isBound via isClosed, update (even equal opts),
+            // updateEnhancements (even equal enhancements), setQualityPressure, and notifyPositionChanged
+            // releases the "background" lease immediately instead of leaking the slot.
+            val bindingSessionField = com.lumen.coacervation.engine.host.LumenSurfaceBinding::class.java
+                .getDeclaredField("session")
+                .apply { isAccessible = true }
+            val lumenClosedField = LumenSurfaceSession::class.java
+                .getDeclaredField("closed")
+                .apply { isAccessible = true }
+            fun newUnboundBinding(): com.lumen.coacervation.engine.host.LumenSurfaceBinding {
+                val closedLumen = allocateUnsafe(LumenSurfaceSession::class.java) as LumenSurfaceSession
+                lumenClosedField.setBoolean(closedLumen, true)
+                val b = allocateUnsafe(com.lumen.coacervation.engine.host.LumenSurfaceBinding::class.java)
+                    as com.lumen.coacervation.engine.host.LumenSurfaceBinding
+                bindingSessionField.set(b, java.lang.ref.WeakReference(closedLumen))
+                return b
+            }
+
             val surfOpts = LumenSurfaceOptions()
-            val surfReg = SurfaceRegistration(session, fakeBinding, AutoCloseable {}) {}
-            surfReg.seedInitialState(surfOpts, LumenSurfaceEnhancements.DEFAULT)
-            surfReg.update(surfOpts)
-            surfReg.updateEnhancements(LumenSurfaceEnhancements.DEFAULT)
+            run {
+                val lease = session.reserveProperties(ref, setOf("background"))
+                var closedCount = 0
+                val surfReg = SurfaceRegistration(session, newUnboundBinding(), lease) { closedCount++ }
+                assertTrue(surfReg.isClosed)
+                assertEquals(1, closedCount)
+                session.reserveProperties(ref, setOf("background")).close()
+            }
+            run {
+                val lease = session.reserveProperties(ref, setOf("background"))
+                var closedCount = 0
+                val surfReg = SurfaceRegistration(session, newUnboundBinding(), lease) { closedCount++ }
+                surfReg.seedInitialState(surfOpts, LumenSurfaceEnhancements.DEFAULT)
+                org.junit.Assert.assertThrows(IllegalStateException::class.java) { surfReg.update(surfOpts) }
+                assertEquals(1, closedCount)
+                session.reserveProperties(ref, setOf("background")).close()
+            }
+            run {
+                val lease = session.reserveProperties(ref, setOf("background"))
+                var closedCount = 0
+                val surfReg = SurfaceRegistration(session, newUnboundBinding(), lease) { closedCount++ }
+                surfReg.seedInitialState(surfOpts, LumenSurfaceEnhancements.DEFAULT)
+                org.junit.Assert.assertThrows(IllegalStateException::class.java) {
+                    surfReg.updateEnhancements(LumenSurfaceEnhancements.DEFAULT)
+                }
+                assertEquals(1, closedCount)
+                session.reserveProperties(ref, setOf("background")).close()
+            }
+            run {
+                val lease = session.reserveProperties(ref, setOf("background"))
+                var closedCount = 0
+                val surfReg = SurfaceRegistration(session, newUnboundBinding(), lease) { closedCount++ }
+                org.junit.Assert.assertThrows(IllegalStateException::class.java) { surfReg.setQualityPressure(0.5f) }
+                assertEquals(1, closedCount)
+                session.reserveProperties(ref, setOf("background")).close()
+            }
+            run {
+                val lease = session.reserveProperties(ref, setOf("background"))
+                var closedCount = 0
+                val surfReg = SurfaceRegistration(session, newUnboundBinding(), lease) { closedCount++ }
+                org.junit.Assert.assertThrows(IllegalStateException::class.java) { surfReg.notifyPositionChanged() }
+                assertEquals(1, closedCount)
+                session.reserveProperties(ref, setOf("background")).close()
+            }
         } finally {
             session.close()
+        }
+    }
+
+    @Test
+    fun lumenUiBridgePausesOwnedSessionOnDetachOnlyWhenOwnedAndUnlinksReleaseHandlesOnManualClose() {
+        val lumenClosedField = LumenSurfaceSession::class.java
+            .getDeclaredField("closed")
+            .apply { isAccessible = true }
+        val lumenPausedField = LumenSurfaceSession::class.java
+            .getDeclaredField("paused")
+            .apply { isAccessible = true }
+        val detachListenersField = UiSession::class.java
+            .getDeclaredField("detachListeners")
+            .apply { isAccessible = true }
+
+        // 1. Borrowed session (ownsSession = false): does NOT register onDetach and never calls pause().
+        run {
+            val (session, _) = newJvmSessionAndRef()
+            val borrowedLumen = allocateUnsafe(LumenSurfaceSession::class.java) as LumenSurfaceSession
+            lumenClosedField.setBoolean(borrowedLumen, false)
+            lumenPausedField.setBoolean(borrowedLumen, false)
+            val bridge = LumenUiBridge(session, borrowedLumen, ownsSession = false)
+            try {
+                assertNull("ownsSession=false must not subscribe to ui.onDetach", detachListenersField.get(session))
+                // If pause() were called on unpaused borrowedLumen on pure JVM it would hit Looper stub and throw.
+                session.detach()
+                bridge.close()
+            } finally {
+                session.close()
+            }
+        }
+
+        // 2. Owned session (ownsSession = true): ui.detach() invokes lumen.pause(), and bridge.close() unsubscribes.
+        run {
+            val (session, _) = newJvmSessionAndRef()
+            val ownedLumen = allocateUnsafe(LumenSurfaceSession::class.java) as LumenSurfaceSession
+            lumenClosedField.setBoolean(ownedLumen, false)
+            lumenPausedField.setBoolean(ownedLumen, false)
+            val bridge = LumenUiBridge(session, ownedLumen, ownsSession = true)
+            try {
+                val listeners = detachListenersField.get(session) as List<*>
+                assertEquals(1, listeners.size)
+                // Invoking session.detach() calls ownedLumen.pause(), which reaches checkMain() -> JVM Looper stub.
+                org.junit.Assert.assertThrows(RuntimeException::class.java) { session.detach() }
+                // Mark closed before bridge.close() so ownedLumen.close() returns cleanly on JVM stub.
+                lumenClosedField.setBoolean(ownedLumen, true)
+                bridge.close()
+                assertTrue("bridge.close() must unsubscribe detach listener", listeners.isEmpty())
+            } finally {
+                session.close()
+            }
+        }
+
+        // 3. Manual registration.close() immediately unlinks UiSession.onReleaseHandle CleanupEntry.
+        run {
+            val (session, ref) = newJvmSessionAndRef()
+            val borrowedLumen = allocateUnsafe(LumenSurfaceSession::class.java) as LumenSurfaceSession
+            lumenClosedField.setBoolean(borrowedLumen, true)
+            val bridge = LumenUiBridge(session, borrowedLumen, ownsSession = false)
+            val bindingSessionField = com.lumen.coacervation.engine.host.LumenSurfaceBinding::class.java
+                .getDeclaredField("session")
+                .apply { isAccessible = true }
+            val bindManaged = LumenUiBridge::class.java.declaredMethods
+                .first { it.name == "bindManaged" }
+                .apply { isAccessible = true }
+            val removeRegistrationField = LumenUiBridge::class.java
+                .getDeclaredField("removeRegistration")
+                .apply { isAccessible = true }
+            @Suppress("UNCHECKED_CAST")
+            val removeReg = removeRegistrationField.get(bridge) as (AutoCloseable) -> Unit
+            try {
+                repeat(15) {
+                    val reg = bindManaged.invoke(
+                        bridge,
+                        ref,
+                        "bind",
+                        { _: LumenSurfaceSession, _: View ->
+                            val b = allocateUnsafe(com.lumen.coacervation.engine.host.LumenSurfaceBinding::class.java)
+                                as com.lumen.coacervation.engine.host.LumenSurfaceBinding
+                            bindingSessionField.set(b, java.lang.ref.WeakReference<LumenSurfaceSession>(null))
+                            b
+                        },
+                        { binding: AutoCloseable, ownership: AutoCloseable ->
+                            SurfaceRegistration(
+                                session,
+                                binding as com.lumen.coacervation.engine.host.LumenSurfaceBinding,
+                                ownership,
+                                removeReg,
+                            )
+                        },
+                    ) as SurfaceRegistration
+                    reg.close()
+                }
+                val nodesField = UiSession::class.java.getDeclaredField("nodes").apply { isAccessible = true }
+                val nodes = nodesField.get(session) as android.util.LongSparseArray<*>
+                val node = nodes.valueAt(0)!!
+                val cleanupField = node.javaClass.getDeclaredField("cleanup").apply { isAccessible = true }
+                val cleanupChain = cleanupField.get(node)
+                if (cleanupChain != null) {
+                    val headField = cleanupChain.javaClass.getDeclaredField("head").apply { isAccessible = true }
+                    assertNull("manual registration.close() must unlink CleanupChain entries", headField.get(cleanupChain))
+                }
+                val releaseHandlesField = LumenUiBridge::class.java.getDeclaredField("releaseHandles").apply { isAccessible = true }
+                assertTrue((releaseHandlesField.get(bridge) as Map<*, *>).isEmpty())
+                bridge.close()
+            } finally {
+                session.close()
+            }
         }
     }
 

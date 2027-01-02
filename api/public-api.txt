@@ -474,6 +474,9 @@ public final class io.github.jichuo1.meguviz.ui.UiSession implements java.lang.A
   public final <V extends android.view.View> void onRelease(io.github.jichuo1.meguviz.ui.ViewRef<V>, kotlin.jvm.functions.Function0<kotlin.Unit>);
     descriptor: (Lio/github/jichuo1/meguviz/ui/ViewRef;Lkotlin/jvm/functions/Function0;)V
 
+  public final <V extends android.view.View> java.lang.AutoCloseable onReleaseHandle(io.github.jichuo1.meguviz.ui.ViewRef<V>, kotlin.jvm.functions.Function0<kotlin.Unit>);
+    descriptor: (Lio/github/jichuo1/meguviz/ui/ViewRef;Lkotlin/jvm/functions/Function0;)Ljava/lang/AutoCloseable;
+
   public final void onClose(kotlin.jvm.functions.Function0<kotlin.Unit>);
     descriptor: (Lkotlin/jvm/functions/Function0;)V
 
@@ -491,6 +494,12 @@ public final class io.github.jichuo1.meguviz.ui.UiSession implements java.lang.A
 
   public final void detach();
     descriptor: ()V
+
+  public final boolean pauseForStop();
+    descriptor: ()Z
+
+  public final boolean resumeFromStop();
+    descriptor: ()Z
 
   public final void reattach();
     descriptor: ()V
@@ -1177,6 +1186,15 @@ public final class io.github.jichuo1.meguviz.ui.scheduler.UiScheduler implements
 
   public void close();
     descriptor: ()V
+
+  public static final void access$onFrameDelivered(io.github.jichuo1.meguviz.ui.scheduler.UiScheduler, io.github.jichuo1.meguviz.ui.scheduler.FrameBudget);
+    descriptor: (Lio/github/jichuo1/meguviz/ui/scheduler/UiScheduler;Lio/github/jichuo1/meguviz/ui/scheduler/FrameBudget;)V
+
+  public static final kotlin.jvm.functions.Function0 access$getAssertOwner$p(io.github.jichuo1.meguviz.ui.scheduler.UiScheduler);
+    descriptor: (Lio/github/jichuo1/meguviz/ui/scheduler/UiScheduler;)Lkotlin/jvm/functions/Function0;
+
+  public static final int access$getLastFrameWorkCount$p(io.github.jichuo1.meguviz.ui.scheduler.UiScheduler);
+    descriptor: (Lio/github/jichuo1/meguviz/ui/scheduler/UiScheduler;)I
 }
 
 public final class io.github.jichuo1.meguviz.ui.scheduler.UiScheduler$WhenMappings {
@@ -1805,6 +1823,11 @@ public interface io.github.jichuo1.meguviz.ui.ViewFactory<V extends android.view
 public interface io.github.jichuo1.meguviz.ui.scheduler.FrameTicket {
   public abstract void cancel();
     descriptor: ()V
+}
+
+public interface io.github.jichuo1.meguviz.ui.scheduler.FrameWorkReporter {
+  public abstract int lastFrameWorkCount();
+    descriptor: ()I
 }
 
 public interface io.github.jichuo1.meguviz.ui.scheduler.OwnerThreadDispatcher {

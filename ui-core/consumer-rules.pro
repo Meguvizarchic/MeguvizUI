@@ -27,6 +27,9 @@
 -keep,allowobfuscation,allowshrinking class io.github.jichuo1.meguviz.ui.scheduler.ChoreographerFrameDriver$LegacySlot$LegacyTicket {
     <methods>;
 }
+-keep,allowobfuscation,allowshrinking class io.github.jichuo1.meguviz.ui.scheduler.ChoreographerFrameDriver$OneShotLegacy {
+    <methods>;
+}
 -keep,allowobfuscation,allowshrinking class io.github.jichuo1.meguviz.ui.scheduler.VsyncDelivery {
     <methods>;
 }

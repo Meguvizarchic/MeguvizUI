@@ -107,7 +107,7 @@ class PrecomputedTextBindingRegressionTest {
 
     @Test
     fun constructsLazilyWithoutMainLooperReservesTextAndQueuesPlainFallbacksWithoutCloning() {
-        val (session, _, ref) = newSessionAndRef()
+        val (session, driver, ref) = newSessionAndRef()
         var bgInvocations = 0
         val background = Executor { bgInvocations++; it.run() }
         try {
@@ -129,10 +129,14 @@ class PrecomputedTextBindingRegressionTest {
                 session.reserveProperties(ref, setOf("text"))
             }
 
+            // Unrelated scheduler entry tracks whether binding.invalidate() triggers a global sweep.
+            var unrelatedValidChecks = 0
+            session.scheduler.submitState("unrelated", isValid = { unrelatedValidChecks++; true }) {}
+
             // Plain String fallback uses state channel, never calls background executor.
             assertFalse(binding.submit("short"))
             assertEquals(0, bgInvocations)
-            assertEquals(1, session.scheduler.pendingStateCount)
+            assertEquals(2, session.scheduler.pendingStateCount)
 
             // Exact SpannedString does not call SpannedString(CharSequence) constructor (which would fail on JVM stub!).
             val exactSpanned = allocateUnsafe(SpannedString::class.java) as SpannedString
@@ -140,12 +144,22 @@ class PrecomputedTextBindingRegressionTest {
             assertEquals(0, bgInvocations)
             assertEquals(1, session.scheduler.pendingCommandCount)
 
+            // invalidate() advances version in O(1) without calling global scheduler.discardInvalid().
             binding.invalidate()
+            assertEquals("invalidate() must not sweep unrelated scheduler entries", 0, unrelatedValidChecks)
+
+            // On the next frame drain, invalidated text entries are discarded as stale without writing to view.
+            driver.pending!!.invoke(FrameBudget(0L))
             assertEquals(0, session.scheduler.pendingStateCount)
             assertEquals(0, session.scheduler.pendingCommandCount)
+            assertEquals(1L, session.scheduler.counters.appliedOperations)
+            assertEquals(2L, session.scheduler.counters.staleOperations)
 
-            // Closing releases "text" reservation cleanly.
+            // Closing releases "text" reservation cleanly and unlinks without sweeping unrelated items.
+            unrelatedValidChecks = 0
+            session.scheduler.submitState("unrelated2", isValid = { unrelatedValidChecks++; true }) {}
             binding.close()
+            assertEquals("close() must not sweep unrelated scheduler entries", 0, unrelatedValidChecks)
             session.reserveProperties(ref, setOf("text")).close()
         } finally {
             session.close()
@@ -259,5 +273,58 @@ class PrecomputedTextBindingRegressionTest {
             "PrecomputedTextBinding.finish state action must catch IllegalArgumentException and fall back to plain text",
             caughtInFinishLambda,
         )
+    }
+
+    @Test
+    fun defaultConstructorKeepsEnabledFalseReusesStateClosuresAndUnlinksReleaseHandleOnClose() {
+        val (session, driver, ref) = newSessionAndRef()
+        val background = Executor { it.run() }
+        val failures = mutableListOf<Throwable>()
+        try {
+            // Default 6-arg constructor must keep enabled = false and minimumLength = 256.
+            val defaultBinding = PrecomputedTextBinding(session, ref, background, { failures += it })
+            val enabledField = PrecomputedTextBinding::class.java.getDeclaredField("enabled").apply { isAccessible = true }
+            val minLenField = PrecomputedTextBinding::class.java.getDeclaredField("minimumLength").apply { isAccessible = true }
+            assertFalse("default constructor must keep enabled=false", enabledField.getBoolean(defaultBinding))
+            assertEquals(256, minLenField.getInt(defaultBinding))
+
+            // Repeated plain-String submits reuse cached stateValid/stateApply closures and coalesce in-place.
+            val stateValidField = PrecomputedTextBinding::class.java.getDeclaredField("stateValid").apply { isAccessible = true }
+            val stateApplyField = PrecomputedTextBinding::class.java.getDeclaredField("stateApply").apply { isAccessible = true }
+            val validBefore = stateValidField.get(defaultBinding)
+            val applyBefore = stateApplyField.get(defaultBinding)
+            assertFalse(defaultBinding.submit("first"))
+            assertFalse(defaultBinding.submit("second"))
+            assertEquals(1, session.scheduler.pendingStateCount)
+            assertEquals(validBefore, stateValidField.get(defaultBinding))
+            assertEquals(applyBefore, stateApplyField.get(defaultBinding))
+
+            // A rejected submit while paused must invalidate the prior queued entry so resume cannot apply stale text.
+            session.scheduler.pause(clearPending = false)
+            assertFalse(defaultBinding.submit("rejected-while-paused"))
+            assertEquals(1, failures.size)
+            session.scheduler.resume()
+            driver.pending!!.invoke(FrameBudget(0L))
+            assertEquals(0L, session.scheduler.counters.appliedOperations)
+            assertEquals(1L, session.scheduler.counters.staleOperations)
+            defaultBinding.close()
+
+            // Repeated create/close cycles must unlink onReleaseHandle entries so node.cleanup does not accumulate.
+            repeat(20) {
+                val transient = PrecomputedTextBinding(session, ref, background, { throw AssertionError(it) })
+                transient.close()
+            }
+            val nodesField = UiSession::class.java.getDeclaredField("nodes").apply { isAccessible = true }
+            val nodes = nodesField.get(session) as LongSparseArray<*>
+            val node = nodes.valueAt(0)!!
+            val cleanupField = node.javaClass.getDeclaredField("cleanup").apply { isAccessible = true }
+            val cleanupChain = cleanupField.get(node)
+            if (cleanupChain != null) {
+                val headField = cleanupChain.javaClass.getDeclaredField("head").apply { isAccessible = true }
+                assertNull("manual PrecomputedTextBinding.close() must unlink all CleanupChain entries", headField.get(cleanupChain))
+            }
+        } finally {
+            session.close()
+        }
     }
 }

@@ -53,32 +53,6 @@ final class LumenBridgeSupport {
         return combined;
     }
 
-    static Throwable closeRegistrationParts(AutoCloseable target, AutoCloseable lease, Runnable onClosed) {
-        Throwable failure = null;
-        if (target != null) {
-            try {
-                target.close();
-            } catch (Throwable error) {
-                failure = combineFailure(failure, error);
-            }
-        }
-        if (lease != null) {
-            try {
-                lease.close();
-            } catch (Throwable error) {
-                failure = combineFailure(failure, error);
-            }
-        }
-        if (onClosed != null) {
-            try {
-                onClosed.run();
-            } catch (Throwable error) {
-                failure = combineFailure(failure, error);
-            }
-        }
-        return failure;
-    }
-
     static <T> Throwable closeRegistrationParts(
             AutoCloseable target,
             AutoCloseable lease,

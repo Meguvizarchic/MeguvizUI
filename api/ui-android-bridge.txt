@@ -54,8 +54,8 @@ public final class io.github.jichuo1.meguviz.ui.android.AndroidUiBinding impleme
   public static final io.github.jichuo1.meguviz.ui.android.AndroidWindowFrameDriver openFrameDriver(io.github.jichuo1.meguviz.android.window.WindowSession, java.lang.Object, boolean);
     descriptor: (Lio/github/jichuo1/meguviz/android/window/WindowSession;Ljava/lang/Object;Z)Lio/github/jichuo1/meguviz/ui/android/AndroidWindowFrameDriver;
 
-  public io.github.jichuo1.meguviz.ui.android.AndroidUiBinding(io.github.jichuo1.meguviz.ui.UiSession, android.view.View, io.github.jichuo1.meguviz.android.window.ViewScope, io.github.jichuo1.meguviz.ui.android.AndroidWindowFrameDriver, kotlin.jvm.internal.DefaultConstructorMarker);
-    descriptor: (Lio/github/jichuo1/meguviz/ui/UiSession;Landroid/view/View;Lio/github/jichuo1/meguviz/android/window/ViewScope;Lio/github/jichuo1/meguviz/ui/android/AndroidWindowFrameDriver;Lkotlin/jvm/internal/DefaultConstructorMarker;)V
+  public io.github.jichuo1.meguviz.ui.android.AndroidUiBinding(io.github.jichuo1.meguviz.ui.UiSession, android.view.View, io.github.jichuo1.meguviz.android.window.ViewScope, io.github.jichuo1.meguviz.ui.android.AndroidWindowFrameDriver, io.github.jichuo1.meguviz.android.runtime.core.LifecycleScope, kotlin.jvm.internal.DefaultConstructorMarker);
+    descriptor: (Lio/github/jichuo1/meguviz/ui/UiSession;Landroid/view/View;Lio/github/jichuo1/meguviz/android/window/ViewScope;Lio/github/jichuo1/meguviz/ui/android/AndroidWindowFrameDriver;Lio/github/jichuo1/meguviz/android/runtime/core/LifecycleScope;Lkotlin/jvm/internal/DefaultConstructorMarker;)V
 
   public static final void access$install(io.github.jichuo1.meguviz.ui.android.AndroidUiBinding);
     descriptor: (Lio/github/jichuo1/meguviz/ui/android/AndroidUiBinding;)V
@@ -65,6 +65,9 @@ public final class io.github.jichuo1.meguviz.ui.android.AndroidUiBinding impleme
 
   public static final io.github.jichuo1.meguviz.ui.android.AndroidWindowFrameDriver access$getDriver$p(io.github.jichuo1.meguviz.ui.android.AndroidUiBinding);
     descriptor: (Lio/github/jichuo1/meguviz/ui/android/AndroidUiBinding;)Lio/github/jichuo1/meguviz/ui/android/AndroidWindowFrameDriver;
+
+  public static final io.github.jichuo1.meguviz.android.runtime.core.LifecycleScope access$getLifecycle$p(io.github.jichuo1.meguviz.ui.android.AndroidUiBinding);
+    descriptor: (Lio/github/jichuo1/meguviz/ui/android/AndroidUiBinding;)Lio/github/jichuo1/meguviz/android/runtime/core/LifecycleScope;
 }
 
 public final class io.github.jichuo1.meguviz.ui.android.AndroidUiBinding$Companion {

@@ -312,4 +312,155 @@ class UiListAdapterRegressionTest {
         assertTrue(fatal.suppressed[0] is IllegalStateException)
         assertEquals(0, adapter.itemCount)
     }
+
+    private class PartialAwareAdapter(
+        background: Executor,
+        callback: DiffUtil.ItemCallback<Item>,
+        onFailure: (Throwable) -> Unit,
+    ) : TestAdapter(background, callback, onFailure) {
+        var fullBinds = 0
+        var partialBinds = 0
+        var rebinds = 0
+        var delegateUnknownToSuper = false
+
+        override fun onRebind(holder: FakeHolder) {
+            rebinds++
+            super.onRebind(holder)
+        }
+
+        override fun bindFull(holder: FakeHolder, item: Item) {
+            fullBinds++
+        }
+
+        override fun bindPartial(holder: FakeHolder, item: Item, payloads: List<Any>) {
+            if (delegateUnknownToSuper && payloads.contains("unknown")) {
+                super.bindPartial(holder, item, payloads)
+                return
+            }
+            partialBinds++
+        }
+
+        fun tokenOf(holder: FakeHolder): () -> Boolean = bindingToken(holder)
+    }
+
+    private class DefaultPartialAdapter(
+        background: Executor,
+        callback: DiffUtil.ItemCallback<Item>,
+        onFailure: (Throwable) -> Unit,
+    ) : TestAdapter(background, callback, onFailure) {
+        var fullBinds = 0
+        var rebinds = 0
+
+        override fun onRebind(holder: FakeHolder) {
+            rebinds++
+            super.onRebind(holder)
+        }
+
+        override fun bindFull(holder: FakeHolder, item: Item) {
+            fullBinds++
+        }
+
+        fun tokenOf(holder: FakeHolder): () -> Boolean = bindingToken(holder)
+    }
+
+    private fun <A : TestAdapter> initJvmAdapterInstance(adapter: A, items: List<Item>) {
+        fun setField(name: String, value: Any?) {
+            val f = UiListAdapter::class.java.getDeclaredField(name).apply { isAccessible = true }
+            f.set(adapter, value)
+        }
+        val resolveOwnerThread = Class.forName("io.github.jichuo1.meguviz.ui.recycler.AdapterMainHandler")
+            .let { cls ->
+                val inst = cls.getDeclaredField("INSTANCE").apply { isAccessible = true }.get(null)
+                cls.getDeclaredMethod("resolveOwnerThread").apply { isAccessible = true }.invoke(inst) as Thread
+            }
+        setField("background", Executor { it.run() })
+        setField("snapshotItem", { item: Item -> item })
+        setField("stableId", { item: Item -> item.id })
+        setField("itemCallback", itemCallback)
+        setField("copyOnly", true)
+        setField("resolvedHandler", null)
+        setField("ownerThread", resolveOwnerThread)
+        setField("postLock", Any())
+        setField("bindings", IdentityHashMap<FakeHolder, Any>())
+        setField("attached", Collections.newSetFromMap(IdentityHashMap<RecyclerView, Boolean>()))
+        setField("items", items)
+        setField("itemIds", LongArray(items.size) { items[it].id })
+        setField("failureHandler", { t: Throwable -> throw t })
+        setField("closed", false)
+        setField(
+            "worker",
+            LatestWork<Any, Any>(Executor { it.run() }, Executor { it.run() }, { it }, { _, _ -> }, { throw it }),
+        )
+    }
+
+    @Test
+    fun sameItemPartialBindSkipsOnRebindAndCachesBindingTokenWhileDefaultFallbackRebinds() {
+        val list = listOf(Item(10L, "alpha"), Item(20L, "beta"))
+
+        // 1. Subclass overriding bindPartial: same-item payload keeps existing bindings and cached token.
+        val partialAdapter = allocateUnsafe(PartialAwareAdapter::class.java) as PartialAwareAdapter
+        initJvmAdapterInstance(partialAdapter, list)
+        val holder = allocateUnsafe(FakeHolder::class.java) as FakeHolder
+
+        partialAdapter.onBindViewHolder(holder, 0, mutableListOf())
+        assertEquals(1, partialAdapter.rebinds)
+        assertEquals(1, partialAdapter.fullBinds)
+        assertEquals(0, partialAdapter.partialBinds)
+
+        val token1 = partialAdapter.tokenOf(holder)
+        assertSame("bindingToken must return cached closure within same epoch", token1, partialAdapter.tokenOf(holder))
+        assertTrue(token1())
+
+        // Same item (id=10L) with payload -> bindPartial without calling onRebind or invalidating token.
+        partialAdapter.onBindViewHolder(holder, 0, mutableListOf("like"))
+        assertEquals("same-item partial bind must not invoke destructive onRebind", 1, partialAdapter.rebinds)
+        assertEquals(1, partialAdapter.fullBinds)
+        assertEquals(1, partialAdapter.partialBinds)
+        assertTrue("same-item partial bind preserves current binding token", token1())
+        assertSame(token1, partialAdapter.tokenOf(holder))
+
+        // Unknown payload delegating to super.bindPartial runs onRebind + bindFull and invalidates token.
+        partialAdapter.delegateUnknownToSuper = true
+        partialAdapter.onBindViewHolder(holder, 0, mutableListOf("unknown"))
+        assertEquals(2, partialAdapter.rebinds)
+        assertEquals(2, partialAdapter.fullBinds)
+        assertFalse("super.bindPartial fallback must invalidate previous binding token", token1())
+        val tokenAfterSuper = partialAdapter.tokenOf(holder)
+        assertTrue(tokenAfterSuper())
+
+        // Binding same holder to a DIFFERENT item (id=20L) with payload MUST run onRebind and invalidate token.
+        partialAdapter.delegateUnknownToSuper = false
+        partialAdapter.onBindViewHolder(holder, 1, mutableListOf("like"))
+        assertEquals(3, partialAdapter.rebinds)
+        assertFalse(tokenAfterSuper())
+        val tokenItem2 = partialAdapter.tokenOf(holder)
+        assertTrue(tokenItem2())
+
+        // Full rebind on same item runs onRebind and invalidates previous token.
+        partialAdapter.onBindViewHolder(holder, 1, mutableListOf())
+        assertEquals(4, partialAdapter.rebinds)
+        assertFalse(tokenItem2())
+        val tokenFull = partialAdapter.tokenOf(holder)
+        assertTrue(tokenFull())
+
+        partialAdapter.onViewRecycled(holder)
+        assertFalse(tokenFull())
+        partialAdapter.close()
+
+        // 2. Subclass NOT overriding bindPartial: default fallback preserves onRebind + bindFull contract.
+        val defaultAdapter = allocateUnsafe(DefaultPartialAdapter::class.java) as DefaultPartialAdapter
+        initJvmAdapterInstance(defaultAdapter, list)
+        val holder2 = allocateUnsafe(FakeHolder::class.java) as FakeHolder
+
+        defaultAdapter.onBindViewHolder(holder2, 0, mutableListOf())
+        val defaultToken = defaultAdapter.tokenOf(holder2)
+        assertEquals(1, defaultAdapter.rebinds)
+        assertEquals(1, defaultAdapter.fullBinds)
+
+        defaultAdapter.onBindViewHolder(holder2, 0, mutableListOf("like"))
+        assertEquals("default bindPartial must invoke onRebind before bindFull", 2, defaultAdapter.rebinds)
+        assertEquals(2, defaultAdapter.fullBinds)
+        assertFalse("default bindPartial must invalidate previous binding token", defaultToken())
+        defaultAdapter.close()
+    }
 }

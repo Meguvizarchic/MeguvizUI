@@ -73,19 +73,33 @@ class PrecomputedTextBinding<V : TextView>(
         val locales: LocaleList,
         val fontWeightAdjustment: Int,
         val density: Int,
+        val viewLayoutDirection: Int,
+        val textDirection: Int,
+        val lineBreakStyle: Int,
+        val lineBreakWordStyle: Int,
         val version: Long,
-    )
+    ) {
+        var computed: CharSequence? = null
+    }
     private var resolvedHandler: Handler? = null
     private val postLock = Any()
     private var version = 0L
+    private var queuedStateVersion = 0L
+    private var pendingStateText: String? = null
+    private var pendingStateInput: Input? = null
     private val slot = Any()
     private var owner: UiSession? = session
     private var reference: ViewRef<V>? = ref
     private var reservation: AutoCloseable? = null
+    private var releaseHandle: AutoCloseable? = null
     private var currentToken: BindingToken? = null
     private var failureHandler: ((Throwable) -> Unit)? = onFailure
     private var parameterRetries = 0
     @Volatile private var closed = false
+    private val stateValid: () -> Boolean = {
+        !closed && version == queuedStateVersion && currentToken?.isCurrent() == true
+    }
+    private val stateApply: () -> Unit = { finishApplyState() }
     private val worker = LatestTextWork<Input, CharSequence>(background, Executor { task ->
         synchronized(postLock) {
             if (!closed) {
@@ -104,7 +118,9 @@ class PrecomputedTextBinding<V : TextView>(
         require(minimumLength > 0) { "PrecomputedTextBinding minimumLength must be positive, got $minimumLength" }
         val owned = session.reserveProperties(ref, setOf("text"))
         reservation = owned
-        try { session.onRelease(ref) { closeInternal(discardFromScheduler = false) } } catch (failure: Throwable) {
+        try {
+            releaseHandle = session.onReleaseHandle(ref) { close() }
+        } catch (failure: Throwable) {
             owned.close()
             reservation = null
             throw failure
@@ -130,10 +146,26 @@ class PrecomputedTextBinding<V : TextView>(
         val usePlainFallback = !enabled || Build.VERSION.SDK_INT < 28 || value !is String || value.length < minimumLength ||
             view is android.widget.EditText || hasFilters
         val currentVersion = ++version
+        queuedStateVersion = 0L
+        pendingStateText = null
+        pendingStateInput?.computed = null
+        pendingStateInput = null
         worker.invalidate()
         parameterRetries = 0
         currentToken = token
         if (usePlainFallback) {
+            if (value is String && view !is android.widget.EditText && !hasFilters) {
+                pendingStateText = value
+                val result = session.scheduler.submitState(slot, isValid = stateValid, action = stateApply)
+                if (result is SubmitResult.Rejected) {
+                    pendingStateText = null
+                    queuedStateVersion = 0L
+                    failureHandler?.invoke(IllegalStateException("Text update rejected: ${result.reason}"))
+                } else {
+                    queuedStateVersion = currentVersion
+                }
+                return false
+            }
             val copy: CharSequence = when {
                 value is String -> value
                 value.javaClass === SpannedString::class.java -> value
@@ -141,9 +173,7 @@ class PrecomputedTextBinding<V : TextView>(
                 else -> value.toString()
             }
             val valid: () -> Boolean = { !closed && token.isCurrent() && version == currentVersion }
-            val result = if (value is String && view !is android.widget.EditText && !hasFilters) {
-                session.scheduler.submitState(slot, isValid = valid) { ref.get().text = copy }
-            } else session.scheduler.submitCommand(isValid = valid) { ref.get().text = copy }
+            val result = session.scheduler.submitCommand(isValid = valid) { ref.get().text = copy }
             if (result is SubmitResult.Rejected) failureHandler?.invoke(IllegalStateException("Text update rejected: ${result.reason}"))
             return false
         }
@@ -157,9 +187,12 @@ class PrecomputedTextBinding<V : TextView>(
         session.assertOwner()
         check(!closed) { "Binding closed: this PrecomputedTextBinding was already closed, so invalidate() is refused." }
         version++
+        queuedStateVersion = 0L
+        pendingStateText = null
+        pendingStateInput?.computed = null
+        pendingStateInput = null
         currentToken = null
         worker.invalidate()
-        session.scheduler.discardInvalid()
     }
 
     private fun finish(input: Input, output: Result<CharSequence>) {
@@ -175,75 +208,125 @@ class PrecomputedTextBinding<V : TextView>(
         }
         val computed = output.getOrThrow()
         val view = ref.get()
-        if (!currentParamsMatch(view, input)) {
+        val capturedParams = checkParamsForFinish(view, input)
+        if (capturedParams !== PARAMS_MATCHED) {
             if (parameterRetries < MAX_PARAMETER_RETRIES && Build.VERSION.SDK_INT >= 28 &&
-                view !is android.widget.EditText && view.filters.isNullOrEmpty()) {
+                view !is android.widget.EditText && view.filters.isNullOrEmpty()
+            ) {
                 parameterRetries++
-                worker.submit(captureInput(view, input.text, input.version))
-            } else applyPlain(session, ref, token, input)
+                worker.submit(captureInput(view, input.text, input.version, capturedParams))
+            } else {
+                applyPlain(session, input)
+            }
             return
         }
-        val result = session.scheduler.submitState(slot, isValid = {
-            !closed && version == input.version && token.isCurrent()
-        }) {
-            // Parameters may still change before the frame; the setter keeps the latest text correct.
-            val target = ref.get()
-            if (currentParamsMatch(target, input)) {
-                try {
-                    target.text = computed
-                } catch (_: IllegalArgumentException) {
-                    // TextView.setText(PrecomputedText) throws IAE if paint/metrics drifted despite
-                    // matching Params; fall back to plain text so UiScheduler does not fault.
-                    target.text = input.text
-                }
-            } else {
+        input.computed = computed
+        pendingStateText = null
+        pendingStateInput = input
+        val result = session.scheduler.submitState(slot, isValid = stateValid, action = stateApply)
+        if (result is SubmitResult.Rejected) {
+            input.computed = null
+            pendingStateInput = null
+            queuedStateVersion = 0L
+            failureHandler?.invoke(IllegalStateException("Text update rejected: ${result.reason}"))
+        } else {
+            queuedStateVersion = input.version
+        }
+    }
+
+    private fun finishApplyState() {
+        val ref = reference ?: return
+        val plain = pendingStateText
+        val input = pendingStateInput
+        pendingStateText = null
+        pendingStateInput = null
+        queuedStateVersion = 0L
+        if (plain != null) {
+            ref.get().text = plain
+            return
+        }
+        if (input == null) return
+        val computed = input.computed
+        input.computed = null
+        // Parameters may still change before the frame; check zero-alloc config/direction fields
+        // first and fall back to plain text if TextView rejects drifted paint metrics.
+        val target = ref.get()
+        if (computed != null && currentConfigMatches(target, input)) {
+            try {
+                target.text = computed
+            } catch (_: IllegalArgumentException) {
+                // TextView.setText(PrecomputedText) throws IAE if paint/metrics drifted despite
+                // matching config; fall back to plain text so UiScheduler does not fault.
                 target.text = input.text
             }
+        } else {
+            target.text = input.text
         }
-        if (result is SubmitResult.Rejected) failureHandler?.invoke(IllegalStateException("Text update rejected: ${result.reason}"))
     }
 
-    private fun applyPlain(session: UiSession, ref: ViewRef<V>, token: BindingToken, input: Input) {
-        val result = session.scheduler.submitState(slot, isValid = {
-            !closed && version == input.version && token.isCurrent()
-        }) { ref.get().text = input.text }
-        if (result is SubmitResult.Rejected) failureHandler?.invoke(IllegalStateException("Text update rejected: ${result.reason}"))
+    private fun applyPlain(session: UiSession, input: Input) {
+        pendingStateInput?.computed = null
+        pendingStateInput = null
+        pendingStateText = input.text
+        val result = session.scheduler.submitState(slot, isValid = stateValid, action = stateApply)
+        if (result is SubmitResult.Rejected) {
+            pendingStateText = null
+            queuedStateVersion = 0L
+            failureHandler?.invoke(IllegalStateException("Text update rejected: ${result.reason}"))
+        } else {
+            queuedStateVersion = input.version
+        }
     }
 
-    private fun captureInput(view: V, text: String, versionToken: Long): Input {
+    private fun captureInput(view: V, text: String, versionToken: Long, reusedParams: Any? = null): Input {
         val resources = view.resources
         val config = resources.configuration
         val fontWeight = if (Build.VERSION.SDK_INT >= 31) Platform31.fontWeightAdjustment(config) else 0
+        val lineBreakStyle = if (Build.VERSION.SDK_INT >= 33) Platform33.lineBreakStyle(view) else 0
+        val lineBreakWordStyle = if (Build.VERSION.SDK_INT >= 33) Platform33.lineBreakWordStyle(view) else 0
         return Input(
             text = text,
-            params = Platform28.params(view),
+            params = reusedParams ?: Platform28.params(view),
             fontScale = config.fontScale,
             uiMode = config.uiMode,
             layoutDirection = config.layoutDirection,
             locales = config.locales,
             fontWeightAdjustment = fontWeight,
             density = resources.displayMetrics.densityDpi,
+            viewLayoutDirection = view.layoutDirection,
+            textDirection = view.textDirection,
+            lineBreakStyle = lineBreakStyle,
+            lineBreakWordStyle = lineBreakWordStyle,
             version = versionToken,
         )
     }
 
-    private fun currentParamsMatch(view: V, input: Input): Boolean {
+    private fun checkParamsForFinish(view: V, input: Input): Any? {
+        if (!currentConfigMatches(view, input)) return null
+        val actualParams = Platform28.params(view)
+        return if (Platform28.matches(actualParams, input.params)) PARAMS_MATCHED else actualParams
+    }
+
+    private fun currentConfigMatches(view: V, input: Input): Boolean {
         if (Build.VERSION.SDK_INT < 28 || view is android.widget.EditText || !view.filters.isNullOrEmpty()) return false
         val resources = view.resources
         val config = resources.configuration
         val fontWeight = if (Build.VERSION.SDK_INT >= 31) Platform31.fontWeightAdjustment(config) else 0
+        val lineBreakStyle = if (Build.VERSION.SDK_INT >= 33) Platform33.lineBreakStyle(view) else 0
+        val lineBreakWordStyle = if (Build.VERSION.SDK_INT >= 33) Platform33.lineBreakWordStyle(view) else 0
         return config.fontScale == input.fontScale &&
             config.uiMode == input.uiMode &&
             config.layoutDirection == input.layoutDirection &&
             config.locales == input.locales &&
             fontWeight == input.fontWeightAdjustment &&
             resources.displayMetrics.densityDpi == input.density &&
-            Platform28.matches(Platform28.params(view), input.params)
+            view.layoutDirection == input.viewLayoutDirection &&
+            view.textDirection == input.textDirection &&
+            lineBreakStyle == input.lineBreakStyle &&
+            lineBreakWordStyle == input.lineBreakWordStyle
     }
 
-    override fun close() = closeInternal(discardFromScheduler = true)
-
-    private fun closeInternal(discardFromScheduler: Boolean) {
+    override fun close() {
         val session = owner ?: return
         session.assertOwner()
         if (closed) return
@@ -252,19 +335,36 @@ class PrecomputedTextBinding<V : TextView>(
             resolvedHandler?.removeCallbacksAndMessages(postLock)
         }
         version++
+        queuedStateVersion = 0L
+        pendingStateText = null
+        pendingStateInput?.computed = null
+        pendingStateInput = null
         worker.close()
         currentToken = null
         failureHandler = null
         reference = null
         owner = null
+        val release = releaseHandle
+        releaseHandle = null
         val owned = reservation
         reservation = null
-        try { owned?.close() } finally {
-            if (discardFromScheduler) session.scheduler.discardInvalid()
+        var failure: Throwable? = null
+        if (release != null) {
+            try { release.close() } catch (t: Throwable) { failure = t }
         }
+        if (owned != null) {
+            try { owned.close() } catch (t: Throwable) {
+                if (failure == null) failure = t
+                else if (t !== failure) failure.addSuppressed(t)
+            }
+        }
+        failure?.let { throw it }
     }
 
-    private companion object { private const val MAX_PARAMETER_RETRIES = 2 }
+    private companion object {
+        private const val MAX_PARAMETER_RETRIES = 2
+        private val PARAMS_MATCHED = Any()
+    }
 
     // The object is private; submit() only creates work after an SDK 28 check.
     @SuppressLint("UseRequiresApi")
@@ -290,5 +390,7 @@ class PrecomputedTextBinding<V : TextView>(
     private object Platform33 {
         fun lineBreakMatches(current: PrecomputedText.Params, saved: PrecomputedText.Params): Boolean =
             current.lineBreakConfig == saved.lineBreakConfig
+        fun lineBreakStyle(view: TextView): Int = view.lineBreakStyle
+        fun lineBreakWordStyle(view: TextView): Int = view.lineBreakWordStyle
     }
 }

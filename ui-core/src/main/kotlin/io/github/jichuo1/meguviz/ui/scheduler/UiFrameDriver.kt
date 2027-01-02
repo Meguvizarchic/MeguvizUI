@@ -44,3 +44,12 @@ interface UiFrameDriver {
     /** Must enqueue one opportunity, never invoke [callback] synchronously. */
     fun requestFrame(callback: (FrameBudget) -> Unit): FrameTicket
 }
+
+/**
+ * Optional zero-allocation read-only progress counter implemented by [UiScheduler]'s frame
+ * callback so bridge drivers can report whether a delivered frame actually processed work.
+ */
+interface FrameWorkReporter {
+    /** Number of operations processed during the most recent frame delivery on the owner thread. */
+    fun lastFrameWorkCount(): Int
+}

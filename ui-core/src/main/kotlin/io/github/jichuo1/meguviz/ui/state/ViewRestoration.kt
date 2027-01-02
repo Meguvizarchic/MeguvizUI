@@ -103,7 +103,8 @@ class ViewRestoration(private val session: UiSession, restored: RestorationSnaps
     private var saved = restored?.presentation.orEmpty()
     private val refs = linkedMapOf<NodeIdentity, ViewRef<*>>()
     private val registeredPaths = HashSet<String>()
-    private val occupiedScratch = HashSet<Int>()
+    private var occupiedScratch = HashSet<Int>()
+    private var occupiedScratchPeak = 0
     private var interactionRevision = 0L
     private var closed = false
     private var pendingCancel: (() -> Unit)? = null
@@ -155,7 +156,7 @@ class ViewRestoration(private val session: UiSession, restored: RestorationSnaps
             }
             registered = true
         } finally {
-            occupied.clear()
+            clearOccupiedScratch(occupied.size)
             if (!registered) {
                 if (refs[identity] === ref) refs.remove(identity)
                 registeredPaths.remove(path)
@@ -249,7 +250,7 @@ class ViewRestoration(private val session: UiSession, restored: RestorationSnaps
             }
             throw failure
         } finally {
-            occupied.clear()
+            clearOccupiedScratch(occupied.size)
         }
     }
 
@@ -326,6 +327,7 @@ class ViewRestoration(private val session: UiSession, restored: RestorationSnaps
         check(!closed) { "ViewRestoration is closed (sessionState=${session.state}, thread=${Thread.currentThread().name})" }
         requireActiveSession()
         cancelPending()
+        if (saved.isEmpty()) return
         val expectedInput = interactionRevision
         val pending = refs.map { (identity, ref) -> Triple(ref, ref.token(resources = true), saved[identity]) }
         val initialObserver = root.viewTreeObserver
@@ -433,6 +435,16 @@ class ViewRestoration(private val session: UiSession, restored: RestorationSnaps
         active()
     }
 
+    private fun clearOccupiedScratch(observedSize: Int) {
+        if (observedSize > occupiedScratchPeak) occupiedScratchPeak = observedSize
+        if (occupiedScratchPeak > SCRATCH_SHRINK_THRESHOLD) {
+            occupiedScratch = HashSet()
+            occupiedScratchPeak = 0
+        } else {
+            occupiedScratch.clear()
+        }
+    }
+
     override fun close() {
         session.assertOwner()
         if (closed) return
@@ -442,7 +454,12 @@ class ViewRestoration(private val session: UiSession, restored: RestorationSnaps
         registeredPaths.clear()
         assignedIds.clear()
         ids.clear()
-        occupiedScratch.clear()
+        occupiedScratch = HashSet()
+        occupiedScratchPeak = 0
         saved = emptyMap()
+    }
+
+    private companion object {
+        private const val SCRATCH_SHRINK_THRESHOLD = 64
     }
 }

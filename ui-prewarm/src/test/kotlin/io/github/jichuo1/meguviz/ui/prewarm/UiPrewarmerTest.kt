@@ -466,4 +466,66 @@ class UiPrewarmerTest {
             session.scheduler.close()
         }
     }
+
+    @Test fun checkSchedulerIsO1WithoutScanningUnrelatedPendingWorkDuringCoalesces() {
+        val queue = UiPrewarmer(scheduler, {}, capacity = 4, maxUnitNanos = Long.MAX_VALUE)
+        assertEquals(PrewarmSubmission.Accepted, queue.submit(work()))
+
+        var unrelatedStateValidChecks = 0
+        var unrelatedCommandValidChecks = 0
+        scheduler.submitCommand(isValid = { unrelatedCommandValidChecks++; true }) {}
+        repeat(20) {
+            scheduler.submitState("hot-slot", isValid = { unrelatedStateValidChecks++; true }) {}
+        }
+        assertTrue(
+            "coalescing states should advance releasedOperations without clearing commands",
+            scheduler.counters.releasedOperations >= 19L,
+        )
+
+        repeat(5) {
+            assertTrue(queue.checkScheduler())
+        }
+        assertEquals(PrewarmSubmission.Accepted, queue.submit(work()))
+        assertEquals("checkScheduler must not call discardInvalid() to scan pending states", 0, unrelatedStateValidChecks)
+        assertEquals("checkScheduler must not call discardInvalid() to scan pending commands", 0, unrelatedCommandValidChecks)
+        assertEquals(2, scheduler.pendingCommandCount)
+
+        driver.tick()
+        driver.tick()
+        assertEquals(listOf("ready", "ready"), events)
+        assertEquals(0, queue.pendingCount)
+    }
+
+    @Test fun checkSchedulerPreservesCommandAcrossNonClearingPauseAndResume() {
+        val queue = UiPrewarmer(scheduler, {}, maxUnitNanos = Long.MAX_VALUE)
+        assertEquals(PrewarmSubmission.Accepted, queue.submit(work()))
+        assertEquals(1, scheduler.pendingCommandCount)
+
+        scheduler.pause(clearPending = false)
+        scheduler.resume()
+        assertTrue(queue.checkScheduler())
+        assertEquals("non-clearing pause/resume keeps original prewarm command queued", 1, scheduler.pendingCommandCount)
+
+        driver.tick()
+        assertEquals(listOf("ready"), events)
+        assertEquals(0, queue.pendingCount)
+    }
+
+    @Test fun staleDiscardBurstYieldsToNextFrameWhenOverBudgetInStandardMode() {
+        var now = 0L
+        val queue = UiPrewarmer(scheduler, {}, capacity = 4, maxUnitNanos = 5L, nanoTime = { now })
+        queue.submit(PrewarmWork({ false }, { true }, { events += "ready:0" }, { now += 10L; events += "discard:0:$it" }))
+        queue.submit(PrewarmWork({ false }, { true }, { events += "ready:1" }, { events += "discard:1:$it" }))
+        queue.submit(work())
+
+        driver.tick()
+        assertEquals(listOf("discard:0:RESOURCE_CHANGED"), events)
+        assertEquals(2, queue.pendingCount)
+        assertEquals(1, driver.pendingCount)
+
+        driver.tick()
+        assertEquals(listOf("discard:0:RESOURCE_CHANGED", "discard:1:RESOURCE_CHANGED", "ready"), events)
+        assertEquals(0, queue.pendingCount)
+        assertEquals(0, driver.pendingCount)
+    }
 }

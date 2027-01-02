@@ -21,6 +21,7 @@ import com.lumen.coacervation.engine.host.LumenSurfaceSession
 import com.lumen.coacervation.engine.model.LumenPalette
 import io.github.jichuo1.meguviz.ui.UiSession
 import io.github.jichuo1.meguviz.ui.ViewRef
+import java.util.IdentityHashMap
 
 /**
  * Bridges a [UiSession] to a real [LumenSurfaceSession] (Maven Central `lumen-engine:1.6.6`).
@@ -39,17 +40,28 @@ import io.github.jichuo1.meguviz.ui.ViewRef
 class LumenUiBridge(private val ui: UiSession, lumen: LumenSurfaceSession, private val ownsSession: Boolean = false) : AutoCloseable {
     private var lumen: LumenSurfaceSession? = lumen
     private val registrations = LinkedHashSet<AutoCloseable>()
-    private val removeRegistration: (AutoCloseable) -> Unit = { registrations.remove(it) }
+    private val releaseHandles = IdentityHashMap<AutoCloseable, AutoCloseable>()
+    private var detachSubscription: AutoCloseable? = null
+    private val removeRegistration: (AutoCloseable) -> Unit = { reg ->
+        registrations.remove(reg)
+        releaseHandles.remove(reg)?.close()
+    }
 
     init {
+        var detachHandle: AutoCloseable? = null
         try {
+            if (ownsSession) {
+                detachHandle = ui.onDetach { this.lumen?.pause() }
+            }
             ui.onClose { close() }
+            detachSubscription = detachHandle
         } catch (failure: Throwable) {
             this.lumen = null
+            var combined = LumenBridgeSupport.rollbackCloseable(failure, detachHandle)
             if (ownsSession) {
-                throw LumenBridgeSupport.rollbackCloseable(failure, lumen)
+                combined = LumenBridgeSupport.rollbackCloseable(combined, lumen)
             }
-            throw failure
+            throw combined
         }
     }
 
@@ -164,7 +176,8 @@ class LumenUiBridge(private val ui: UiSession, lumen: LumenSurfaceSession, priva
         }
         registrations += registration
         try {
-            ui.onRelease(ref) { registration.close() }
+            val releaseHandle = ui.onReleaseHandle(ref) { registration.close() }
+            releaseHandles[registration] = releaseHandle
         } catch (failure: Throwable) {
             registrations.remove(registration)
             throw LumenBridgeSupport.rollbackCloseable(failure, registration)
@@ -194,8 +207,21 @@ class LumenUiBridge(private val ui: UiSession, lumen: LumenSurfaceSession, priva
         ui.assertOwner()
         val engine = lumen ?: return
         lumen = null
+        val detachSub = detachSubscription
+        detachSubscription = null
         val active = if (registrations.isEmpty()) emptyList() else registrations.toList().also { registrations.clear() }
-        val failure = LumenBridgeSupport.closeAllReversed(active, if (ownsSession) engine else null)
+        var failure = LumenBridgeSupport.rollbackCloseable(null, detachSub)
+        val closeFailure = LumenBridgeSupport.closeAllReversed(active, if (ownsSession) engine else null)
+        if (closeFailure != null) {
+            failure = LumenBridgeSupport.combineFailure(failure, closeFailure)
+        }
+        if (releaseHandles.isNotEmpty()) {
+            val leftover = releaseHandles.values.toList()
+            releaseHandles.clear()
+            for (i in leftover.indices) {
+                failure = LumenBridgeSupport.rollbackCloseable(failure, leftover[i])
+            }
+        }
         failure?.let { throw it }
     }
 }
@@ -223,17 +249,36 @@ class SurfaceRegistration internal constructor(
         lastEnhancements = enhancements
     }
 
-    /** True after [close] (including automatic release on node rebind/release or bridge close). */
+    /**
+     * True after [close] or once the underlying [LumenSurfaceBinding] is no longer bound.
+     *
+     * If the underlying [LumenSurfaceBinding] was unbound independently (for example when a
+     * borrowed [LumenSurfaceSession] closed first), observing [isClosed] releases the held
+     * `"background"` property reservation and bridge entry immediately so callers that guard
+     * `if (!isClosed)` never leave the `"background"` slot leaked.
+     */
     val isClosed: Boolean
         get() {
             ui.assertOwner()
-            return binding == null
+            val current = binding ?: return true
+            if (current.isBound) return false
+            close()
+            return true
         }
+
+    private fun requireActiveBinding(): LumenSurfaceBinding {
+        val current = checkNotNull(binding) { "Surface registration closed" }
+        if (!current.isBound) {
+            close()
+            error("Surface registration closed")
+        }
+        return current
+    }
 
     /** Updates the underlying surface [options]; throws if already closed. */
     fun update(options: LumenSurfaceOptions) {
         ui.assertOwner()
-        val current = checkNotNull(binding) { "Surface registration closed" }
+        val current = requireActiveBinding()
         if (lastOptions == options) return
         current.update(options)
         lastOptions = options
@@ -242,7 +287,7 @@ class SurfaceRegistration internal constructor(
     /** Updates surface [enhancements] in place; throws if already closed. */
     fun updateEnhancements(enhancements: LumenSurfaceEnhancements) {
         ui.assertOwner()
-        val current = checkNotNull(binding) { "Surface registration closed" }
+        val current = requireActiveBinding()
         if (lastEnhancements == enhancements) return
         current.updateEnhancements(enhancements)
         lastEnhancements = enhancements
@@ -251,13 +296,13 @@ class SurfaceRegistration internal constructor(
     /** Forwards quality/thermal [pressure] to the underlying Lumen binding; throws if closed. */
     fun setQualityPressure(pressure: Float) {
         ui.assertOwner()
-        checkNotNull(binding) { "Surface registration closed" }.setQualityPressure(pressure)
+        requireActiveBinding().setQualityPressure(pressure)
     }
 
     /** Notifies Lumen that the bound View's position changed; throws if closed. */
     fun notifyPositionChanged() {
         ui.assertOwner()
-        checkNotNull(binding) { "Surface registration closed" }.notifyPositionChanged()
+        requireActiveBinding().notifyPositionChanged()
     }
 
     /** Idempotently closes the Lumen surface binding and releases the `"background"` property slot. */

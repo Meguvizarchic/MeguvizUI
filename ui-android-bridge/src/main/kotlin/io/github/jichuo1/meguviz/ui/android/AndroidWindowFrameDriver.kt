@@ -14,6 +14,7 @@ import io.github.jichuo1.meguviz.android.runtime.core.Registration
 import io.github.jichuo1.meguviz.android.window.WindowSession
 import io.github.jichuo1.meguviz.ui.scheduler.FrameBudget
 import io.github.jichuo1.meguviz.ui.scheduler.FrameTicket
+import io.github.jichuo1.meguviz.ui.scheduler.FrameWorkReporter
 import io.github.jichuo1.meguviz.ui.scheduler.UiFrameDriver
 
 /**
@@ -143,7 +144,11 @@ class AndroidWindowFrameDriver(window: WindowSession, identity: Any, initiallyAt
             }
             throw primary
         }
-        return 1
+        return if (callback is FrameWorkReporter) {
+            if (callback.lastFrameWorkCount() > 0) 1 else 0
+        } else {
+            1
+        }
     }
 
     /**

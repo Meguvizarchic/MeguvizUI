@@ -95,7 +95,19 @@ private class OffsetListUpdateCallback(
 
 private class BindingEpoch {
     var value: Long = 0L
-    fun advance() { value++ }
+    var itemId: Long = RecyclerView.NO_ID
+    var cachedToken: (() -> Boolean)? = null
+
+    fun advance() {
+        value++
+        cachedToken = null
+    }
+
+    fun advance(newItemId: Long) {
+        value++
+        itemId = newItemId
+        cachedToken = null
+    }
 }
 
 private object StableIdValidator {
@@ -206,6 +218,7 @@ abstract class UiListAdapter<T : Any, H : RecyclerView.ViewHolder>(
     private val postLock = Any()
     private val bindings = IdentityHashMap<H, BindingEpoch>()
     private val attached = Collections.newSetFromMap(IdentityHashMap<RecyclerView, Boolean>())
+    private var partialBindHolder: H? = null
     private var items: List<T> = emptyList()
     private var itemIds = EMPTY_IDS
     private var failureHandler: ((Throwable) -> Unit)? = onDiffFailure
@@ -344,8 +357,23 @@ abstract class UiListAdapter<T : Any, H : RecyclerView.ViewHolder>(
     private fun bind(holder: H, position: Int, payloads: List<Any>) {
         assertOwner()
         check(!closed) { "UiListAdapter is already closed" }
-        val epoch = bindings[holder]
-        if (epoch != null) epoch.advance() else bindings[holder] = BindingEpoch()
+        val id = itemIds[position]
+        val existing = bindings[holder]
+        if (payloads.isNotEmpty() && existing != null && existing.itemId == id) {
+            val previous = partialBindHolder
+            partialBindHolder = holder
+            try {
+                bindPartial(holder, item(position), payloads)
+            } finally {
+                partialBindHolder = previous
+            }
+            return
+        }
+        if (existing != null) {
+            existing.advance(id)
+        } else {
+            bindings[holder] = BindingEpoch().also { it.itemId = id }
+        }
         onRebind(holder)
         if (closed) return
         if (payloads.isEmpty()) bindFull(holder, item(position)) else bindPartial(holder, item(position), payloads)
@@ -354,15 +382,30 @@ abstract class UiListAdapter<T : Any, H : RecyclerView.ViewHolder>(
     /** Release the previous item's UiSession bindings here, for example with UiSession.rebind(ref). */
     protected open fun onRebind(holder: H) = Unit
     protected abstract fun bindFull(holder: H, item: T)
-    /** Default is a full bind; callers overriding this must handle merged payloads. */
-    protected open fun bindPartial(holder: H, item: T, payloads: List<Any>) = bindFull(holder, item)
+    /**
+     * Default falls back to a full rebind ([onRebind] + [bindFull]); callers overriding this handle
+     * merged [payloads] in place without tearing down existing bindings when the holder stays bound
+     * to the same item ID.
+     */
+    protected open fun bindPartial(holder: H, item: T, payloads: List<Any>) {
+        if (partialBindHolder === holder) {
+            partialBindHolder = null
+            bindings[holder]?.let { it.advance(it.itemId) }
+            onRebind(holder)
+            if (closed) return
+        }
+        bindFull(holder, item)
+    }
 
     /** Capture after bind; check on the main thread before applying a delayed item result. */
     protected fun bindingToken(holder: H): () -> Boolean {
         assertOwner()
         val epoch = checkNotNull(bindings[holder]) { "Holder has not been bound" }
+        epoch.cachedToken?.let { return it }
         val captured = epoch.value
-        return { assertOwner(); !closed && bindings[holder] === epoch && epoch.value == captured }
+        val token: () -> Boolean = { assertOwner(); !closed && epoch.value == captured }
+        epoch.cachedToken = token
+        return token
     }
 
     final override fun onViewRecycled(holder: H) {

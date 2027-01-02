@@ -371,7 +371,9 @@ class SharedFrameDriver(
                 requeueDeferred(batchIds, batchCallbacks, count)
             }
             if (yielded) {
-                rotationCursor = (start + dispatched) and Int.MAX_VALUE
+                // requeueDeferred places deferred clients ahead of reentrant requests in ascending
+                // request-id order; reset to 0 so the first deferred client runs next frame.
+                rotationCursor = 0
             } else if (dispatched > 1) {
                 rotationCursor = (start + 1) and Int.MAX_VALUE
             }
