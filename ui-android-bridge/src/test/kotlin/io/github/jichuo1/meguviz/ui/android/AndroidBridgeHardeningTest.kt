@@ -410,4 +410,45 @@ class AndroidBridgeHardeningTest {
         driver.close()
         upstream.close()
     }
+
+    @Test
+    fun androidFrameDriverDeliverReportsZeroOnZeroBudgetSkipAndOneWhenWorkAdvances() {
+        val clock = FakeClock()
+        val upstream = FrameScheduler(clock, clock, { clock.errors += it }, 64)
+        val driver = AndroidFrameDriver(clock, upstream, Any())
+        val now = 20_000_000L
+        val scheduler = io.github.jichuo1.meguviz.ui.scheduler.UiScheduler(
+            driver,
+            clock::checkOwner,
+            16,
+            16,
+            16,
+            2_000_000L,
+            { now },
+        )
+        val tickCtor = io.github.jichuo1.meguviz.android.runtime.core.FrameTick::class.java.getDeclaredConstructor(
+            Long::class.javaPrimitiveType,
+            Long::class.javaPrimitiveType,
+            Long::class.javaObjectType,
+            Long::class.javaObjectType,
+        ).apply { isAccessible = true }
+        val deliverMethod = AndroidFrameDriver::class.java.getDeclaredMethod(
+            "deliver",
+            io.github.jichuo1.meguviz.android.runtime.core.FrameTick::class.java,
+        ).apply { isAccessible = true }
+
+        val ran = mutableListOf<Int>()
+        scheduler.submitCommand { ran += 1 }
+        val tightTick = tickCtor.newInstance(1L, now, now + 500_000L, null)
+        assertEquals(0, deliverMethod.invoke(driver, tightTick))
+        assertTrue(ran.isEmpty())
+
+        val roomyTick = tickCtor.newInstance(2L, now, now + 3_000_000L, null)
+        assertEquals(1, deliverMethod.invoke(driver, roomyTick))
+        assertEquals(listOf(1), ran)
+
+        scheduler.close()
+        driver.close()
+        upstream.close()
+    }
 }

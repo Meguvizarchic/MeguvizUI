@@ -35,6 +35,7 @@ class CloseRequest internal constructor() {
 
 private object SessionSupport {
     const val CLICK_PROPERTY_ID = "event:click"
+    const val MAX_SUPPRESSED = 8
     val REJECTED_CLOSED = SubmitResult.Rejected(RejectionReason.CLOSED)
 
     @Suppress("DEPRECATION")
@@ -213,6 +214,7 @@ class UiSession private constructor(
     private val sessionCleanup = mutableListOf<() -> Unit>()
     private class SessionListenerEntry(val action: () -> Unit, var active: Boolean = true)
     private var detachListeners: MutableList<SessionListenerEntry>? = null
+    private var reattachListeners: MutableList<SessionListenerEntry>? = null
     private var resourceListeners: MutableList<SessionListenerEntry>? = null
 
     private class CleanupEntry(
@@ -753,6 +755,25 @@ class UiSession private constructor(
     }
 
     /**
+     * Subscribes [listener] to run during [reattach] after transitioning back to
+     * [SessionState.ACTIVE] and advancing the attach epoch. Returns an idempotent [AutoCloseable]
+     * to unsubscribe. Main thread only; cleared automatically on [close].
+     */
+    fun onReattach(listener: () -> Unit): AutoCloseable {
+        requireActive()
+        val list = reattachListeners ?: mutableListOf<SessionListenerEntry>().also { reattachListeners = it }
+        val entry = SessionListenerEntry(listener)
+        list.add(entry)
+        return AutoCloseable {
+            assertOwner()
+            if (entry.active) {
+                entry.active = false
+                reattachListeners?.remove(entry)
+            }
+        }
+    }
+
+    /**
      * Subscribes [listener] to run during [invalidateResources] after the local resource epoch
      * advances. Returns an idempotent [AutoCloseable] to unsubscribe.
      * Main thread only; cleared automatically on [close].
@@ -936,6 +957,7 @@ class UiSession private constructor(
         }
         attachDomain.advance()
         state = SessionState.ACTIVE
+        notifyListeners(reattachListeners, stopIfNotActive = true)
     }
 
     /** Advances the session's local theme epoch and notifies [onResourcesChanged] listeners. Main thread only. */
@@ -1074,8 +1096,9 @@ class UiSession private constructor(
             }
         }
         try { runCleanup(sessionCleanup) } catch (t: Throwable) { record(t) }
-        detachListeners?.clear(); detachListeners = null
-        resourceListeners?.clear(); resourceListeners = null
+        clearListeners(detachListeners); detachListeners = null
+        clearListeners(reattachListeners); reattachListeners = null
+        clearListeners(resourceListeners); resourceListeners = null
         nodes.clear(); parentKeys.clear(); views.clear(); children.clear(); rootKeys?.clear(); rootKeys = null
         environmentValue = null; shared.authority = null
         val recorded = failures
@@ -1095,11 +1118,18 @@ class UiSession private constructor(
         throwCombined(failures)
     }
 
-    private fun notifyListeners(listeners: MutableList<SessionListenerEntry>?) {
+    private fun clearListeners(listeners: MutableList<SessionListenerEntry>?) {
+        if (listeners == null) return
+        for (i in listeners.indices) listeners[i].active = false
+        listeners.clear()
+    }
+
+    private fun notifyListeners(listeners: MutableList<SessionListenerEntry>?, stopIfNotActive: Boolean = false) {
         if (listeners == null || listeners.isEmpty()) return
         val pending = listeners.toList()
         var failures: MutableList<Throwable>? = null
         for (i in pending.indices) {
+            if (stopIfNotActive && state != SessionState.ACTIVE) break
             val entry = pending[i]
             if (!entry.active) continue
             try {
@@ -1107,6 +1137,7 @@ class UiSession private constructor(
             } catch (t: Throwable) {
                 if (failures == null) failures = mutableListOf()
                 failures.add(t)
+                if (SessionSupport.isFatal(t)) break
             }
         }
         failures?.let(::throwCombined)
@@ -1130,7 +1161,9 @@ class UiSession private constructor(
         val primary = failures.firstOrNull(SessionSupport::isFatal) ?: failures[0]
         for (i in failures.indices) {
             val failure = failures[i]
-            if (failure !== primary) primary.addSuppressed(failure)
+            if (failure !== primary && primary.suppressed.size < SessionSupport.MAX_SUPPRESSED) {
+                primary.addSuppressed(failure)
+            }
         }
         throw primary
     }

@@ -35,4 +35,5 @@
 }
 -keepclassmembers,allowobfuscation,allowshrinking class io.github.jichuo1.meguviz.ui.scheduler.ChoreographerFrameDriver {
     private io.github.jichuo1.meguviz.ui.scheduler.UiFrameDriver vsyncDriver;
+    private io.github.jichuo1.meguviz.ui.scheduler.ChoreographerFrameDriver$LegacySlot legacySlot;
 }

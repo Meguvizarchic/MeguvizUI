@@ -8,11 +8,16 @@
 
 package io.github.jichuo1.meguviz.ui.state
 
+import android.annotation.SuppressLint
+import android.annotation.TargetApi
+import android.os.BadParcelableException
+import android.os.Build
 import android.os.Bundle
 import android.view.View
 import android.view.ViewGroup
 import android.view.ViewTreeObserver
 import android.widget.EditText
+import io.github.jichuo1.meguviz.ui.BindingToken
 import io.github.jichuo1.meguviz.ui.SessionState
 import io.github.jichuo1.meguviz.ui.UiSession
 import io.github.jichuo1.meguviz.ui.ViewRef
@@ -56,33 +61,51 @@ class RestorationSnapshot(ids: Map<NodeIdentity, Int>, presentation: Map<NodeIde
         } }))
     }
 
+    @SuppressLint("UseRequiresApi")
+    @TargetApi(Build.VERSION_CODES.TIRAMISU)
+    private object RestorationBundleApi33 {
+        fun readNodes(bundle: Bundle): ArrayList<Bundle>? =
+            bundle.getParcelableArrayList("nodes", Bundle::class.java)
+    }
+
     companion object {
         /** Decodes a schema-1 [Bundle] produced by [toBundle]; rejects unknown schemas or malformed nodes. */
         @JvmStatic
         @Suppress("DEPRECATION")
         fun fromBundle(bundle: Bundle): RestorationSnapshot {
-            require(bundle.getInt("schema") == 1) { "Unknown restoration schema: ${bundle.getInt("schema")}" }
             val ids = linkedMapOf<NodeIdentity, Int>()
             val presentation = linkedMapOf<NodeIdentity, ViewPresentation>()
-            val nodes = requireNotNull(bundle.getParcelableArrayList<Bundle>("nodes")) {
-                "Restoration bundle is missing 'nodes' list"
-            }
-            require(nodes.size <= 10000) { "Restoration node limit exceeded: ${nodes.size} > 10000" }
-            for (i in 0 until nodes.size) {
-                val raw: Any? = nodes[i]
-                require(raw is Bundle) { "Invalid restoration node at index $i" }
-                val node = raw
-                val identity = NodeIdentity(
-                    requireNotNull(node.getString("path")) { "Restoration node[$i] is missing 'path'" },
-                    requireNotNull(node.getString("component")) { "Restoration node[$i] is missing 'component'" },
-                    node.getInt("componentSchema"),
-                )
-                require(ids.put(identity, node.getInt("id")) == null) { "Duplicate restoration node: '${identity.path}'" }
-                if (node.getBoolean("presentation")) presentation[identity] = ViewPresentation(
-                    node.getBoolean("focused"), node.getInt("scrollX"), node.getInt("scrollY"),
-                    if (node.containsKey("selectionStart")) node.getInt("selectionStart") else null,
-                    if (node.containsKey("selectionEnd")) node.getInt("selectionEnd") else null,
-                )
+            val previousLoader = bundle.classLoader
+            try {
+                bundle.classLoader = Bundle::class.java.classLoader
+                require(bundle.getInt("schema") == 1) { "Unknown restoration schema: ${bundle.getInt("schema")}" }
+                val list = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    RestorationBundleApi33.readNodes(bundle)
+                } else {
+                    bundle.getParcelableArrayList<Bundle>("nodes")
+                }
+                val nodes = requireNotNull(list) { "Restoration bundle is missing 'nodes' list" }
+                require(nodes.size <= 10000) { "Restoration node limit exceeded: ${nodes.size} > 10000" }
+                for (i in 0 until nodes.size) {
+                    val raw: Any? = nodes[i]
+                    require(raw is Bundle) { "Invalid restoration node at index $i" }
+                    val node = raw
+                    val identity = NodeIdentity(
+                        requireNotNull(node.getString("path")) { "Restoration node[$i] is missing 'path'" },
+                        requireNotNull(node.getString("component")) { "Restoration node[$i] is missing 'component'" },
+                        node.getInt("componentSchema"),
+                    )
+                    require(ids.put(identity, node.getInt("id")) == null) { "Duplicate restoration node: '${identity.path}'" }
+                    if (node.getBoolean("presentation")) presentation[identity] = ViewPresentation(
+                        node.getBoolean("focused"), node.getInt("scrollX"), node.getInt("scrollY"),
+                        if (node.containsKey("selectionStart")) node.getInt("selectionStart") else null,
+                        if (node.containsKey("selectionEnd")) node.getInt("selectionEnd") else null,
+                    )
+                }
+            } catch (error: BadParcelableException) {
+                throw IllegalArgumentException("Invalid restoration bundle payload: ${error.message}", error)
+            } finally {
+                bundle.classLoader = previousLoader
             }
             return RestorationSnapshot(ids, presentation)
         }
@@ -329,7 +352,13 @@ class ViewRestoration(private val session: UiSession, restored: RestorationSnaps
         cancelPending()
         if (saved.isEmpty()) return
         val expectedInput = interactionRevision
-        val pending = refs.map { (identity, ref) -> Triple(ref, ref.token(resources = true), saved[identity]) }
+        var pendingList: MutableList<PendingRestore>? = null
+        for ((identity, ref) in refs) {
+            val state = saved[identity] ?: continue
+            val list = pendingList ?: ArrayList<PendingRestore>().also { pendingList = it }
+            list.add(PendingRestore(identity, ref, ref.token(resources = true), state))
+        }
+        val pending = pendingList ?: return
         val initialObserver = root.viewTreeObserver
         lateinit var listener: ViewTreeObserver.OnGlobalLayoutListener
         val attachObserver = AttachObserver()
@@ -366,11 +395,13 @@ class ViewRestoration(private val session: UiSession, restored: RestorationSnaps
             }
             if (root.isLaidOut) {
                 cancel()
+                var appliedIdentities: MutableList<NodeIdentity>? = null
                 for (i in pending.indices) {
                     if (closed || interactionRevision != expectedInput || session.state != SessionState.ACTIVE) break
-                    val (ref, token, state) = pending[i]
-                    if (state != null && token.isCurrent()) {
-                        val view = ref.get()
+                    val entry = pending[i]
+                    if (entry.token.isCurrent()) {
+                        val state = entry.state
+                        val view = entry.ref.get()
                         view.scrollTo(state.scrollX, state.scrollY)
                         if (closed || interactionRevision != expectedInput || session.state != SessionState.ACTIVE) break
                         if (view is EditText && state.selectionStart != null && state.selectionEnd != null) {
@@ -381,10 +412,19 @@ class ViewRestoration(private val session: UiSession, restored: RestorationSnaps
                         }
                         if (closed || interactionRevision != expectedInput || session.state != SessionState.ACTIVE) break
                         if (state.focused) view.requestFocus()
+                        val applied = appliedIdentities ?: ArrayList<NodeIdentity>().also { appliedIdentities = it }
+                        applied.add(entry.identity)
                     }
                 }
-                if (session.state == SessionState.ACTIVE && !closed && interactionRevision == expectedInput) {
-                    saved = emptyMap()
+                val applied = appliedIdentities
+                if (!closed && !applied.isNullOrEmpty()) {
+                    if (applied.size == saved.size) {
+                        saved = emptyMap()
+                    } else {
+                        val remaining = LinkedHashMap(saved)
+                        for (i in applied.indices) remaining.remove(applied[i])
+                        saved = remaining
+                    }
                 }
             }
         }
@@ -404,6 +444,13 @@ class ViewRestoration(private val session: UiSession, restored: RestorationSnaps
         }
     }
 
+    private class PendingRestore(
+        val identity: NodeIdentity,
+        val ref: ViewRef<*>,
+        val token: BindingToken,
+        val state: ViewPresentation,
+    )
+
     private class AttachObserver : View.OnAttachStateChangeListener {
         var mergedObserver: ViewTreeObserver? = null
         var listener: ViewTreeObserver.OnGlobalLayoutListener? = null
@@ -413,10 +460,20 @@ class ViewRestoration(private val session: UiSession, restored: RestorationSnaps
             if (!canceled) {
                 val previous = mergedObserver
                 val current = view.viewTreeObserver
-                if (previous != null && previous !== current && previous.isAlive) {
-                    listener?.let(previous::removeOnGlobalLayoutListener)
+                if (previous !== current) {
+                    val cb = listener
+                    if (cb != null) {
+                        if (previous != null && previous.isAlive) {
+                            previous.removeOnGlobalLayoutListener(cb)
+                        }
+                        if (current.isAlive) {
+                            // Deduplicate in case Android already merged the floating VTO into current.
+                            current.removeOnGlobalLayoutListener(cb)
+                            current.addOnGlobalLayoutListener(cb)
+                        }
+                    }
+                    mergedObserver = current
                 }
-                mergedObserver = current
             }
         }
 

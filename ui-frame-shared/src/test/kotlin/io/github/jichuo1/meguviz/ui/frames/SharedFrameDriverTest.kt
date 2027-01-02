@@ -552,4 +552,72 @@ class SharedFrameDriverTest {
         assertEquals(1, driver.pendingCount)
         driver.close()
     }
+
+    @Test fun zeroWorkReporterClientDoesNotStarveSiblingAndFatalErrorAbortsFanoutAndLegacyCtorSurvives() {
+        val source = FakeSource()
+        var clock = 1_000_000L
+        val driver = SharedFrameDriver(source, "test.shared", ownerCheck = {}, nanoTime = { clock })
+        val ran = mutableListOf<String>()
+
+        val zeroWorkClient = object : (FrameBudget) -> Unit, io.github.jichuo1.meguviz.ui.scheduler.FrameWorkReporter {
+            override fun invoke(budget: FrameBudget) {
+                ran += "zero"
+                // Enter the 1ms reserve tail (isDeadlineExhausted == true) while still before hard deadline.
+                clock = budget.deadlineNanos!! - 500_000L
+            }
+            override fun lastFrameWorkCount(): Int = 0
+        }
+        driver.requestFrame(zeroWorkClient)
+        driver.requestFrame { ran += "sibling" }
+        source.emit(FrameBudget(frameTimeNanos = clock, deadlineNanos = clock + 2_000_000L, estimated = false, source = "test"))
+        assertEquals("zero-work first client must not defer sibling client before hard deadline", listOf("zero", "sibling"), ran)
+
+        // Past hard deadline (now >= deadline), even a zero-work first client must yield remaining clients.
+        val lateRan = mutableListOf<String>()
+        val lateZeroWork = object : (FrameBudget) -> Unit, io.github.jichuo1.meguviz.ui.scheduler.FrameWorkReporter {
+            override fun invoke(budget: FrameBudget) {
+                lateRan += "zero"
+                clock = budget.deadlineNanos!!
+            }
+            override fun lastFrameWorkCount(): Int = 0
+        }
+        driver.requestFrame(lateZeroWork)
+        driver.requestFrame { lateRan += "late-sibling" }
+        source.emit(FrameBudget(frameTimeNanos = clock, deadlineNanos = clock + 2_000_000L, estimated = false, source = "test"))
+        assertEquals("hard deadline must yield remaining clients even after zero-work client", listOf("zero"), lateRan)
+        assertEquals(1, driver.pendingCount)
+        source.emit(FrameBudget(frameTimeNanos = clock, source = "test"))
+        assertEquals(listOf("zero", "late-sibling"), lateRan)
+
+        // Fatal error aborts remaining clients immediately without re-arming and clears pending active callbacks.
+        val afterFatal = mutableListOf<String>()
+        val linkage = LinkageError("fatal linkage")
+        driver.requestFrame {
+            afterFatal += "first"
+            driver.requestFrame { afterFatal += "reentrant-dropped" }
+            throw linkage
+        }
+        driver.requestFrame { afterFatal += "second" }
+        val thrown = assertThrows(LinkageError::class.java) {
+            source.emit(FrameBudget(frameTimeNanos = clock, source = "test"))
+        }
+        assertSame(linkage, thrown)
+        assertEquals(listOf("first"), afterFatal)
+        assertEquals(0, driver.pendingCount)
+        driver.close()
+
+        // Confirm legacy 3-arg constructor and Kotlin $default bridge remain intact.
+        SharedFrameDriver::class.java.getConstructor(
+            FrameSource::class.java,
+            String::class.java,
+            Function0::class.java,
+        )
+        SharedFrameDriver::class.java.getDeclaredConstructor(
+            FrameSource::class.java,
+            String::class.java,
+            Function0::class.java,
+            Int::class.javaPrimitiveType,
+            kotlin.jvm.internal.DefaultConstructorMarker::class.java,
+        )
+    }
 }

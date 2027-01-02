@@ -483,6 +483,9 @@ public final class io.github.jichuo1.meguviz.ui.UiSession implements java.lang.A
   public final java.lang.AutoCloseable onDetach(kotlin.jvm.functions.Function0<kotlin.Unit>);
     descriptor: (Lkotlin/jvm/functions/Function0;)Ljava/lang/AutoCloseable;
 
+  public final java.lang.AutoCloseable onReattach(kotlin.jvm.functions.Function0<kotlin.Unit>);
+    descriptor: (Lkotlin/jvm/functions/Function0;)Ljava/lang/AutoCloseable;
+
   public final java.lang.AutoCloseable onResourcesChanged(kotlin.jvm.functions.Function0<kotlin.Unit>);
     descriptor: (Lkotlin/jvm/functions/Function0;)Ljava/lang/AutoCloseable;
 
@@ -1129,6 +1132,9 @@ public final class io.github.jichuo1.meguviz.ui.scheduler.UiScheduler implements
 
   public final int getPendingCommandCount();
     descriptor: ()I
+
+  public final long getOwnerQueueClearEpoch();
+    descriptor: ()J
 
   public final io.github.jichuo1.meguviz.ui.scheduler.SchedulerCounters getCounters();
     descriptor: ()Lio/github/jichuo1/meguviz/ui/scheduler/SchedulerCounters;

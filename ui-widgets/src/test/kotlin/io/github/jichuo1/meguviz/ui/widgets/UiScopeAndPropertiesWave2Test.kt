@@ -496,4 +496,130 @@ class UiScopeAndPropertiesWave2Test {
             session.close()
         }
     }
+
+    private class FakeTagFrameLayout(context: Context) : FrameLayout(context) {
+        var tags: MutableMap<Int, Any?>? = null
+        override fun setTag(key: Int, tag: Any?) {
+            val map = tags ?: HashMap<Int, Any?>().also { tags = it }
+            if (tag == null) map.remove(key) else map[key] = tag
+        }
+
+        override fun getTag(key: Int): Any? = tags?.get(key)
+    }
+
+    private fun setupApi29AnchoredScope(
+        hookCtor: java.lang.reflect.Constructor<*>,
+        retainForActivity: java.lang.reflect.Method,
+        unregister: java.lang.reflect.Method,
+        openedMap: MutableMap<Activity, WeakReference<UiScope>>,
+        activity: Activity,
+    ): Triple<Any, WeakReference<UiScope>, WeakReference<UiSession>> {
+        val session = newSession(activity)
+        val scope = UiScope(session, allocateUnsafe(FakeFrameLayout::class.java) as FrameLayout)
+        val hook = hookCtor.newInstance(activity, scope)
+        retainForActivity.invoke(hook, scope)
+        session.onClose { unregister.invoke(hook) }
+        openedMap[activity] = WeakReference(scope)
+        return Triple(hook, WeakReference(scope), WeakReference(session))
+    }
+
+    private fun setupApi27RootAnchoredScope(
+        hookCtor: java.lang.reflect.Constructor<*>,
+        retainOnRoot: java.lang.reflect.Method,
+        unregister: java.lang.reflect.Method,
+        openedMap: MutableMap<Activity, WeakReference<UiScope>>,
+        activity: Activity,
+    ): Pair<Any, Pair<FrameLayout, Pair<WeakReference<UiScope>, WeakReference<UiSession>>>> {
+        val session = newSession(activity)
+        val root = allocateUnsafe(FakeTagFrameLayout::class.java) as FakeTagFrameLayout
+        val scope = UiScope(session, root)
+        val hook = hookCtor.newInstance(activity, scope)
+        retainOnRoot.invoke(hook, scope)
+        session.onClose { unregister.invoke(hook) }
+        openedMap[activity] = WeakReference(scope)
+        return hook to (root to (WeakReference(scope) to WeakReference(session)))
+    }
+
+    @Test
+    @Suppress("UNCHECKED_CAST")
+    fun activityDestroyHookAnchorsScopeWithoutLocalSessionRefOnApi29AndApi27WithoutLeaking() {
+        val hookClass = Class.forName("io.github.jichuo1.meguviz.ui.widgets.ActivityDestroyHook")
+        val hookCtor = hookClass.getDeclaredConstructor(Activity::class.java, UiScope::class.java)
+            .apply { isAccessible = true }
+        val retainForActivity = hookClass.getDeclaredMethod("retainForActivity", UiScope::class.java)
+            .apply { isAccessible = true }
+        val retainOnRoot = hookClass.getDeclaredMethod("retainOnRoot", UiScope::class.java)
+            .apply { isAccessible = true }
+        val retainedScopeField = hookClass.getDeclaredField("retainedScope").apply { isAccessible = true }
+        val onDestroyed = hookClass.getMethod("onActivityDestroyed", Activity::class.java)
+        val unregister = hookClass.getDeclaredMethod("unregister").apply { isAccessible = true }
+
+        val openedClass = Class.forName("io.github.jichuo1.meguviz.ui.widgets.OpenedScopes")
+        val openedInstance = openedClass.getDeclaredField("INSTANCE").apply { isAccessible = true }.get(null)
+        val openedMap = openedClass.getDeclaredMethod("getMap").apply { isAccessible = true }
+            .invoke(openedInstance) as MutableMap<Activity, WeakReference<UiScope>>
+
+        // API 29+: no strong local UiScope OR UiSession reference; hook strongly anchors scope while Activity lives.
+        run {
+            val activity = allocateUnsafe(FakeActivity::class.java) as FakeActivity
+            val (hook, scopeWeak, sessionWeak) = setupApi29AnchoredScope(
+                hookCtor, retainForActivity, unregister, openedMap, activity,
+            )
+            repeat(6) {
+                System.gc()
+                Thread.sleep(10)
+            }
+            assertNotNull("API 29+ Activity-anchored hook must keep UiScope alive without local session ref", scopeWeak.get())
+            assertNotNull("API 29+ Activity-anchored hook must keep UiSession alive without local session ref", sessionWeak.get())
+            assertSame(scopeWeak.get(), openedMap[activity]?.get())
+
+            onDestroyed.invoke(hook, activity)
+            assertNull("retainedScope must be nulled on destroy", retainedScopeField.get(hook))
+            assertNull(openedMap[activity])
+            assertTrue("UiScope must be GC-collectible after onActivityDestroyed", forceGcUntil { scopeWeak.get() == null })
+            assertTrue("UiSession must be GC-collectible after onActivityDestroyed", forceGcUntil { sessionWeak.get() == null })
+        }
+
+        // API 27-28: Application-held hook keeps NO strong Activity/Scope ref; root view tag keeps scope alive.
+        run {
+            val activity = allocateUnsafe(FakeActivity::class.java) as FakeActivity
+            val (hook, rest) = setupApi27RootAnchoredScope(
+                hookCtor, retainOnRoot, unregister, openedMap, activity,
+            )
+            val (root, refs) = rest
+            val (scopeWeak, sessionWeak) = refs
+            assertNull("API 27-28 hook must never hold strong retainedScope on Application", retainedScopeField.get(hook))
+            repeat(6) {
+                System.gc()
+                Thread.sleep(10)
+            }
+            assertNotNull("API 27-28 root tag must keep UiScope alive without local session ref", scopeWeak.get())
+            assertNotNull("API 27-28 root tag must keep UiSession alive without local session ref", sessionWeak.get())
+            assertNotNull(root.getTag(R.id.meguviz_ui_scope_anchor))
+
+            onDestroyed.invoke(hook, activity)
+            assertNull("root tag anchor must be cleared on destroy", root.getTag(R.id.meguviz_ui_scope_anchor))
+            assertNull(openedMap[activity])
+            assertTrue("UiScope must be GC-collectible after destroy clears root tag", forceGcUntil { scopeWeak.get() == null })
+            assertTrue("UiSession must be GC-collectible after destroy clears root tag", forceGcUntil { sessionWeak.get() == null })
+        }
+
+        // API 27-28: hook held by Application does not pin a GC'd Activity.
+        run {
+            fun createWithWeakActivity(): Pair<Any, Pair<FrameLayout, WeakReference<Activity>>> {
+                val transientActivity = allocateUnsafe(FakeActivity::class.java) as FakeActivity
+                val (hook, rest) = setupApi27RootAnchoredScope(
+                    hookCtor, retainOnRoot, unregister, openedMap, transientActivity,
+                )
+                return hook to (rest.first to WeakReference(transientActivity))
+            }
+            val (hook, pair) = createWithWeakActivity()
+            val (root, activityWeak) = pair
+            // Drop root's scope anchor via explicit close and verify Activity is collectible while hook lives.
+            (root.getTag(R.id.meguviz_ui_scope_anchor) as UiScope).close()
+            assertNull(root.getTag(R.id.meguviz_ui_scope_anchor))
+            assertTrue("Application-held hook must not retain Activity", forceGcUntil { activityWeak.get() == null })
+            assertNotNull(hook)
+        }
+    }
 }

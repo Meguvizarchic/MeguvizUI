@@ -11,6 +11,7 @@ package io.github.jichuo1.meguviz.ui.frames
 import android.os.Looper
 import io.github.jichuo1.meguviz.ui.scheduler.FrameBudget
 import io.github.jichuo1.meguviz.ui.scheduler.FrameTicket
+import io.github.jichuo1.meguviz.ui.scheduler.FrameWorkReporter
 import io.github.jichuo1.meguviz.ui.scheduler.UiFrameDriver
 
 /**
@@ -98,11 +99,30 @@ private object SharedDriverMainThread {
  *   An `Error` from the source is still rethrown.
  * - Only text is retained for diagnostics; no Throwable or client reference is kept.
  */
-class SharedFrameDriver(
+class SharedFrameDriver private constructor(
     private val source: FrameSource,
-    override val owner: String = "meguviz.ui.shared-frame",
-    private val ownerCheck: () -> Unit = ::assertMainThread,
+    override val owner: String,
+    private val ownerCheck: () -> Unit,
+    private val nanoTime: () -> Long,
+    @Suppress("UNUSED_PARAMETER") marker: Boolean,
 ) : UiFrameDriver, AutoCloseable {
+    /** Three-argument constructor matching the original binary signature and `$default` bridge. */
+    constructor(
+        source: FrameSource,
+        owner: String = "meguviz.ui.shared-frame",
+        ownerCheck: () -> Unit = ::assertMainThread,
+    ) : this(source, owner, ownerCheck, System::nanoTime, false)
+
+    /**
+     * Additive four-argument constructor accepting a custom monotonic clock while keeping the
+     * 3-argument constructor and its `$default` synthetic ABI unchanged.
+     */
+    constructor(
+        source: FrameSource,
+        owner: String,
+        ownerCheck: () -> Unit,
+        nanoTime: () -> Long,
+    ) : this(source, owner, ownerCheck, nanoTime, false)
     /** Next-frame requests in strictly ascending request-id order. Swapped with snapshot each frame. */
     private var activeIds = LongArray(INITIAL_CAPACITY)
     private var activeCallbacks = arrayOfNulls<((FrameBudget) -> Unit)?>(INITIAL_CAPACITY)
@@ -348,26 +368,41 @@ class SharedFrameDriver(
             val deadline = if (budget.estimated) null else budget.deadlineNanos
             val start = if (count <= 1) 0 else rotationCursor % count
             var dispatched = 0
+            var workedCount = 0
             var yielded = false
+            var fatalAborted = false
             for (offset in 0 until count) {
                 // A callback may close the driver; stop handing out frames and let finally clear.
                 if (closed) break
                 val idx = if (start + offset < count) start + offset else start + offset - count
                 val callback = batchCallbacks[idx] ?: continue
-                if (dispatched > 0 && deadline != null && isDeadlineExhausted(deadline, System.nanoTime())) {
-                    yielded = true
-                    break
+                if (deadline != null && (workedCount > 0 || dispatched > 0)) {
+                    val now = nanoTime()
+                    if ((workedCount > 0 && isDeadlineExhausted(deadline, now)) || (dispatched > 0 && now >= deadline)) {
+                        yielded = true
+                        break
+                    }
                 }
                 batchCallbacks[idx] = null
                 dispatched++
                 try {
                     callback(budget)
+                    if (callback !is FrameWorkReporter || callback.lastFrameWorkCount() > 0) {
+                        workedCount++
+                    }
                 } catch (failure: Throwable) {
                     lastFailure = "${failure.javaClass.name}: ${failure.message}"
-                    if (failure is Error) firstError = combineError(firstError, failure)
+                    if (failure is Error) {
+                        firstError = combineError(firstError, failure)
+                        if (isFatal(failure)) {
+                            fatalAborted = true
+                            break
+                        }
+                    }
+                    workedCount++
                 }
             }
-            if (yielded && !closed) {
+            if (!fatalAborted && yielded && !closed) {
                 requeueDeferred(batchIds, batchCallbacks, count)
             }
             if (yielded) {
@@ -383,6 +418,7 @@ class SharedFrameDriver(
             snapshotCallbacks.fill(null, 0, snapshotSize)
             snapshotSize = 0
             dispatching = false
+            val fatal = firstError
             if (closed) {
                 activeCallbacks.fill(null, 0, activeSize)
                 activeSize = 0
@@ -391,6 +427,10 @@ class SharedFrameDriver(
                 activeCallbacks = EMPTY_SHARED_CALLBACKS
                 snapshotIds = EMPTY_SHARED_IDS
                 snapshotCallbacks = EMPTY_SHARED_CALLBACKS
+            } else if (fatal != null && isFatal(fatal)) {
+                activeCallbacks.fill(null, 0, activeSize)
+                activeSize = 0
+                activeLive = 0
             } else {
                 maybeShrinkIdleBuffers(count)
                 try {
@@ -468,10 +508,10 @@ class SharedFrameDriver(
         if (current == null) return next
         if (current === next) return current
         if (isFatal(next) && !isFatal(current)) {
-            next.addSuppressed(current)
+            if (next.suppressed.size < MAX_SUPPRESSED) next.addSuppressed(current)
             return next
         }
-        current.addSuppressed(next)
+        if (current.suppressed.size < MAX_SUPPRESSED) current.addSuppressed(next)
         return current
     }
 
@@ -485,6 +525,7 @@ class SharedFrameDriver(
         private const val DEADLINE_RESERVE_NANOS = 1_000_000L
         private const val SHRINK_THRESHOLD = 32
         private const val SHRINK_HYSTERESIS_FRAMES = 8
+        private const val MAX_SUPPRESSED = 8
 
         private fun assertMainThread() {
             SharedDriverMainThread.assertMainThread()
