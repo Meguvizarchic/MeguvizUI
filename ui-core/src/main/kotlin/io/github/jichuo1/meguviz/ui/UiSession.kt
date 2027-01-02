@@ -211,6 +211,9 @@ class UiSession private constructor(
     // Lazily allocated O(1) duplicate checker for unparented borrowed roots.
     private var rootKeys: HashSet<String>? = null
     private val sessionCleanup = mutableListOf<() -> Unit>()
+    private class SessionListenerEntry(val action: () -> Unit, var active: Boolean = true)
+    private var detachListeners: MutableList<SessionListenerEntry>? = null
+    private var resourceListeners: MutableList<SessionListenerEntry>? = null
 
     private class CleanupEntry(
         var chain: CleanupChain?,
@@ -393,8 +396,17 @@ class UiSession private constructor(
     init { assertOwner() }
 
     /** Verifies the caller is on the session's owner (main) thread; throws [IllegalStateException] otherwise. */
-    fun assertOwner() { check(Thread.currentThread() === ownerThread) { "UI operation requires the main thread" } }
-    private fun requireActive() { assertOwner(); check(state == SessionState.ACTIVE && !closeRequested.get() && scheduler.state == SchedulerState.ACTIVE) { "Session is not active" } }
+    fun assertOwner() {
+        check(Thread.currentThread() === ownerThread) {
+            "UI operation requires the main thread (current=${Thread.currentThread().name}, owner=${ownerThread.name})"
+        }
+    }
+    private fun requireActive() {
+        assertOwner()
+        check(state == SessionState.ACTIVE && !closeRequested.get() && scheduler.state == SchedulerState.ACTIVE) {
+            "Session is not active (state=$state, closeRequested=${closeRequested.get()}, schedulerState=${scheduler.state}, thread=${Thread.currentThread().name})"
+        }
+    }
 
     /**
      * Creates, configures, attaches, and registers a managed View under [parent] with sibling [key].
@@ -439,7 +451,9 @@ class UiSession private constructor(
     fun <V : View> borrow(view: V, key: ViewKey, component: ComponentType<V>): ViewRef<V> {
         requireActive()
         check(!views.containsKey(view)) { "View already managed: this exact View instance (${view.javaClass.name}) is already mounted or borrowed by this session. Mount a View once; release its ref first with session.release(ref), or use a separate View." }
-        require(component.viewClass.isInstance(view))
+        require(component.viewClass.isInstance(view)) {
+            "Borrowed view type ${view.javaClass.name} does not match component '${component.id}' (${component.viewClass.name})"
+        }
         val parent = view.parent as? ViewGroup
         if (parent != null) {
             reserve(parent, key)
@@ -465,8 +479,12 @@ class UiSession private constructor(
     ): ViewRef<V> {
         requireActive()
         require(view.parent == null) { "Explicitly detach before transferring; UI never steals an external child" }
-        require(component.viewClass.isInstance(view))
-        check(!views.containsKey(view))
+        require(component.viewClass.isInstance(view)) {
+            "Transferred view type ${view.javaClass.name} does not match component '${component.id}' (${component.viewClass.name})"
+        }
+        check(!views.containsKey(view)) {
+            "View already managed: this exact View instance (${view.javaClass.name}) for key='${key.value}' (state=$state, thread=${Thread.currentThread().name})"
+        }
         reserve(parent, key)
         try {
             policy.attach(parent, view, params)
@@ -538,11 +556,22 @@ class UiSession private constructor(
 
     /** The owner, session, disposal and release checks every reference use starts with; one lookup. */
     private fun nodeOf(ref: ViewRef<*>): Node {
-        assertOwner(); check(ref.session === this); check(state != SessionState.DISPOSED)
-        return checkNotNull(nodes[ref.identity]) { "View reference released" }
+        assertOwner()
+        check(ref.session === this) {
+            "ViewRef belongs to a different UiSession (key='${ref.key.value}', identity=${ref.identity}, state=$state, thread=${Thread.currentThread().name})"
+        }
+        check(state != SessionState.DISPOSED) {
+            "Session is disposed (key='${ref.key.value}', identity=${ref.identity}, thread=${Thread.currentThread().name})"
+        }
+        return checkNotNull(nodes[ref.identity]) {
+            "View reference released (key='${ref.key.value}', identity=${ref.identity}, state=$state, thread=${Thread.currentThread().name})"
+        }
     }
 
-    internal fun <V : View> resolve(ref: ViewRef<V>): V = requireNotNull(ref.component.viewClass.cast(nodeOf(ref).view))
+    internal fun <V : View> resolve(ref: ViewRef<V>): V =
+        requireNotNull(ref.component.viewClass.cast(nodeOf(ref).view)) {
+            "Resolved view is null for key='${ref.key.value}' (${ref.component.viewClass.name})"
+        }
 
     /**
      * Captures the current binding, attach, theme and resource identity of [ref].
@@ -583,7 +612,9 @@ class UiSession private constructor(
     fun <V : View, T> bind(ref: ViewRef<V>, property: PropertySpec<V, T>): PropertyBinding<V, T> {
         requireActive()
         val node = nodeOf(ref)
-        check(node.addProperty(property.id)) { "Property already owned: ${property.id}" }
+        check(node.addProperty(property.id)) {
+            "Property already owned: '${property.id}' on key='${node.key.value}' (state=$state, thread=${Thread.currentThread().name})"
+        }
         var cleanupEntry: CleanupEntry? = null
         val binding = PropertyBinding(ref, property) {
             val entry = cleanupEntry
@@ -599,9 +630,56 @@ class UiSession private constructor(
     fun <V : View> reserveProperties(ref: ViewRef<V>, ids: Set<String>): AutoCloseable {
         requireActive()
         val node = nodeOf(ref)
-        val snapshot = if (ids.isEmpty()) emptySet() else ids.toSet()
+        val size = ids.size
+        if (size == 0) {
+            var closed = false
+            var cleanupEntry: CleanupEntry? = null
+            val release = {
+                assertOwner()
+                if (!closed) {
+                    closed = true
+                    val entry = cleanupEntry
+                    cleanupEntry = null
+                    entry?.unlink()
+                }
+                Unit
+            }
+            cleanupEntry = node.addCleanup(release)
+            return AutoCloseable(release)
+        }
+        if (size == 1) {
+            val singleId = java.util.Objects.requireNonNull(ids.iterator().next(), "Property id must not be null")
+            require(singleId.isNotBlank()) { "Property id must not be blank (key='${node.key.value}')" }
+            check(!node.hasProperty(singleId)) {
+                "Conflicting visual property owner for '$singleId' on key='${node.key.value}' (state=$state, thread=${Thread.currentThread().name})"
+            }
+            node.addProperty(singleId)
+            var closed = false
+            var cleanupEntry: CleanupEntry? = null
+            val release = {
+                assertOwner()
+                if (!closed) {
+                    closed = true
+                    val entry = cleanupEntry
+                    cleanupEntry = null
+                    entry?.unlink()
+                    nodes[ref.identity]?.removeProperty(singleId)
+                }
+                Unit
+            }
+            cleanupEntry = node.addCleanup(release)
+            return AutoCloseable(release)
+        }
+        val snapshot = HashSet<String>(size * 2)
+        for (raw in ids) {
+            val id = java.util.Objects.requireNonNull(raw, "Property id must not be null")
+            require(id.isNotBlank()) { "Property id must not be blank (key='${node.key.value}')" }
+            snapshot.add(id)
+        }
         for (id in snapshot) {
-            check(!node.hasProperty(id)) { "Conflicting visual property owner" }
+            check(!node.hasProperty(id)) {
+                "Conflicting visual property owner for '$id' on key='${node.key.value}' (state=$state, thread=${Thread.currentThread().name})"
+            }
         }
         for (id in snapshot) node.addProperty(id)
         var closed = false
@@ -637,12 +715,54 @@ class UiSession private constructor(
     /** Registers a session-scoped cleanup callback invoked during [close]. Main thread only. */
     fun onClose(cleanup: () -> Unit) { requireActive(); sessionCleanup += cleanup }
 
+    /**
+     * Subscribes [listener] to run during [detach] after transitioning to [SessionState.DETACHED]
+     * and before [scheduler] is paused. Returns an idempotent [AutoCloseable] to unsubscribe.
+     * Main thread only; cleared automatically on [close].
+     */
+    fun onDetach(listener: () -> Unit): AutoCloseable {
+        requireActive()
+        val list = detachListeners ?: mutableListOf<SessionListenerEntry>().also { detachListeners = it }
+        val entry = SessionListenerEntry(listener)
+        list.add(entry)
+        return AutoCloseable {
+            assertOwner()
+            if (entry.active) {
+                entry.active = false
+                detachListeners?.remove(entry)
+            }
+        }
+    }
+
+    /**
+     * Subscribes [listener] to run during [invalidateResources] after the local resource epoch
+     * advances. Returns an idempotent [AutoCloseable] to unsubscribe.
+     * Main thread only; cleared automatically on [close].
+     */
+    fun onResourcesChanged(listener: () -> Unit): AutoCloseable {
+        requireActive()
+        val list = resourceListeners ?: mutableListOf<SessionListenerEntry>().also { resourceListeners = it }
+        val entry = SessionListenerEntry(listener)
+        list.add(entry)
+        return AutoCloseable {
+            assertOwner()
+            if (entry.active) {
+                entry.active = false
+                resourceListeners?.remove(entry)
+            }
+        }
+    }
+
     /** Caller explicitly grants this listener slot. Externally replaced listeners must revoke first. */
     fun <V : View> click(ref: ViewRef<V>, action: (V) -> Unit): AutoCloseable {
         requireActive()
         val node = nodeOf(ref)
-        val resolvedView = requireNotNull(ref.component.viewClass.cast(node.view))
-        check(node.addProperty(SessionSupport.CLICK_PROPERTY_ID)) { "Conflicting visual property owner" }
+        val resolvedView = requireNotNull(ref.component.viewClass.cast(node.view)) {
+            "Click target view is null for key='${ref.key.value}' (${ref.component.viewClass.name})"
+        }
+        check(node.addProperty(SessionSupport.CLICK_PROPERTY_ID)) {
+            "Conflicting visual property owner for '${SessionSupport.CLICK_PROPERTY_ID}' on key='${node.key.value}' (state=$state, thread=${Thread.currentThread().name})"
+        }
         val binding = node.bindingDomainOrCreate().token()
         var view: V? = resolvedView
         var closed = false
@@ -710,27 +830,59 @@ class UiSession private constructor(
         failures?.let(::throwCombined)
     }
 
-    /** Moves the session to [SessionState.DETACHED], advances attach epoch, and pauses [scheduler]. */
+    /** Moves the session to [SessionState.DETACHED], advances attach epoch, notifies [onDetach] listeners, and pauses [scheduler]. */
     fun detach() {
-        assertOwner(); check(state != SessionState.DISPOSED)
+        assertOwner()
+        check(state != SessionState.DISPOSED) {
+            "Cannot detach a disposed session (thread=${Thread.currentThread().name})"
+        }
         if (state == SessionState.DETACHED) return
-        state = SessionState.DETACHED; attachDomain.advance(); scheduler.pause()
+        state = SessionState.DETACHED
+        attachDomain.advance()
+        var failures: MutableList<Throwable>? = null
+        fun record(t: Throwable) {
+            val list = failures ?: mutableListOf<Throwable>().also { failures = it }
+            list.add(t)
+        }
+        try {
+            notifyListeners(detachListeners)
+        } catch (t: Throwable) {
+            record(t)
+        } finally {
+            try {
+                scheduler.pause()
+            } catch (t: Throwable) {
+                record(t)
+            }
+        }
+        failures?.let(::throwCombined)
     }
 
     /**
      * Returns a [SessionState.DETACHED] session to [SessionState.ACTIVE] and advances attach epoch.
      *
      * Resumes a `PAUSED` scheduler or accepts one already explicitly recovered to `ACTIVE`; an
-     * unrecovered `FAULTED` scheduler is still refused. Main thread only.
+     * unrecovered `FAULTED` scheduler or a session with [requestClose] pending is refused.
+     * Main thread only.
      */
     fun reattach() {
         assertOwner()
-        check(state == SessionState.DETACHED)
+        check(state == SessionState.DETACHED) {
+            "Cannot reattach session in state=$state (closeRequested=${closeRequested.get()}, thread=${Thread.currentThread().name})"
+        }
+        check(!closeRequested.get()) {
+            "Session close has been requested; cannot reattach (state=$state, thread=${Thread.currentThread().name})"
+        }
         if (scheduler.state == SchedulerState.PAUSED) {
             scheduler.resume()
         } else {
             // Allow reattach after a scheduler that was FAULTED before detach has been explicitly recovered.
-            check(scheduler.state == SchedulerState.ACTIVE) { "Only a paused scheduler can resume" }
+            check(scheduler.state == SchedulerState.ACTIVE) {
+                "Only a paused or recovered active scheduler can reattach (schedulerState=${scheduler.state}, sessionState=$state, thread=${Thread.currentThread().name})"
+            }
+        }
+        check(!closeRequested.get() && state == SessionState.DETACHED) {
+            "Session closed or changed state during reattach (state=$state, closeRequested=${closeRequested.get()}, thread=${Thread.currentThread().name})"
         }
         attachDomain.advance()
         state = SessionState.ACTIVE
@@ -740,10 +892,16 @@ class UiSession private constructor(
     fun invalidateTheme() { requireActive(); themeDomain.advance() }
 
     /**
-     * Advances the local resource epoch. Throws when an upstream [CreationEnvironment.resourceAuthority]
-     * is installed; invalidate the upstream authority instead. Main thread only.
+     * Advances the local resource epoch and notifies [onResourcesChanged] listeners. Throws when an
+     * upstream [CreationEnvironment.resourceAuthority] is installed; invalidate the upstream
+     * authority instead. Main thread only.
      */
-    fun invalidateResources() { requireActive(); check(environment.resourceAuthority == null) { "Invalidate the upstream resource authority" }; resourceDomain.advance() }
+    fun invalidateResources() {
+        requireActive()
+        check(environment.resourceAuthority == null) { "Invalidate the upstream resource authority" }
+        resourceDomain.advance()
+        notifyListeners(resourceListeners)
+    }
 
     /**
      * Recursively releases [ref] and its managed subtree, runs all node cleanups in reverse order,
@@ -751,7 +909,10 @@ class UiSession private constructor(
      * [NativeOwnership.TRANSFERRED] Views from their parents. Main thread only.
      */
     fun release(ref: ViewRef<*>) {
-        assertOwner(); check(ref.session === this)
+        assertOwner()
+        check(ref.session === this) {
+            "Cannot release ViewRef belonging to a different UiSession (key='${ref.key.value}', identity=${ref.identity}, state=$state, thread=${Thread.currentThread().name})"
+        }
         // A subtree release recurses through every child; discardInvalid scans the whole pending
         // queue, so only the outermost release runs it. Children are covered by that scan.
         releaseDepth++
@@ -859,6 +1020,8 @@ class UiSession private constructor(
             }
         }
         try { runCleanup(sessionCleanup) } catch (t: Throwable) { record(t) }
+        detachListeners?.clear(); detachListeners = null
+        resourceListeners?.clear(); resourceListeners = null
         nodes.clear(); parentKeys.clear(); views.clear(); children.clear(); rootKeys?.clear(); rootKeys = null
         environmentValue = null; shared.authority = null
         val recorded = failures
@@ -876,6 +1039,23 @@ class UiSession private constructor(
     private fun runNodeCleanup(node: Node) {
         val failures = node.cleanup?.drain() ?: return
         throwCombined(failures)
+    }
+
+    private fun notifyListeners(listeners: MutableList<SessionListenerEntry>?) {
+        if (listeners == null || listeners.isEmpty()) return
+        val pending = listeners.toList()
+        var failures: MutableList<Throwable>? = null
+        for (i in pending.indices) {
+            val entry = pending[i]
+            if (!entry.active) continue
+            try {
+                entry.action()
+            } catch (t: Throwable) {
+                if (failures == null) failures = mutableListOf()
+                failures.add(t)
+            }
+        }
+        failures?.let(::throwCombined)
     }
 
     private fun runCleanup(actions: MutableList<() -> Unit>) {

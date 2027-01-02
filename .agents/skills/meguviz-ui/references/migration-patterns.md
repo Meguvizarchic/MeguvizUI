@@ -125,21 +125,21 @@ val binding = label.bind(Properties.plainText())
 
 | 场景 | 不推荐写法 | 推荐写法 | 说明 |
 | --- | --- | --- | --- |
-| 1. 高频展示属性刷新 | 每帧手写 `scheduler.submitState(slot) { view.text = v }`，或后台循环 `Handler.post` | 主线程一次绑定 `val b = ref.bind(Properties.plainText())` 后反复 `b.submit(v)`；后台用 `session.submitStateAsync` | 自动命中内部 `submitStateWithValue` 零闭包快路径 + 缓存单例 `PropertySpec` + 列式表稳态 `0–16 B` |
-| 2. Activity 装配与销毁 | 手写 `FrameLayout` + `UiSession` + `FrameScope` + `onDestroy { session.close() }` | 普通 Activity 一行 `val ui = openMeguvizUi()`（Java: `UiScopeKt.openMeguvizUi(this)`） | 幂等、弱引用销毁钩子自动反注册、零 AndroidX |
-| 3. Java / 简洁挂载 key | Kotlin 满屏 `ViewKey("id")`；Java 无法拼写 value class 混淆名 `text-p42mYIk` | `ui.scope.text("id", frameParams())`（`@JvmOverloads` String key 重载） | 与 `ViewKey` 零额外分配等价，Java 直接可调用 |
-| 4. `WindowSession` 窗口协同 | 已有 `WindowSession` 却调 `openMeguvizUi()`、重复 `close()` 或另建孤立 `UiScheduler(ChoreographerFrameDriver())` | 完整会话用 `AndroidUiBinding.open(window, root)`（已挂入窗口生命周期并复用 `window.dispatcher()`）；仅复用帧通道用 `AndroidUiBinding.openFrameDriver(window, root)` `[main]` | 避免重复 `Handler` 与第二套帧循环；自定义宿主可用 3 参 `UiSession(env, driver, ownerDispatcher)` `[main]` |
-| 5. 分帧预热跳过已建页面 | 在 `PrewarmWork.isCurrent` 中判 `!built`（`step()` 建完后自判失效报 `RESOURCE_CHANGED`），或维护 `var ran = false` 补丁 | 5 参 `PrewarmWork(isCurrent, isNeeded = { !built }, step, ready, discard)` `[main]` | `isNeeded` 仅在 `step()` 前检查，跳过时不耗帧直接推进下一条目 |
-| 6. 列表突发更新与回收 | 不可变模型仍传逐项 `snapshotItem`；异步绑定不验 token；强制给拖拽同步 `notifyItemMoved` 列表套异步 Diff | 不可变模型用 4 参 `UiListAdapter` + `bindingToken(holder)` + `onRebind` 清理；先 `adapter = null` 再 `close()` | 双槽 `LatestWork` owner/worker 双端 `0 B`；`onFailedToRecycleView` `[main]` 自动清理（拖拽同步重排列表保留原生 Adapter） |
-| 7. 长纯文本标签 | 全量文本盲开 `PrecomputedTextBinding` 或拿 `plainText()` 绑 `EditText` | 默认关闭，仅对 API 28+ `>= 256` 字非编辑纯文本显式 `enabled = true` | 双槽 `LatestTextWork` 双端 `0 B`；短文本/RTL 漂移自动降级普通 setter |
-| 8. Lumen 1.6.6 玻璃/棱镜 + Drawable 共存 | 裸调 `LumenSurfaceSession.bind` 与 UI/Drawable 互踩 `background`；Java 写 `bind(ref, opts, null)` 遇重载二义性 | `LumenUiBridge`: `bind(ref, opts, src, enh)` / `bindSource(ref, opts, contentSource[, enh])` / `bindPrism(...)` `[main]`；前景叠加用 Drawable `UiSession.bindRecipeForeground(ref)` | 与 `UiSession.bindRecipeBackground` 共享 `"background"` 互斥防双写；`"foreground"` 独立共存；Java `bindSource` 无重载歧义 |
-| 9. 批量状态 / 因果命令 | 循环多次 `submitState`，或把点击/焦点放入可合并状态通道 | 同语义状态用 `submitStates(List<StateUpdate>)`；因果保次用 `submitBatch(op1, op2)`；`onRelease` 直接捕获原生 View | 单次 owner 校验与帧请求、批内去重；`CleanupChain` 重入安全 |
+| 1. 高频展示属性刷新 | 每帧手写 `scheduler.submitState(slot) { view.text = v }`，或后台循环 `Handler.post` | 主线程一次绑定 `val b = ref.bind(Properties.plainText()/alpha()/enabled()/contentDescription())` 后反复 `b.submit(v)`；后台用 `session.submitStateAsync` | 自动命中内部 `submitStateWithValue` 零闭包快路径 + 缓存单例 `PropertySpec` + 列式表空闲迟滞缩容 |
+| 2. Activity 装配与销毁 | 手写 `FrameLayout` + `UiSession` + `FrameScope` + `onDestroy { session.close() }` | 普通 Activity 一行 `val ui = openMeguvizUi()`（Java: `UiScopeKt.openMeguvizUi(this)`） | 幂等、GC 安全销毁钩子自动反注册、零 AndroidX |
+| 3. Java / 简洁挂载 key | Kotlin 满屏 `ViewKey("id")`；Java 无法拼写 value class 混淆名 `text-p42mYIk` | `ui.scope.text("id", frameParams())`（`@JvmOverloads` String key 重载） | 与 `ViewKey` 零额外分配等价；`1.2.3` 另为 `Properties.{alpha,enabled,contentDescription}`、`AndroidUiBinding.{open,openFrameDriver}`、`RegistrySnapshot.install`、`RestorationSnapshot.fromBundle` 补齐 `@JvmStatic` |
+| 4. `WindowSession` 窗口协同 | 已有 `WindowSession` 却调 `openMeguvizUi()`、重复 `close()` 或另建孤立 `UiScheduler(ChoreographerFrameDriver())` | 完整会话用 `AndroidUiBinding.open(window, root)`（已挂入窗口生命周期并复用 `window.dispatcher()`）；仅复用帧通道用 `AndroidUiBinding.openFrameDriver(window, root)` `[1.2.3]` | 避免重复 `Handler` 与第二套帧循环；自定义宿主可用 3 参 `UiSession(env, driver, ownerDispatcher)` `[1.2.3]` |
+| 5. 分帧预热与冷启动超预算 | 在 `PrewarmWork.isCurrent` 中判 `!built`（`step()` 建完后自判失效），或单步超 2 ms 被反复丢弃 | 5 参 `PrewarmWork(isCurrent, isNeeded = { !built }, ...)` + `UiPrewarmer.attachYielding(session)` `[1.2.3]` | `isNeeded` 跳过已建项不耗帧；`attachYielding` 自动联动 `onDetach`/`onResourcesChanged`/`onClose` 且超单步预算让步至下一帧 |
+| 6. 列表突发更新与回收 | 不可变模型仍传逐项 `snapshotItem`；异步绑定不验 token；强制给拖拽同步 `notifyItemMoved` 列表套异步 Diff | 不可变模型用 4 参 `UiListAdapter` + `bindingToken(holder)` + `onRebind` 清理；先 `adapter = null` 再 `close()` | 双槽 `LatestWork` 双端 `0 B`；`1.2.3` 含惰性 MainLooper、空表与头尾裁剪 Diff、`onFailedToRecycleView` 自动清理（拖拽同步重排列表保留原生 Adapter） |
+| 7. 长纯文本标签 | 全量文本盲开 `PrecomputedTextBinding` 或拿 `plainText()` 绑 `EditText` | 默认关闭，仅对 API 28+ `>= 256` 字非编辑纯文本显式 `enabled = true` | 双槽 `LatestTextWork` 双端 `0 B`；`1.2.3` 含惰性 MainLooper 与 `TextView.setText` 偶发 `IAE` 自动回退普通文本 |
+| 8. Lumen 1.6.6 玻璃/棱镜 + Drawable 共存 | 裸调 `LumenSurfaceSession.bind` 与 UI/Drawable 互踩 `background`；Java 写 `bind(ref, opts, null)` 遇重载二义性 | `LumenUiBridge`: `bind(ref, opts, src, enh)` / `bindSource(ref, opts, contentSource[, enh])` / `bindPrism(...)` `[1.2.3]`；前景叠加用 Drawable `UiSession.bindRecipeForeground(ref)` | 与 `UiSession.bindRecipeBackground` 共享 `"background"` 互斥防双写；`"foreground"` 独立共存；Java `bindSource` 无重载歧义 |
+| 9. 批量状态 / 恢复与因果命令 | 循环多次 `submitState` 或逐节点 `ViewRestoration.register` 遍历整树；把点击/焦点放入可合并状态通道 | 同语义状态用 `submitStates(List<StateUpdate>)`；批量恢复用 `ViewRestoration.registerAll(entries, root)` `[1.2.3]`；因果保次用 `submitBatch(op1, op2)` | 单次 owner 校验与树扫描；`CleanupChain` 重入安全 |
 
 ### 状态合并 vs 命令保次选型
 
 | 更新特征 | 正确通道 | 推荐写法 | 误用后果 |
 | --- | --- | --- | --- |
-| 纯文本标签、颜色、可见性 | 状态通道（`coalescible = true`） | `Properties.plainText()`、`textColor()`、`visibility()`、`submitStates(...)` | — |
+| 纯文本标签、颜色、可见性、透明度、可用态、无障碍描述 | 状态通道（`coalescible = true`） | `Properties.plainText()`、`textColor()`、`visibility()`、`alpha()`、`enabled()`、`contentDescription()`、`submitStates(...)` | — |
 | 富文本 / `EditText` / 带 Filter 文本 | 命令通道（`coalescible = false`） | `Properties.richText()`、业务输入控制器 | 用 `plainText()` 会损坏 IME/span 状态 |
 | 按钮点击、开关切换、焦点请求 | 命令通道（FIFO） | `session.click`、`Properties.checked()`、`submitCommand` | 状态合并会丢弃交互次数 |
 | 多节点跨属性严格先后顺序 | 有序命令批次 | `session.scheduler.submitBatch(op1, op2)` | 仅用状态通道无跨槽严格次序 |
@@ -151,21 +151,24 @@ val binding = label.bind(Properties.plainText())
 | 能力 | `1.0.0` 写法 | 推荐写法 | 起始版本与说明 |
 | --- | --- | --- | --- |
 | 依赖管理 | 逐个声明 `:1.0.0` | `platform("io.github.jichuo1.meguviz:meguviz-bom:1.2.0")` | **Central `1.2.0`**：12 个 UI 制品已全量发布 |
-| Activity 入口 | 手工 `FrameLayout` + `UiSession` + `onDestroy` | `val ui = openMeguvizUi()` | **Central `1.2.0`**：幂等托管销毁生命周期 |
+| Activity 入口 | 手工 `FrameLayout` + `UiSession` + `onDestroy` | `val ui = openMeguvizUi()` | **Central `1.2.0`**：幂等托管销毁生命周期（`1.2.3` GC 安全修复） |
 | Java/简洁挂载 key | `ViewKey("title")`（Java 无法调用） | `scope.text("title", params)` | **Central `1.2.0`**：`String` key `@JvmOverloads` 重载 |
-| 属性绑定 | `session.bind(ref, spec)` | `ref.bind(spec)` | **Central `1.2.0`**：`ViewRef.bind` 纯委托简写 |
+| 属性绑定 | `session.bind(ref, spec)` | `ref.bind(spec)` + `Properties.{alpha,enabled,contentDescription}`（`1.2.3` `@JvmStatic`） | **Central `1.2.0` / `1.2.3`**：缓存单例 + 零闭包快路径 |
 | 批量状态 / 命令 | 循环 `submitState` / `submitBatch(listOf(...))` | `submitStates(List<StateUpdate>)` / `submitBatch(op1, op2)` | **Central `1.2.0`**：单次 owner 校验与批内去重 |
-| 跨线程提交 | 业务自行 `Handler.post` | `ui.session.submitStateAsync` / `submitCommandAsync` | **Central `1.2.0`**：有界 handoff + 一次主线程派发 |
-| 多会话合流帧驱动 | 无此模块 | `meguviz-ui-frame-shared` (`SharedFrameDriver`) | **Central `1.2.0`**：同主线程多会话可选合流 |
+| 跨线程提交 | 业务自行 `Handler.post` | `ui.session.submitStateAsync` / `submitCommandAsync` | **Central `1.2.0`**：有界 handoff + 一次主线程派发（`1.2.3` 含搭车补投） |
+| 会话事件与批量恢复 | 无 `onDetach`/`onResourcesChanged`，循环 `register` | `session.onDetach` / `onResourcesChanged`、`ViewRestoration.registerAll` | **`1.2.3`**：单次扫描防 O(N²)、`DETACHED` 保留已保存快照 |
+| 多会话合流帧驱动 | 无此模块 | `meguviz-ui-frame-shared` (`SharedFrameDriver`) | **Central `1.2.0`**：同主线程多会话合流（`1.2.3` 含真实 deadline 轮转） |
 | Android 桥 / Ref 桥 | 1.0.0 无 Android 桥 | `meguviz-ui-android-bridge`、`meguviz-ui-ref-bridge` | **Central `1.2.0`**：均已随 BOM 发布 |
-| 窗口帧驱动复用 / 派发器复用 | 孤立 `ChoreographerFrameDriver` / 重复 `Handler` | `AndroidUiBinding.openFrameDriver(...)` / 3 参 `UiSession(..., ownerDispatcher)` | **`1.2.3`**：公开 `AndroidWindowFrameDriver` + `isClosed` |
-| 预热跳步 / 列表回收清理 | `isCurrent` 手写 `var ran = false` 补丁 | 5 参 `PrewarmWork(..., isNeeded = ...)` / `UiListAdapter.onFailedToRecycleView` | **`1.2.3`**：预热不耗帧、回收失败自动清理 |
+| 窗口帧驱动复用 / 派发器复用 | 孤立 `ChoreographerFrameDriver` / 重复 `Handler` | `@JvmStatic AndroidUiBinding.openFrameDriver(...)` / 3 参 `UiSession(..., ownerDispatcher)` | **`1.2.3`**：公开 `AndroidWindowFrameDriver` + `isClosed` |
+| 预热跳步 / 让步与列表优化 | `isCurrent` 手写 `var ran = false` 补丁 | 5 参 `PrewarmWork(..., isNeeded = ...)`、`UiPrewarmer.attachYielding`、`UiListAdapter` 空表/头尾裁剪 Diff | **`1.2.3`**：预热不耗帧、代际哨兵自愈、回收失败自动清理 |
 | Lumen 1.6.6 源/增强/棱镜桥 | 仅 `bind(ref, opts, view)` | `bind(..., enh)`、`bindSource(...)`、`bindPrism(...)`、`SurfaceRegistration.isClosed` | **`1.2.3`（本地源码）**：基于 Central `lumen-engine:1.6.6`（零 JitPack） |
 
 **行为差异提醒**：
-- `ChoreographerFrameDriver` 在 API `33+` 改用 `postVsyncCallback` 获取真实帧 deadline（`estimated = false`），为 traversal/draw 预留 `1ms` 尾部。
+- `ChoreographerFrameDriver` 在 API `33+` 改用 `postVsyncCallback` 获取真实帧 deadline（`estimated = false`），为 traversal/draw 预留 `1 ms` 尾部；`1.2.3` 增加按主线程 `Looper` 共享的 `MainVsyncHub`。
+- `UiScheduler` 在 `1.2.3` 增加 64 位饱和预算防溢出、默认 `System::nanoTime` 保守步长采样（最高 `4`）、异步派发失败搭车补投、64 帧低载迟滞缩容与 `pause()` 空闲内存释放；`UiPlan` 与 `RegistrySnapshot.install` 改用显式迭代栈防深层递归爆栈。
 - `SHARED_READ` / `ALWAYS_WRITE` 不再执行不被读取的写后读回或额外快照；`PropertyBinding.submit`（`coalescible = true`）在 `1.2.3` 中自动走列式状态表零闭包 `submitStateWithValue` 快路径。
-- `Dp.pixels` / `Sp.pixels` 在 `1.2.3` 中拒绝 `NaN`/`Infinity`；`UiSession.reattach()` 允许在 `DETACHED` 且已显式 `recover()` 为 `ACTIVE` 时恢复。
+- `Dp.pixels` / `Sp.pixels` 拒绝非有限值与非法密度；`Properties.visibility()` 校验 `VISIBLE`/`INVISIBLE`/`GONE`，`Properties.alpha()` 校验 `[0.0, 1.0]`，`StateValue.Decimal` 校验有限值；`UiSession.reattach()` 允许在 `DETACHED` 且已显式 `recover()` 为 `ACTIVE` 时恢复。
+- `:ui-core`/`:ui-widgets`/`:ui-frame-shared`/`:ui-recycler`/`:ui-text` 在 `1.2.3` 已自带 AGP 9 R8 Full-Mode 消费者规则。
 
 ## 4. 生命周期、所有权与内存管理注意
 
@@ -191,8 +194,10 @@ val binding = label.bind(Properties.plainText())
 | `Conflicting visual property owner` | 在已有属性后占用相同槽（如先绑 `"background"` 再绑 Lumen 或 Drawable 背景） | 明确单方归属；前景叠加改用 `bindRecipeForeground` |
 | `Prism registration closed` / `Surface registration closed` | 棱镜或表面注册关闭后仍调 `update`/`setMaterialOpacity` 等 | 检查 `isClosed`，不要跨节点释放持有旧注册句柄 |
 | `Dp value must be finite` / `Sp value must be finite` | 向 `Dp`/`Sp` 传入 `NaN` 或 `±Infinity` | 先用 `isFinite()` 校验输入尺寸 |
-| `Explicit native ID must be managed by the caller's hierarchy restoration` | `View` 已手动设置 `id`，又交给 `ViewRestoration` 分配 | 移除手动 `view.id` 赋值，或完全由应用原生层级恢复管理该 id |
+| `View alpha must be finite in [0.0, 1.0]` / `Invalid View visibility` | 向 `Properties.alpha()` / `visibility()` 传入越界值 | 分别传入 `[0.0, 1.0]` 有限值或 `VISIBLE`/`INVISIBLE`/`GONE` |
+| `Explicit native ID ... must be managed by the caller's hierarchy restoration` | `View` 已手动设置 `id`，又交给 `ViewRestoration` 分配 | 移除手动 `view.id` 赋值，或完全由应用原生层级恢复管理该 id |
 | `Detach the adapter from every RecyclerView before close` | 未先置空 `recyclerView.adapter` 即关闭 `UiListAdapter` | 先 `recyclerView.adapter = null`，再调 `adapter.close()` |
+| Release R8 构建下 `RefBindingSession.viewFactory` 找不到 `<init>(Context)` | AGP 9 R8 Full-Mode 裁剪了仅反射构造的目标 View 构造器 | 在宿主 `proguard-rules.pro` 为目标 View 显式 `-keep class ... { public <init>(android.content.Context); }` |
 | `Could not find ...:meguviz-ui-codegen:` | 在 `ksp(...)` 配置中遗漏 BOM 或版本 | 在 `ksp(platform(...))` 与 `compileOnly(platform(...))` 中同时引入 BOM |
 | `Could not find ...:meguviz-ui-lumen-bridge` | 尝试从 Maven Central 拉取未发布的 Lumen 桥 | 改用本地源码构建 `-PenableLumen=true publishCandidate`（零 JitPack） |
 

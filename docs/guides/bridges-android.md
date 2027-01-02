@@ -43,10 +43,13 @@ class AndroidUiBinding private constructor(
     override fun close()
 
     companion object {
+        @JvmStatic // 1.2.3 起 Java 可直接写 AndroidUiBinding.open(window, root)
         fun open(window: WindowSession, root: View): AndroidUiBinding
 
-        // [main / 下一版新增] 轻量窗口帧驱动：不创建 UiSession 与 ViewScope，供独立 UiScheduler 共享窗口帧通道
+        // [1.2.3 新增] 轻量窗口帧驱动：不创建 UiSession 与 ViewScope，供独立 UiScheduler 共享窗口帧通道
+        @JvmStatic
         fun openFrameDriver(window: WindowSession, root: View): AndroidWindowFrameDriver
+        @JvmStatic
         fun openFrameDriver(window: WindowSession, identity: Any, initiallyAttached: Boolean): AndroidWindowFrameDriver
     }
 }

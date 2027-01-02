@@ -23,16 +23,16 @@ MeguvizUI 是面向 Android 原生 `View` 的强类型 Kotlin UI 库，通过父
 
 ## 第 2 阶段：选择模块与接入依赖
 
-`io.github.jichuo1.meguviz:meguviz-bom:1.2.0` 已发布到 Maven Central（零 JitPack），统一管理 MeguvizUI 的 12 个已发布 `1.2.0` 制品。**默认保持无桥独立接入，严禁把未使用的可选桥接或 P2 模块写入依赖**。
+`io.github.jichuo1.meguviz:meguviz-bom:1.2.0` 已发布到 Maven Central（零 JitPack），统一管理 MeguvizUI 的 12 个已发布 `1.2.0` 制品。**默认保持无桥独立接入，不要把未使用的可选桥接或 P2 模块写入依赖**。
 
 | 使用场景 | 推荐模块坐标（`io.github.jichuo1.meguviz:*`） | 接入边界与说明 |
 | --- | --- | --- |
-| 常规原生界面与控件（必选） | `meguviz-ui-widgets` | 自动传递依赖 `meguviz-ui-core`；无桥独立可用 |
-| 声明式数据计划 / 受限横向行 | `meguviz-ui-plan`、`meguviz-ui-layouts` | 动态计划拆分或受限横向行时按需添加 |
-| 列表后台 Diff / 长文本 / 预热 | `meguviz-ui-recycler`、`meguviz-ui-text`、`meguviz-ui-prewarm` | 长列表突发 Diff（不支持拖拽同步原地 `notifyItemMoved`）、API 28+ 长纯文本或分帧预热 |
-| 多会话共享帧驱动 | `meguviz-ui-frame-shared` | 仅同线程多 `UiSession` 共存时选用；单会话无收益 |
+| 常规原生界面与控件（必选） | `meguviz-ui-widgets` | 自动传递依赖 `meguviz-ui-core`；无桥独立可用；`1.2.3` 内置 `:ui-core`/`:ui-widgets` R8 消费者规则 |
+| 声明式数据计划 / 受限横向行 | `meguviz-ui-plan`、`meguviz-ui-layouts` | 动态计划拆分（`1.2.3` 显式迭代栈防深层爆栈）或受限横向行时按需添加 |
+| 列表后台 Diff / 长文本 / 预热 | `meguviz-ui-recycler`、`meguviz-ui-text`、`meguviz-ui-prewarm` | 列表突发 Diff（空表与头尾裁剪 Diff，不支持拖拽同步原地 `notifyItemMoved`）、API 28+ 长纯文本（`setText` `IAE` 回退）或分帧预热（`yielding`/`attachYielding`）；`1.2.3` 内置 `:ui-recycler`/`:ui-text` R8 消费者规则 |
+| 多会话共享帧驱动 | `meguviz-ui-frame-shared` | 仅同线程多 `UiSession` 共存时选用（`1.2.3` 含真实 deadline 轮转切分与 R8 消费者规则）；单会话无收益 |
 | KSP 生成直接工厂 | `meguviz-ui-codegen-api` + `meguviz-ui-codegen` | 注解加 `compileOnly`，处理器加 `ksp` |
-| 绑定 Ref 动态类 / Android 窗口 | `meguviz-ui-ref-bridge`、`meguviz-ui-android-bridge` | 仅当工程已有真实 `CodeScope` 或 `WindowSession` |
+| 绑定 Ref 动态类 / Android 窗口 | `meguviz-ui-ref-bridge`、`meguviz-ui-android-bridge` | 仅当工程已有真实 `CodeScope` 或 `WindowSession`；AGP 9 R8 Full-Mode 下用 Ref 桥动态构造自定义 View 时，宿主须保留目标 View 的 `<init>(Context)` |
 | 绑定 Lumen 视觉表面 | `meguviz-ui-lumen-bridge`（**未上 Central**） | 仅可源码构建启用 `-PenableLumen=true`，上游直接解析 Maven Central `io.github.jichuo1:lumen-engine:1.6.6`（零 JitPack） |
 
 **`meguviz-ui-codegen` 的 BOM 必填提醒**：Gradle 的 `ksp` 和 `compileOnly` 配置不会自动继承 `implementation(platform(...))`，使用 KSP 代码生成时必须在 `compileOnly` 与 `ksp` 同时显式声明 `platform("io.github.jichuo1.meguviz:meguviz-bom:1.2.0")`：
@@ -59,7 +59,7 @@ class MainActivity : Activity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        ui = openMeguvizUi() // 普通 Activity 自动托管销毁关闭；Java 用 UiScopeKt.openMeguvizUi(this)
+        ui = openMeguvizUi() // 普通 Activity 自动托管销毁关闭（1.2.3 含 GC 安全销毁修复）；Java 用 UiScopeKt.openMeguvizUi(this)
         setContentView(ui.root)
 
         val title = ui.scope.text("title", frameParams()) { text = "Ready" }
@@ -67,7 +67,7 @@ class MainActivity : Activity() {
         // 快路径：一次绑定、多次 submit，内部自动走零闭包 submitStateWithValue 与列式状态表
         titleBinding.submit("Updated")
 
-        // 后台线程切回主线程合并提交（N 次后台更新只触发 1 次主线程派发）：
+        // 后台线程切回主线程合并提交（N 次后台更新只触发 1 次主线程派发，1.2.3 支持派发失败搭车补投）：
         val token = title.token()
         ui.session.submitStateAsync(slot = title, isValid = token::isCurrent) {
             title.get().text = "From background"
@@ -77,19 +77,19 @@ class MainActivity : Activity() {
 ```
 
 > 窗口与 Java 快路径说明：
-> - 若页面已有 `MeguvizAndroid` `WindowSession`：完整会话用 `AndroidUiBinding.open(windowSession, rootView)`（在 `main` 中自动复用 `window.dispatcher()` 消除重复 `Handler`，且已注册进 `WindowSession` 生命周期，切勿再额外 `openMeguvizUi()`）；仅需为独立 `UiScheduler` 复用窗口帧通道时用 `AndroidUiBinding.openFrameDriver(windowSession, rootView)`（`[main / 下一版]`），消除孤立 `ChoreographerFrameDriver`；
-> - 无 `Activity` 时直接构造 `UiSession(CreationEnvironment(themedContext))`（自定义派发器可用 3 参构造 `UiSession(env, driver, ownerDispatcher)` `[main]`）搭配 `FrameScope(session, root)`；
-> - Java 调用方必须通过 `ParentScope` 的 `String` key 重载（如 `ui.getScope().text("title", params)`）挂载控件。
+> - 若页面已有 `MeguvizAndroid` `WindowSession`：完整会话用 `AndroidUiBinding.open(windowSession, rootView)`（`1.2.3` 带 `@JvmStatic`，自动复用 `window.dispatcher()` 消除重复 `Handler`，且已注册进 `WindowSession` 生命周期，切勿再额外 `openMeguvizUi()`）；仅需为独立 `UiScheduler` 复用窗口帧通道时用 `AndroidUiBinding.openFrameDriver(windowSession, rootView)`（`1.2.3` `@JvmStatic`），消除孤立 `ChoreographerFrameDriver`；
+> - 无 `Activity` 时直接构造 `UiSession(CreationEnvironment(themedContext))`（自定义派发器可用 3 参构造 `UiSession(env, driver, ownerDispatcher)` `1.2.3`）搭配 `FrameScope(session, root)`；
+> - Java 调用方通过 `ParentScope` 的 `String` key 重载（如 `ui.getScope().text("title", params)`）挂载控件；`1.2.3` 为 `Properties.{alpha, enabled, contentDescription}`、`AndroidUiBinding.{open, openFrameDriver}`、`RegistrySnapshot.install`、`RestorationSnapshot.fromBundle` 补齐了 `@JvmStatic`。
 
 ### 迁移、推荐用法与生命周期注意事项
 
-1. **主线程与关闭配对**：`UiSession` 的创建、挂载、`PropertyBinding.submit`、释放与 `close()` 必须在主线程执行；手动创建的 `UiSession` 必须在宿主 `onDestroy()` 调用 `session.close()`，后台仅可调用 `session.requestClose()`。
-2. **优先走绑定快路径而非手写闭包**：纯展示状态优先复用缓存单例 `Properties.plainText()`/`textColor()`/`visibility()` 并通过 `PropertyBinding.submit(value)` 提交（`coalescible = true` 自动走内部零闭包 `submitStateWithValue` 快路径）；点击（`session.click`）、焦点、开关（`Properties.checked()`、`richText()`、`submitCommand`、`submitBatch`）走 FIFO 命令通道保留每次调用。
+1. **主线程与关闭配对**：`UiSession` 的创建、挂载、`PropertyBinding.submit`、释放与 `close()` 必须在主线程执行；手动创建的 `UiSession` 必须在宿主 `onDestroy()` 调用 `session.close()`，后台仅可调用 `session.requestClose()`。`1.2.3` 新增 `session.onDetach(listener)` 与 `session.onResourcesChanged(listener)` 返回幂等反注册句柄。
+2. **优先走绑定快路径而非手写闭包**：纯展示状态优先复用缓存单例 `Properties.plainText()`/`textColor()`/`visibility()`/`alpha()`/`enabled()`/`contentDescription()`（后三项 `1.2.3` `@JvmStatic`）并通过 `PropertyBinding.submit(value)` 提交（`coalescible = true` 自动走内部零闭包 `submitStateWithValue` 快路径）；点击（`session.click`）、焦点、开关（`Properties.checked()`、`richText()`、`submitCommand`、`submitBatch`）走 FIFO 命令通道保留每次调用。
 3. **属性所有权隔离与跨栈协同**：同一 `ViewRef` 上相同属性 `id` 只允许一个所有者；`LumenUiBridge`（`bind`/`bindSource`/`bindPrism`）与 `MeguvizDrawable` 的 `UiSession.bindRecipeBackground` **共享同一 `UiSession` `"background"` 占位表**（同节点混用会在运行时主动拒绝），前景叠加改用 Drawable 的 `UiSession.bindRecipeForeground`（占 `"foreground"`，可共存）；`PrecomputedTextBinding` 占 `"text"`。
 4. **避免 `WeakHashMap<View, Binding>` 内存泄漏**：`PropertyBinding`、`SurfaceRegistration`、`PrismRegistration`、`RefViewLease`、`Drawable` 等对象经会话/监听链间接强引用目标 `View`，将其作为 value 存入以 `View` 为 key 的 `WeakHashMap` 会形成强引用环无法 GC。应通过 `UiSession`、`session.onRelease(ref)` 或显式字段 + `close()` 管理生命周期。
-5. **消费返回结果与故障恢复**：检查 `SubmitResult`，处理 `Rejected`（`PAUSED` / `FAULTED` / `CLOSED` / `STATE_CAPACITY` / `COMMAND_CAPACITY` / `EMPTY_BATCH`）；进入 `FAULTED` 后须对齐真实 View 状态再调用 `scheduler.recover()`（`1.2.3` 中 `FAULTED → detach → recover → reattach` 已支持）。
-6. **预热与列表边界**：`UiPrewarmer` 跳过已构建页面请使用 5 参 `PrewarmWork(isCurrent, isNeeded = { !built }, ...)`（`1.2.3`），勿把 `!built` 塞进 `isCurrent` 导致自失效；`UiListAdapter` 不可变模型选 4 参构造（单次数组拷贝 + `LatestWork` 双端 `0 B`），但需要同步原地 `notifyItemMoved` 的拖拽排序列表不应强套异步 Diff。
-7. **状态恢复边界与 XML 渐进迁移**：`ViewRestoration` 仅保存恢复滚动、焦点与选区，**永远不恢复文本**，按 `恢复业务模型 -> register -> restoreAfterLayout` 顺序执行；存量 XML 页面用 `session.inflate` 与 `session.borrow` 局部接管，按页面渐进替换。
+5. **消费返回结果、自适应调度与故障恢复**：检查 `SubmitResult`，处理 `Rejected`（`PAUSED` / `FAULTED` / `CLOSED` / `STATE_CAPACITY` / `COMMAND_CAPACITY` / `EMPTY_BATCH`）；进入 `FAULTED` 后须对齐真实 View 状态再调用 `scheduler.recover()`（`1.2.3` 中 `FAULTED → detach → recover → reattach` 已支持）。`1.2.3` 调度器内置 64 位饱和预算防溢出、系统时钟保守步长采样、64 帧低载迟滞缩容与 `pause()` 空闲内存释放，`ChoreographerFrameDriver` 按主线程 `Looper` 共享 VSync Hub。
+6. **预热、列表、长文本与 R8 边界**：`UiPrewarmer` 跳过已构建页面请使用 5 参 `PrewarmWork(isCurrent, isNeeded = { !built }, ...)`（`1.2.3`），冷启动超预算需继续推进时用 `UiPrewarmer.attachYielding(session)` / `yielding(...)`（`attach` / `attachYielding` 自动联动 `onDetach` / `onResourcesChanged` / `onClose`，`checkScheduler()` 含代际哨兵自愈）；`UiListAdapter` 不可变模型选 4 参构造（惰性 MainLooper + 后台空表与头尾裁剪 Diff + `LatestWork` 双端 `0 B`），但需要同步原地 `notifyItemMoved` 的拖拽排序列表不应强套异步 Diff；`PrecomputedTextBinding`（`1.2.3`）惰性解析 MainLooper 并在 `TextView.setText` 抛 `IllegalArgumentException` 时自动回退普通文本。AGP 9 R8 Full-Mode 下 `:ui-core`/`:ui-widgets`/`:ui-frame-shared`/`:ui-recycler`/`:ui-text` 已自带消费者规则；仅使用 `ui-ref-bridge` 反射构造自定义 View 时，宿主须自行保留目标类的 `<init>(Context)`。
+7. **状态恢复边界与 XML 渐进迁移**：`ViewRestoration` 仅保存恢复滚动、焦点与选区，**永远不恢复文本**，按 `恢复业务模型 -> register / registerAll -> restoreAfterLayout` 顺序执行（`1.2.3` 新增单次扫描的批量 `registerAll`，且布局完成前遇到 `DETACHED` 时保留已保存快照供重挂后恢复）；存量 XML 页面用 `session.inflate` 与 `session.borrow` 局部接管，按页面渐进替换。
 
 > **按需深入阅读**：完整 12 个已发布制品坐标、`1.2.3` 与 Central `1.2.0` API 签名、Java 互操作与工具链基线见 [API 与模块速查](references/api-and-modules.md)；9 组常见误区与推荐写法对照、`1.0.0 -> 1.2.x` 升级表、关闭顺序与排障表见 [迁移对照与排障](references/migration-patterns.md)。
 

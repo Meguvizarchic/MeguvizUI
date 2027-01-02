@@ -14,7 +14,7 @@ java.lang.IllegalStateException: UI operation requires the main thread
 
 ## 在 `onDestroy` 关闭
 
-使用 `openMeguvizUi()` 时由框架在 Activity 销毁时自动清理；手动创建的 `UiSession` 必须在宿主销毁处显式关闭：
+使用 `openMeguvizUi()` 时由框架在 Activity 销毁时自动清理（`1.2.3` 由 `session.onClose` 保持 `UiScope` 存活并在关闭时清空，同时销毁钩子双弱引用 `UiScope` 与 `UiSession`，不构成强引用环且避免 `UiScope` 提前被 GC 后漏关会话）；手动创建的 `UiSession` 必须在宿主销毁处显式关闭：
 
 ```kotlin
 override fun onDestroy() {
@@ -23,7 +23,7 @@ override fun onDestroy() {
 }
 ```
 
-`close()` 按注册逆序释放所有受管节点，关闭调度器，并执行 `onClose` / `onRelease` 登记的清理动作。节点内部的清理链采用重入安全双向链表（`CleanupChain`）：即便某条清理回调在执行中反注册同节点的其他绑定/租约，其余清理仍按预期完成；单个清理动作抛出异常不会中断其他资源的释放，全部异常合并报告（致命 `Error` 优先提升）。若通过自定义派发器集成宿主，可使用 3 参构造 `UiSession(environment, driver, ownerDispatcher)`（`[main / 下一版]`，`AndroidUiBinding.open` 内部已自动复用 `window.dispatcher()` 消除重复主 `Handler`）。
+`close()` 按注册逆序释放所有受管节点，关闭调度器，并执行 `onClose` / `onRelease` 登记的清理动作（同时清空 `onDetach` / `onResourcesChanged` 监听表）。节点内部的清理链采用重入安全双向链表（`CleanupChain`）：即便某条清理回调在执行中反注册同节点的其他绑定/租约，其余清理仍按预期完成；单个清理动作抛出异常不会中断其他资源的释放，全部异常合并报告（致命 `Error` 优先提升）。若通过自定义派发器集成宿主，可使用 3 参构造 `UiSession(environment, driver, ownerDispatcher)`（`1.2.3`，`AndroidUiBinding.open` 内部已自动复用 `window.dispatcher()` 消除重复主 `Handler`）。
 
 ## 后台请求关闭
 
@@ -37,17 +37,18 @@ val request: CloseRequest = session.requestClose()
 
 `requestClose()` 立即返回并置位关闭标记，`completed` 在主线程真正清理完毕后才变为 `true`。若主线程 looper 拒绝投递，将在 `request.failure` 记录 `IllegalStateException("Owner looper rejected close")`。
 
-## `detach` / `reattach`
+## `detach` / `reattach` 与会话事件监听
 
 根 View 脱离窗口时，调用 `detach()` 失效旧 attach token 并暂停调度；重新挂回窗口时调用 `reattach()`：
 
 ```kotlin
-session.detach()    // 旧 attach token 失效；scheduler 进入 PAUSED
+session.detach()    // 旧 attach token 失效；触发 onDetach 监听；scheduler 进入 PAUSED
 // ... 根 View 重新 attach 后
 session.reattach()  // scheduler 恢复 ACTIVE
 ```
 
-`detach()` 不会清除调度器的 `FAULTED` 状态；未恢复的 `FAULTED` 调度器仍会被 `reattach()` 拒绝。在当前 `main` 中，若业务在 `DETACHED` 期间已先对齐 View 状态并显式调用 `scheduler.recover()` 使调度器回到 `ACTIVE`，随后 `reattach()`（及 `AndroidUiBinding` 的 attach 监听器）将放行重挂并推进 `attach` 代际，避免永久卡在 `DETACHED`。
+- `detach()` 不会清除调度器的 `FAULTED` 状态；未恢复的 `FAULTED` 调度器仍会被 `reattach()` 拒绝。在 `1.2.3` 中，若业务在 `DETACHED` 期间已先对齐 View 状态并显式调用 `scheduler.recover()` 使调度器回到 `ACTIVE`，随后 `reattach()`（及 `AndroidUiBinding` 的 attach 监听器）将放行重挂并推进 `attach` 代际，避免永久卡在 `DETACHED`；若已有 `requestClose()` 待决，`reattach()` 会拒绝恢复。
+- **事件订阅（`1.2.3` 新增）**：`session.onDetach(listener: () -> Unit): AutoCloseable` 在 `detach()` 推进 `attach` 代际后、`scheduler.pause()` 之前回调；`session.onResourcesChanged(listener: () -> Unit): AutoCloseable` 在 `invalidateResources()` 推进本地资源代际后回调。两者均要求主线程调用，返回幂等的反注册 `AutoCloseable` 句柄并在 `close()` 时自动清空（`UiPrewarmer.attach` / `attachYielding` 内部已直接复用这两个入口自动联动）。
 
 ## `rebind` 与 `release`
 
@@ -101,7 +102,7 @@ lease.close()   // 释放保留
 | `FAULTED` | 验证器、action 或驱动抛异常后进入故障状态，待处理队列已清空 |
 | `CLOSED` | 会话或调度器已关闭 |
 
-`pause()` 默认清空待处理队列（传入 `clearPending = false` 可保留）；`resume()` 只恢复 `PAUSED`；`recover()` 只恢复 `FAULTED`，且要求调用方先核对或重建真实 `View` 状态（失败操作不会自动重试）。诊断详情见 `session.scheduler.failure`（`SchedulerFailure`）与 `cancellationFailure`。
+`pause()` 默认清空待处理队列（传入 `clearPending = false` 可保留），并在 `1.2.3` 中同步修剪超容量的空闲内部表与草稿数组；`resume()` 只恢复 `PAUSED`；`recover()` 只恢复 `FAULTED`，且要求调用方先核对或重建真实 `View` 状态（失败操作不会自动重试）。诊断详情见 `session.scheduler.failure`（`SchedulerFailure`）与 `cancellationFailure`。
 
 ## 常见报错
 

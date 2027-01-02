@@ -45,6 +45,9 @@ public final class io.github.jichuo1.meguviz.ui.recycler.LatestWork<I, O> implem
   public io.github.jichuo1.meguviz.ui.recycler.LatestWork(java.util.concurrent.Executor, java.util.concurrent.Executor, kotlin.jvm.functions.Function1<? super I, ? extends O>, kotlin.jvm.functions.Function2<? super I, ? super O, kotlin.Unit>, kotlin.jvm.functions.Function1<? super java.lang.Throwable, kotlin.Unit>);
     descriptor: (Ljava/util/concurrent/Executor;Ljava/util/concurrent/Executor;Lkotlin/jvm/functions/Function1;Lkotlin/jvm/functions/Function2;Lkotlin/jvm/functions/Function1;)V
 
+  public final boolean isIdleAndOpen$ui_recycler();
+    descriptor: ()Z
+
   public final void submit(I);
     descriptor: (Ljava/lang/Object;)V
 
@@ -67,4 +70,9 @@ public final class io.github.jichuo1.meguviz.ui.recycler.UiListAdapter$worker$2$
 
   public java.lang.Object getChangePayload(int, int);
     descriptor: (II)Ljava/lang/Object;
+}
+
+public final class io.github.jichuo1.meguviz.ui.recycler.UiListAdapterKt {
+  public static final long[] access$getEMPTY_IDS$p();
+    descriptor: ()[J
 }

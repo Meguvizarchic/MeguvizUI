@@ -25,6 +25,7 @@ private object SlotFlags {
     const val STARTED = 2
     const val DELIVERING = 4
     const val BG_DONE = 8
+    const val COMPUTED = 16
     private val updater: AtomicIntegerFieldUpdater<ExecutionSlot> =
         AtomicIntegerFieldUpdater.newUpdater(ExecutionSlot::class.java, "flags")
 
@@ -62,6 +63,10 @@ internal class LatestWork<I, O>(
     private var slotB: ExecutionSlot? = null
     @Volatile private var closed = false
     private var dispatchFailure: Throwable? = null
+
+    internal fun isIdleAndOpen(): Boolean = synchronized(this) {
+        !closed && dispatchFailure == null && running == null && !hasPending
+    }
 
     fun submit(value: I) {
         check(Thread.currentThread() === ownerThread) { "Owner thread required" }
@@ -175,6 +180,10 @@ internal class LatestWork<I, O>(
                 slot.output = null
                 slot.failure = null
             }
+            // Volatile release barrier before handoff to owner.execute, pairing with
+            // SlotFlags.setFlag(slot, DELIVERING) on the owner thread so custom non-locking
+            // Executors still observe slot.output and slot.failure safely under the JMM.
+            SlotFlags.setFlag(slot, SlotFlags.COMPUTED)
             try {
                 owner.execute(slot.ownerTask)
             } catch (failure: Throwable) {

@@ -55,14 +55,14 @@ class MainActivity : Activity() {
 
 | 场景 | 推荐入口（快路径） | 说明 |
 | --- | --- | --- |
-| 普通 `Activity` 一行接入 | `openMeguvizUi()` / Java `UiScopeKt.openMeguvizUi(this)` + `String` key 挂载 | 幂等、弱引用销毁钩子自动反注册、零 AndroidX |
-| 高频展示属性刷新 | 一次 `ref.bind(Properties.plainText()/textColor()/visibility())` 后重复 `binding.submit(v)` | `coalescible = true` 自动走内部 `submitStateWithValue` 零闭包快路径 + 单例 `PropertySpec` + 列式表稳态 `0–16 B` |
-| 后台线程合流刷新 | `session.submitStateAsync` / `submitCommandAsync` | N 次后台更新折叠为 1 次主线程派发，替代高频 `Handler.post` |
-| `MeguvizAndroid` 窗口协同 | 完整会话用 `AndroidUiBinding.open(window, root)`；仅复用帧通道用 `AndroidUiBinding.openFrameDriver(...)`（`1.2.3`） | 共享上游同帧通道、外部资源源与 `OwnerThreadDispatcher`（避免重复 `Handler`） |
-| 列表突发 Diff / 长纯文本 / 预热 | 4 参不可变 `UiListAdapter`、`PrecomputedTextBinding(enabled = true)`、5 参 `PrewarmWork(..., isNeeded = ...)`（`1.2.3`） | `LatestWork`/`LatestTextWork` owner 与 worker 双端 `0 B`；`isNeeded` 跳过已建页面不空耗帧 |
+| 普通 `Activity` 一行接入 | `openMeguvizUi()` / Java `UiScopeKt.openMeguvizUi(this)` + `String` key 挂载 | 幂等、GC 安全销毁钩子自动反注册、零 AndroidX |
+| 高频展示属性刷新 | 一次 `ref.bind(Properties.plainText()/textColor()/visibility()/alpha()/enabled()/contentDescription())` 后重复 `binding.submit(v)`（后三项 `1.2.3` `@JvmStatic`） | `coalescible = true` 自动走内部 `submitStateWithValue` 零闭包快路径 + 单例 `PropertySpec` + 列式表稳态低分配与空闲迟滞缩容 |
+| 后台线程合流刷新 | `session.submitStateAsync` / `submitCommandAsync` | N 次后台更新折叠为 1 次主线程派发，支持失败搭车补投，替代高频 `Handler.post` |
+| `MeguvizAndroid` 窗口协同 | 完整会话用 `AndroidUiBinding.open(window, root)`；仅复用帧通道用 `AndroidUiBinding.openFrameDriver(...)`（`1.2.3` `@JvmStatic`） | 共享上游同帧通道、外部资源源与 `OwnerThreadDispatcher`（避免重复 `Handler`） |
+| 列表突发 Diff / 长纯文本 / 预热 | 4 参不可变 `UiListAdapter`（空表与头尾裁剪 Diff）、`PrecomputedTextBinding(enabled = true)`（`setText` `IAE` 回退）、`UiPrewarmer.attachYielding` + 5 参 `PrewarmWork(..., isNeeded = ...)`（`1.2.3`） | `LatestWork`/`LatestTextWork` 双端 `0 B`；预热自动联动 detach/resources 与代际哨兵自愈 |
 | Lumen 1.6.6 玻璃 / 棱镜协同 | `LumenUiBridge.bind` / `bindSource` / `bindPrism`（`1.2.3`，基于 Central `lumen-engine:1.6.6`） | 与 `UiSession.bindRecipeBackground` 共享 `"background"` 互斥防双写；切勿用 `WeakHashMap<View, Binding>` 造成反向强引用泄漏 |
 
-> 详细“常见误区 vs 推荐写法” 9 组对照见 [迁移对照与排障](.agents/skills/meguviz-ui/references/migration-patterns.md) 与 [性能调优](docs/performance/tuning.md)。标注 `1.2.3` / `main` 的符号尚未包含在已发布的 Maven Central `1.2.0` 制品中。
+> 详细“常见误区 vs 推荐写法” 9 组对照见 [迁移对照与排障](.agents/skills/meguviz-ui/references/migration-patterns.md) 与 [性能调优](docs/performance/tuning.md)。`:ui-core`、`:ui-widgets`、`:ui-frame-shared`、`:ui-recycler`、`:ui-text` 在 `1.2.3` 已内置 AGP 9 R8 Full-Mode 消费者规则；标注 `1.2.3` / `main` 的符号尚未包含在已发布的 Maven Central `1.2.0` 制品中。
 
 ## 按需添加能力（Maven Central `1.2.0`）
 

@@ -14,10 +14,11 @@ import android.os.Build
 import android.os.Looper
 import android.view.Choreographer
 
-/** Default platform driver. Android bridge sessions supply their own driver instead. */
+/** Default platform driver backed by a per-[Looper] reference-counted VSync hub. Android bridge sessions supply their own driver instead. */
 class ChoreographerFrameDriver : UiFrameDriver {
     override val owner: String = "android.choreographer"
-    private val mainThread: Thread = Looper.getMainLooper().thread
+    private val mainLooper: Looper = Looper.getMainLooper()
+    private val mainThread: Thread = mainLooper.thread
     private val choreographer: Choreographer
     private val legacySlot: LegacySlot?
     private val vsyncDriver: UiFrameDriver?
@@ -40,28 +41,34 @@ class ChoreographerFrameDriver : UiFrameDriver {
     override fun requestFrame(callback: (FrameBudget) -> Unit): FrameTicket {
         checkMainThread()
         val driver = vsyncDriver
-        if (driver != null) return driver.requestFrame(callback)
-        return checkNotNull(legacySlot).request(callback)
+        val poster: UiFrameDriver = if (driver != null) {
+            driver
+        } else {
+            checkNotNull(legacySlot) { "ChoreographerFrameDriver legacy slot is uninitialized" }
+        }
+        return MainVsyncHub.request(mainLooper, mainThread, poster, callback)
     }
 
     private fun checkMainThread() {
-        check(Thread.currentThread() === mainThread) { "Frame driver requires the main thread" }
+        check(Thread.currentThread() === mainThread) {
+            "Frame driver requires the main thread (current=${Thread.currentThread().name}, main=${mainThread.name})"
+        }
     }
 
     /**
      * Reusable single-outstanding-frame legacy slot (avoids allocating a new
-     * [Choreographer.FrameCallback] and `Ref.ObjectRef` box every frame). If a caller ever stacks a
-     * second concurrent request on the same driver, falls back to an isolated one-shot slot.
+     * [Choreographer.FrameCallback] and `Ref.ObjectRef` box every frame). Uses an explicit
+     * [LegacyTicket] class instead of a lambda so R8 cannot merge it with API 33 callbacks.
      */
     private class LegacySlot(
         private val choreographer: Choreographer,
         private val mainThread: Thread,
-        private val owner: String,
-    ) : Choreographer.FrameCallback {
+        override val owner: String,
+    ) : UiFrameDriver, Choreographer.FrameCallback {
         private var pending: ((FrameBudget) -> Unit)? = null
         private var generation: Long = 0L
 
-        fun request(callback: (FrameBudget) -> Unit): FrameTicket {
+        override fun requestFrame(callback: (FrameBudget) -> Unit): FrameTicket {
             if (pending != null) {
                 val oneShot = OneShotLegacy(choreographer, mainThread, owner, callback)
                 choreographer.postFrameCallback(oneShot)
@@ -75,12 +82,16 @@ class ChoreographerFrameDriver : UiFrameDriver {
                 if (generation == gen) pending = null
                 throw failure
             }
-            return FrameTicket {
-                check(Thread.currentThread() === mainThread) { "Frame driver requires the main thread" }
-                if (generation == gen && pending != null) {
-                    pending = null
-                    choreographer.removeFrameCallback(this)
-                }
+            return LegacyTicket(this, gen)
+        }
+
+        fun cancelGeneration(gen: Long) {
+            check(Thread.currentThread() === mainThread) {
+                "Frame driver requires the main thread (current=${Thread.currentThread().name}, main=${mainThread.name})"
+            }
+            if (generation == gen && pending != null) {
+                pending = null
+                choreographer.removeFrameCallback(this)
             }
         }
 
@@ -88,6 +99,15 @@ class ChoreographerFrameDriver : UiFrameDriver {
             val consumer = pending
             pending = null
             consumer?.invoke(FrameBudget(frameTimeNanos, source = owner))
+        }
+
+        private class LegacyTicket(
+            private val slot: LegacySlot,
+            private val gen: Long,
+        ) : FrameTicket {
+            override fun cancel() {
+                slot.cancelGeneration(gen)
+            }
         }
     }
 
@@ -104,7 +124,9 @@ class ChoreographerFrameDriver : UiFrameDriver {
         }
 
         override fun cancel() {
-            check(Thread.currentThread() === mainThread) { "Frame driver requires the main thread" }
+            check(Thread.currentThread() === mainThread) {
+                "Frame driver requires the main thread (current=${Thread.currentThread().name}, main=${mainThread.name})"
+            }
             if (pending != null) {
                 pending = null
                 choreographer.removeFrameCallback(this)
@@ -142,12 +164,16 @@ class ChoreographerFrameDriver : UiFrameDriver {
                 if (generation == gen) pending = null
                 throw failure
             }
-            return FrameTicket {
-                check(Thread.currentThread() === mainThread) { "Frame driver requires the main thread" }
-                if (generation == gen && pending != null) {
-                    pending = null
-                    choreographer.removeVsyncCallback(this)
-                }
+            return VsyncTicket(this, gen)
+        }
+
+        fun cancelGeneration(gen: Long) {
+            check(Thread.currentThread() === mainThread) {
+                "Frame driver requires the main thread (current=${Thread.currentThread().name}, main=${mainThread.name})"
+            }
+            if (generation == gen && pending != null) {
+                pending = null
+                choreographer.removeVsyncCallback(this)
             }
         }
 
@@ -156,6 +182,15 @@ class ChoreographerFrameDriver : UiFrameDriver {
             pending = null
             if (consumer == null) return
             VsyncDelivery.deliver(data, owner, consumer)
+        }
+
+        private class VsyncTicket(
+            private val driver: VsyncDriver,
+            private val gen: Long,
+        ) : FrameTicket {
+            override fun cancel() {
+                driver.cancelGeneration(gen)
+            }
         }
 
         private class OneShotVsync(
@@ -172,12 +207,238 @@ class ChoreographerFrameDriver : UiFrameDriver {
             }
 
             override fun cancel() {
-                check(Thread.currentThread() === mainThread) { "Frame driver requires the main thread" }
+                check(Thread.currentThread() === mainThread) {
+                    "Frame driver requires the main thread (current=${Thread.currentThread().name}, main=${mainThread.name})"
+                }
                 if (pending != null) {
                     pending = null
                     choreographer.removeVsyncCallback(this)
                 }
             }
+        }
+    }
+}
+
+/**
+ * Per-[Looper] reference-counted VSync fan-out hub shared across [ChoreographerFrameDriver]
+ * instances on the same thread. Removes its entry from [hubs] immediately before delivery or when
+ * the last subscriber cancels so zero static references survive idle frames.
+ */
+private object MainVsyncHub {
+    private val hubs = HashMap<Looper, LooperHub>()
+
+    fun request(
+        looper: Looper,
+        mainThread: Thread,
+        poster: UiFrameDriver,
+        callback: (FrameBudget) -> Unit,
+    ): FrameTicket {
+        val hub: LooperHub
+        val needPost: Boolean
+        synchronized(hubs) {
+            val existing = hubs[looper]
+            if (existing == null) {
+                hub = LooperHub(looper, mainThread)
+                hubs[looper] = hub
+                needPost = true
+            } else {
+                hub = existing
+                needPost = false
+            }
+        }
+        val ticket = hub.add(callback)
+        if (needPost) {
+            hub.posted = true
+            val posterTicket = try {
+                poster.requestFrame(hub)
+            } catch (failure: Throwable) {
+                hub.rollbackFailedPost(ticket)
+                removeHubIfSame(looper, hub)
+                throw failure
+            }
+            if (hub.posted && !hub.dispatched) {
+                hub.posterTicket = posterTicket
+            }
+        }
+        return ticket
+    }
+
+    private fun removeHubIfSame(looper: Looper, hub: LooperHub) {
+        synchronized(hubs) {
+            if (hubs[looper] === hub) hubs.remove(looper)
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun isFatal(error: Throwable): Boolean =
+        error is VirtualMachineError || error is ThreadDeath || error is LinkageError
+
+    private fun combineFailure(current: Throwable?, next: Throwable): Throwable {
+        if (current == null) return next
+        if (current === next) return current
+        val promote = (isFatal(next) && !isFatal(current)) || (next is Error && current !is Error)
+        return if (promote) {
+            next.addSuppressed(current)
+            next
+        } else {
+            current.addSuppressed(next)
+            current
+        }
+    }
+
+    private class HubTicket(
+        private val hub: LooperHub,
+    ) : FrameTicket {
+        var canceled: Boolean = false
+
+        override fun cancel() {
+            hub.cancel(this)
+        }
+    }
+
+    private class LooperHub(
+        private val looper: Looper,
+        private val mainThread: Thread,
+    ) : (FrameBudget) -> Unit {
+        var posted: Boolean = false
+        var dispatched: Boolean = false
+        var posterTicket: FrameTicket? = null
+        private var singleCallback: ((FrameBudget) -> Unit)? = null
+        private var singleTicket: HubTicket? = null
+        private var extraCallbacks: Array<((FrameBudget) -> Unit)?>? = null
+        private var extraTickets: Array<HubTicket?>? = null
+        private var extraCount: Int = 0
+
+        fun add(callback: (FrameBudget) -> Unit): HubTicket {
+            val ticket = HubTicket(this)
+            if (singleTicket == null) {
+                singleCallback = callback
+                singleTicket = ticket
+                return ticket
+            }
+            var cbs = extraCallbacks
+            var ts = extraTickets
+            if (cbs == null || ts == null) {
+                cbs = arrayOfNulls(4)
+                ts = arrayOfNulls(4)
+                extraCallbacks = cbs
+                extraTickets = ts
+            } else if (extraCount == cbs.size) {
+                val newCap = cbs.size shl 1
+                cbs = cbs.copyOf(newCap)
+                ts = ts.copyOf(newCap)
+                extraCallbacks = cbs
+                extraTickets = ts
+            }
+            cbs[extraCount] = callback
+            ts[extraCount] = ticket
+            extraCount++
+            return ticket
+        }
+
+        fun rollbackFailedPost(ticket: HubTicket) {
+            ticket.canceled = true
+            if (singleTicket === ticket) {
+                singleTicket = null
+                singleCallback = null
+            } else {
+                removeExtra(ticket)
+            }
+            posted = false
+            posterTicket = null
+        }
+
+        fun cancel(ticket: HubTicket) {
+            check(Thread.currentThread() === mainThread) {
+                "Frame driver requires the main thread (current=${Thread.currentThread().name}, main=${mainThread.name})"
+            }
+            if (ticket.canceled) return
+            ticket.canceled = true
+            if (singleTicket === ticket) {
+                singleTicket = null
+                singleCallback = null
+            } else {
+                removeExtra(ticket)
+            }
+            if (singleTicket == null && extraCount == 0 && posted) {
+                posted = false
+                removeHubIfSame(looper, this)
+                val pt = posterTicket
+                posterTicket = null
+                pt?.cancel()
+            }
+        }
+
+        private fun removeExtra(ticket: HubTicket) {
+            val ts = extraTickets ?: return
+            val cbs = extraCallbacks ?: return
+            val count = extraCount
+            for (i in 0 until count) {
+                if (ts[i] === ticket) {
+                    val last = count - 1
+                    if (i < last) {
+                        System.arraycopy(ts, i + 1, ts, i, last - i)
+                        System.arraycopy(cbs, i + 1, cbs, i, last - i)
+                    }
+                    ts[last] = null
+                    cbs[last] = null
+                    extraCount = last
+                    return
+                }
+            }
+        }
+
+        override fun invoke(budget: FrameBudget) {
+            dispatched = true
+            posted = false
+            removeHubIfSame(looper, this)
+            posterTicket = null
+            val firstCb = singleCallback
+            val firstT = singleTicket
+            val extras = extraCallbacks
+            val extraTs = extraTickets
+            val count = extraCount
+            singleCallback = null
+            singleTicket = null
+            extraCallbacks = null
+            extraTickets = null
+            extraCount = 0
+
+            // Single-client fast path: zero extra wrapping, zero loop, zero snapshot allocation.
+            if (count == 0) {
+                if (firstCb != null && firstT != null && !firstT.canceled) {
+                    firstT.canceled = true
+                    firstCb(budget)
+                }
+                return
+            }
+
+            var failure: Throwable? = null
+            if (firstCb != null && firstT != null && !firstT.canceled) {
+                firstT.canceled = true
+                try {
+                    firstCb(budget)
+                } catch (error: Throwable) {
+                    failure = combineFailure(failure, error)
+                }
+            }
+            if (extras != null && extraTs != null) {
+                for (i in 0 until count) {
+                    val ticket = extraTs[i]
+                    val cb = extras[i]
+                    extraTs[i] = null
+                    extras[i] = null
+                    if (ticket != null && cb != null && !ticket.canceled) {
+                        ticket.canceled = true
+                        try {
+                            cb(budget)
+                        } catch (error: Throwable) {
+                            failure = combineFailure(failure, error)
+                        }
+                    }
+                }
+            }
+            if (failure != null) throw failure
         }
     }
 }

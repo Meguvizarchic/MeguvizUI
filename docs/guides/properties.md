@@ -99,15 +99,18 @@ resourceSensitive = true
 
 ## 内置 `Properties` 选型对照
 
-源码：`ui-widgets/src/main/kotlin/io/github/jichuo1/meguviz/ui/widgets/Properties.kt`（5 个工厂均返回缓存单例 `PropertySpec`，零重复构造）。
+源码：`ui-widgets/src/main/kotlin/io/github/jichuo1/meguviz/ui/widgets/Properties.kt`（8 个工厂均返回缓存单例 `PropertySpec`，零重复构造；原有 5 项保留为 `Properties.INSTANCE` 实例方法以维持 `1.0.0` 二进制兼容，`1.2.3` 新增的 `alpha()` / `enabled()` / `contentDescription()` 带有 `@JvmStatic`，Java 可直接写 `Properties.alpha()` 等静态调用）。
 
 | spec | 类型 / `id` | 关键配置 | 适用场景 | 不适用场景 |
 | --- | --- | --- | --- | --- |
-| `plainText()` | `TextView, String` / `"text"` | `SHARED_READ`、`coalescible = true`、`equivalent` 比较、`comparisonAllowed` 排除 `EditText` 与非空 `filters`（兼容定制控件返回 null `filters`） | 无输入/过滤器副作用的不可变纯标签 | `EditText`、带 `InputFilter` 的文本框、富文本 span、必须保次的写入 |
-| `richText()` | `TextView, CharSequence` / `"text"` | `ALWAYS_WRITE`、`coalescible = false`、`snapshot = { SpannedString(it) }` | 富文本、span、每次均须触达 `TextView` 的设置 | 需要按 `toString()` 去重的纯文本标签 |
+| `plainText()` | `TextView, String` / `"text"` | `SHARED_READ`、`coalescible = true`、单次读取 `view.text`（非 `String` 用哨兵跳过比较）、`comparisonAllowed` 排除 `EditText` 与非空 `filters` | 无输入/过滤器副作用的不可变纯标签 | `EditText`、带 `InputFilter` 的文本框、富文本 span、必须保次的写入 |
+| `richText()` | `TextView, CharSequence` / `"text"` | `ALWAYS_WRITE`、`coalescible = false`、`snapshot` 对 `String`/`SpannedString` 透传、其余拷贝为 `SpannedString` | 富文本、span、每次均须触达 `TextView` 的设置 | 需要按 `toString()` 去重的纯文本标签 |
 | `textColor()` | `TextView, Int` / `"textColor"` | `SHARED_READ`、`resourceSensitive = true`、`coalescible = true`、`read = { currentTextColor }` | 主题或资源派生的文本颜色 | 非 `TextView` 控件颜色（需自行定义 spec） |
-| `visibility()` | `View, Int` / `"visibility"` | `SHARED_READ`、`coalescible = true`、`read = { visibility }` | 任意 `View` 可见性切换 | 渐变透明度动画（应控制 `alpha`） |
+| `visibility()` | `View, Int` / `"visibility"` | `SHARED_READ`、`coalescible = true`、`read = { visibility }`；`1.2.3` 校验输入必须为 `VISIBLE` / `INVISIBLE` / `GONE` | 任意 `View` 可见性切换 | 渐变透明度控制（改用 `alpha()`） |
 | `checked()` | `CompoundButton, Boolean` / `"checked"` | `ALWAYS_WRITE`、`coalescible = false`、无 `equivalent` | 复选框、开关等保留每次交互状态的操作 | 需按值合并去重的纯展示状态 |
+| `alpha()`（`1.2.3`，`@JvmStatic`） | `View, Float` / `"alpha"` | `EffectMask.PAINT`、`SHARED_READ`、`coalescible = true`；校验有限值在 `[0.0, 1.0]` 并归一化 `-0.0f` 为 `0.0f` | 任意 `View` 透明度展示状态 | 非有限值或外部属性动画并发改写（外部动画应先 `reserveProperties`） |
+| `enabled()`（`1.2.3`，`@JvmStatic`） | `View, Boolean` / `"enabled"` | `EffectMask.PAINT or SEMANTICS`、`SHARED_READ`、`coalescible = true`、`read = { isEnabled }` | 按钮与控件可用/禁用状态 | 需要保留重复切换副作用的自定义控件 |
+| `contentDescription()`（`1.2.3`，`@JvmStatic`） | `View, CharSequence?` / `"contentDescription"` | `EffectMask.SEMANTICS`、`SHARED_READ`、`coalescible = true`、`snapshot` 对 `null`/`String`/`SpannedString` 透传、可变文本拷贝为 `SpannedString` | 无障碍内容描述更新 | — |
 
 ## 自定义 `PropertySpec` 模板
 

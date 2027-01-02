@@ -106,6 +106,23 @@ lease.close()
 codeBinding.close()
 ```
 
+## AGP 9 R8 Full-Mode 混淆配置提示
+
+`RefBindingSession.viewFactory(type, parameterTypes, arguments)` 在运行期通过 `CodeScope` 反射查找目标 `View` 的构造器（默认为单一参数 `<init>(android.content.Context)`），`RefViewLease.method(QuerySpec)` 同样在运行期按名称与签名查找方法。
+
+在 AGP 9 的 R8 Full-Mode 下，若目标 `View` 未在静态代码或 XML 中直接实例化，R8 可能裁剪或改写其 `<init>(Context)` 构造器与被反射调用的方法，导致 Release 构建运行期无法解析 `ConstructorPlan` 或 `MethodPlan`。请宿主在应用的 `proguard-rules.pro` 中为反射目标类显式添加保留规则（模块库自身无法预知宿主动态类，因此不能代替宿主全局保留）：
+
+```proguard
+# 保留通过 RefBindingSession.viewFactory 动态构造的 View 及其 <init>(Context) 构造器
+-keep class com.example.dynamic.MyCustomView {
+    public <init>(android.content.Context);
+    # 若同时通过 RefViewLease.method(...) 反射调用业务方法，一并保留对应签名：
+    public void refresh();
+}
+```
+
+若向 `viewFactory` 传入了自定义 `parameterTypes`，请将规则中的构造器签名同步改为实际参数列表。
+
 ## 常见错误
 
 | 错误 | 原因 | 处理 |

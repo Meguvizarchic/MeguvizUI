@@ -213,8 +213,6 @@ class P2MatrixInstrumentation : Instrumentation() {
             .put("stable_ids", JSONObject(after.restoredIds.mapValues { it.value }))
     }
 
-    private fun MatrixActivity.stateJsonSafe(): String = runCatching { stateJson() }.getOrDefault("{}")
-
     override fun onStart() {
         val cases = linkedMapOf<String, () -> Unit>(
             "rotation_restores_model_scroll_focus_ids" to ::rotation,

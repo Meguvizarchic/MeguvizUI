@@ -190,8 +190,8 @@
 
 ### Q: 恢复不生效 / 被撤销
 
-- **原因 1**：在 `register` / `restoreAfterLayout` 之后又调用了 `userInteracted()`。`userInteracted()` 会递增交互代际并取消待恢复（`ViewRestoration.kt`）；`restoreAfterLayout` 只在代际一致时恢复。输入控制器应在记录新意图前调用它。
-- **原因 2**：`restoreAfterLayout(root)` 只在 `root.isLaidOut` 后触发一次；布局未完成时不会恢复。
+- **原因 1**：在 `register` / `registerAll` / `restoreAfterLayout` 之后又调用了 `userInteracted()`。`userInteracted()` 会递增交互代际并取消待恢复（`ViewRestoration.kt`）；`restoreAfterLayout` 只在代际一致时恢复。输入控制器应在记录新意图前调用它。
+- **原因 2**：`restoreAfterLayout(root)` 只在 `root.isLaidOut` 后触发一次；布局未完成时不会恢复。若布局完成前会话转为 `DETACHED`，`1.2.3` 会安全取消挂起监听但保留已保存的表现快照，请在 `reattach()` 回到 `ACTIVE` 后再次调用 `restoreAfterLayout(root)`。
 - **原因 3**：`ref.token(resources = true)` 已失效（theme / resource / attach 代际变化），恢复被跳过。
 - **原因 4**：保存的是 `ViewPresentation`（focus/scroll/selection），不包含文本内容；文本必须来自应用业务数据模型（`ViewRestoration.kt` 注释、`docs/api-semantics.md`）。
 
@@ -199,7 +199,7 @@
 
 1. 应用先恢复业务数据模型（包括编辑框文本）。
 2. 构建节点并挂载。
-3. `ViewRestoration.register(path, ref, root)` 登记稳定 id。
+3. `ViewRestoration.register(path, ref, root)` 或批量 `ViewRestoration.registerAll(entries, root)`（`1.2.3`，单次扫描已占用 ID）登记稳定 id。
 4. `restoreAfterLayout(root)`，布局后恢复焦点、选择、滚动。
 5. 输入控制器在用户交互时调用 `userInteracted()` 撤销旧恢复。
 
@@ -318,12 +318,12 @@
 
 | 操作 | 行为 | 源码 |
 | --- | --- | --- |
-| `detach()` | 状态 DETACHED，attach 代际递增，调度器暂停并清队列 | `UiSession.kt` |
-| `reattach()` | 要求当前为 DETACHED；调度器为 PAUSED 时 `resume()`（`main` 也放行已显式 `recover()` 为 ACTIVE），attach 代际递增，状态 ACTIVE | `UiSession.kt` |
+| `detach()` | 状态 DETACHED，attach 代际递增，通知 `onDetach` 监听（`1.2.3`），调度器暂停并清队列 | `UiSession.kt` |
+| `reattach()` | 要求当前为 DETACHED 且无 `requestClose()` 待决；调度器为 PAUSED 时 `resume()`（`1.2.3` 也放行已显式 `recover()` 为 ACTIVE），attach 代际递增，状态 ACTIVE | `UiSession.kt` |
 | `rebind(ref)` | 提升 binding 代际，释放旧监听/属性，清空属性槽（保留重入新绑），`discardInvalid()` | `UiSession.kt` |
 | `release(ref)` | 递归释放子树；CREATED/TRANSFERRED 移除 View，BORROWED 保留外部结构 | `UiSession.kt` |
 
-`reattach()` 的 `check(state == SessionState.DETACHED)`（`UiSession.kt`）与 `nodeOf` 中的 `check(ref.session === this)` **没有异常消息**，误用会抛无消息的 `IllegalStateException`。
+在 `1.2.3` 中，`reattach()`、`detach()` 与 `release()` 的前置校验已补齐带状态与线程上下文的异常消息；消费历史 Central `1.2.0` 制品时仍可能抛出无消息的 `IllegalStateException`。
 
 ### Q: 为什么不能用 `WeakHashMap<View, Binding>` 缓存绑定或桥接注册？
 

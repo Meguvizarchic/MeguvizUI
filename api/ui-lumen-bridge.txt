@@ -42,6 +42,9 @@ public final class io.github.jichuo1.meguviz.ui.lumen.PrismRegistration implemen
   public io.github.jichuo1.meguviz.ui.lumen.PrismRegistration(io.github.jichuo1.meguviz.ui.UiSession, com.lumen.coacervation.engine.host.LumenPrismGlass, java.lang.AutoCloseable, kotlin.jvm.functions.Function1<? super io.github.jichuo1.meguviz.ui.lumen.PrismRegistration, kotlin.Unit>);
     descriptor: (Lio/github/jichuo1/meguviz/ui/UiSession;Lcom/lumen/coacervation/engine/host/LumenPrismGlass;Ljava/lang/AutoCloseable;Lkotlin/jvm/functions/Function1;)V
 
+  public final void seedInitialState$ui_lumen_bridge(com.lumen.coacervation.engine.host.LumenPrismOptions, com.lumen.coacervation.engine.model.LumenPalette);
+    descriptor: (Lcom/lumen/coacervation/engine/host/LumenPrismOptions;Lcom/lumen/coacervation/engine/model/LumenPalette;)V
+
   public final boolean isClosed();
     descriptor: ()Z
 
@@ -70,6 +73,9 @@ public final class io.github.jichuo1.meguviz.ui.lumen.PrismRegistration implemen
 public final class io.github.jichuo1.meguviz.ui.lumen.SurfaceRegistration implements java.lang.AutoCloseable {
   public io.github.jichuo1.meguviz.ui.lumen.SurfaceRegistration(io.github.jichuo1.meguviz.ui.UiSession, com.lumen.coacervation.engine.host.LumenSurfaceBinding, java.lang.AutoCloseable, kotlin.jvm.functions.Function1<? super io.github.jichuo1.meguviz.ui.lumen.SurfaceRegistration, kotlin.Unit>);
     descriptor: (Lio/github/jichuo1/meguviz/ui/UiSession;Lcom/lumen/coacervation/engine/host/LumenSurfaceBinding;Ljava/lang/AutoCloseable;Lkotlin/jvm/functions/Function1;)V
+
+  public final void seedInitialState$ui_lumen_bridge(com.lumen.coacervation.engine.host.LumenSurfaceOptions, com.lumen.coacervation.engine.host.LumenSurfaceEnhancements);
+    descriptor: (Lcom/lumen/coacervation/engine/host/LumenSurfaceOptions;Lcom/lumen/coacervation/engine/host/LumenSurfaceEnhancements;)V
 
   public final boolean isClosed();
     descriptor: ()Z

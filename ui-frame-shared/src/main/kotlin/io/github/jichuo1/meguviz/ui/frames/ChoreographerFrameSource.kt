@@ -16,6 +16,8 @@ import android.view.Choreographer
 import io.github.jichuo1.meguviz.ui.scheduler.FrameBudget
 import io.github.jichuo1.meguviz.ui.scheduler.FrameTicket
 
+private const val CHOREOGRAPHER_SOURCE = "meguviz.ui.shared-frame.choreographer"
+
 /**
  * Choreographer-backed [FrameSource]. One instance per owner thread; [SharedFrameDriver] keeps a
  * single platform callback alive for all of its clients.
@@ -25,70 +27,96 @@ import io.github.jichuo1.meguviz.ui.scheduler.FrameTicket
  */
 class ChoreographerFrameSource : FrameSource {
     private val ownerThread: Thread
-    private val choreographer: Choreographer
-    private val vsyncSource: FrameSource?
-    private var legacyGeneration = 0L
-    private var legacyCallback: ((FrameBudget) -> Unit)? = null
-    private val legacyPlatformCallback = Choreographer.FrameCallback { time ->
-        val consumer = legacyCallback
-        legacyCallback = null
-        consumer?.invoke(FrameBudget(time, source = SOURCE))
-    }
+    private val delegate: FrameSource
 
     init {
         val mainLooper = Looper.getMainLooper()
-        check(Looper.myLooper() === mainLooper) { "Frame source requires the main thread" }
+        check(mainLooper != null && Looper.myLooper() === mainLooper) { "Frame source requires the main thread" }
         ownerThread = mainLooper.thread
-        choreographer = Choreographer.getInstance()
+        val choreographer = Choreographer.getInstance()
         // API 33+ exposes the frame deadline through postVsyncCallback; older releases keep the
-        // fixed work budget and an advisory budget. VsyncSource is a separate class so its
-        // Choreographer.VsyncCallback reference is only resolved on API 33+; the same reference in
-        // this class body would abort class verification on API 27-32 and block optimization.
-        vsyncSource = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+        // fixed work budget and an advisory budget. Keeping both LegacySource and VsyncSource as
+        // distinct FrameSource implementations behind `delegate` (paired with consumer-rules.pro)
+        // prevents R8 from narrowing `delegate` to VsyncSource or merging API 27/33 callbacks.
+        delegate = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             VsyncSource(choreographer, ownerThread)
-        } else null
+        } else {
+            LegacySource(choreographer, ownerThread)
+        }
     }
 
     override fun requestFrame(callback: (FrameBudget) -> Unit): FrameTicket {
-        checkMainThread()
-        val source = vsyncSource
-        return if (source != null) source.requestFrame(callback) else legacyFrame(callback)
+        check(Thread.currentThread() === ownerThread) { "Frame source requires the main thread" }
+        return delegate.requestFrame(callback)
     }
 
-    private fun legacyFrame(callback: (FrameBudget) -> Unit): FrameTicket {
-        if (legacyCallback == null) {
-            val generation = ++legacyGeneration
-            legacyCallback = callback
-            try {
-                choreographer.postFrameCallback(legacyPlatformCallback)
-            } catch (failure: Throwable) {
-                if (legacyGeneration == generation) legacyCallback = null
-                throw failure
+    private class LegacySource(
+        private val choreographer: Choreographer,
+        private val ownerThread: Thread,
+    ) : FrameSource, Choreographer.FrameCallback {
+        private var generation = 0L
+        private var activeCallback: ((FrameBudget) -> Unit)? = null
+
+        override fun requestFrame(callback: (FrameBudget) -> Unit): FrameTicket {
+            if (activeCallback == null) {
+                var token = ++generation
+                if (token == 0L) token = ++generation
+                activeCallback = callback
+                try {
+                    choreographer.postFrameCallback(this)
+                } catch (failure: Throwable) {
+                    if (generation == token) activeCallback = null
+                    throw failure
+                }
+                return LegacyTicket(this, token)
             }
-            return FrameTicket {
-                checkMainThread()
-                if (legacyGeneration == generation && legacyCallback != null) {
-                    legacyCallback = null
-                    choreographer.removeFrameCallback(legacyPlatformCallback)
+            val oneShot = OneShotLegacy(choreographer, ownerThread, callback)
+            choreographer.postFrameCallback(oneShot)
+            return oneShot
+        }
+
+        override fun doFrame(frameTimeNanos: Long) {
+            val consumer = activeCallback
+            activeCallback = null
+            consumer?.invoke(FrameBudget(frameTimeNanos, source = CHOREOGRAPHER_SOURCE))
+        }
+
+        fun cancelToken(token: Long) {
+            check(Thread.currentThread() === ownerThread) { "Frame source requires the main thread" }
+            if (generation == token && activeCallback != null) {
+                activeCallback = null
+                choreographer.removeFrameCallback(this)
+            }
+        }
+
+        private class LegacyTicket(
+            private val source: LegacySource,
+            private val token: Long,
+        ) : FrameTicket {
+            override fun cancel() {
+                source.cancelToken(token)
+            }
+        }
+
+        private class OneShotLegacy(
+            private val choreographer: Choreographer,
+            private val ownerThread: Thread,
+            private var pending: ((FrameBudget) -> Unit)?,
+        ) : Choreographer.FrameCallback, FrameTicket {
+            override fun doFrame(frameTimeNanos: Long) {
+                val consumer = pending
+                pending = null
+                consumer?.invoke(FrameBudget(frameTimeNanos, source = CHOREOGRAPHER_SOURCE))
+            }
+
+            override fun cancel() {
+                check(Thread.currentThread() === ownerThread) { "Frame source requires the main thread" }
+                if (pending != null) {
+                    pending = null
+                    choreographer.removeFrameCallback(this)
                 }
             }
         }
-        var pending: ((FrameBudget) -> Unit)? = callback
-        val platformCallback = Choreographer.FrameCallback { time ->
-            val consumer = pending
-            pending = null
-            consumer?.invoke(FrameBudget(time, source = SOURCE))
-        }
-        choreographer.postFrameCallback(platformCallback)
-        return FrameTicket {
-            checkMainThread()
-            pending = null
-            choreographer.removeFrameCallback(platformCallback)
-        }
-    }
-
-    private fun checkMainThread() {
-        check(Thread.currentThread() === ownerThread) { "Frame source requires the main thread" }
     }
 
     /**
@@ -103,71 +131,89 @@ class ChoreographerFrameSource : FrameSource {
     private class VsyncSource(
         private val choreographer: Choreographer,
         private val ownerThread: Thread,
-    ) : FrameSource {
+    ) : FrameSource, Choreographer.VsyncCallback {
         private var generation = 0L
         private var activeCallback: ((FrameBudget) -> Unit)? = null
-        private val platformCallback = Choreographer.VsyncCallback { data ->
-            val consumer = activeCallback
-            activeCallback = null
-            if (consumer != null) deliverVsync(data, consumer)
-        }
 
         override fun requestFrame(callback: (FrameBudget) -> Unit): FrameTicket {
             if (activeCallback == null) {
-                val token = ++generation
+                var token = ++generation
+                if (token == 0L) token = ++generation
                 activeCallback = callback
                 try {
-                    choreographer.postVsyncCallback(platformCallback)
+                    choreographer.postVsyncCallback(this)
                 } catch (failure: Throwable) {
                     if (generation == token) activeCallback = null
                     throw failure
                 }
-                return FrameTicket {
-                    checkMainThread()
-                    if (generation == token && activeCallback != null) {
-                        activeCallback = null
-                        choreographer.removeVsyncCallback(platformCallback)
-                    }
-                }
+                return VsyncTicket(this, token)
             }
-            var pending: ((FrameBudget) -> Unit)? = callback
-            val oneShot = Choreographer.VsyncCallback { data ->
+            val oneShot = OneShotVsync(choreographer, ownerThread, callback)
+            choreographer.postVsyncCallback(oneShot)
+            return oneShot
+        }
+
+        override fun onVsync(data: Choreographer.FrameData) {
+            val consumer = activeCallback
+            activeCallback = null
+            if (consumer != null) VsyncSourceDelivery.deliver(data, consumer)
+        }
+
+        fun cancelToken(token: Long) {
+            check(Thread.currentThread() === ownerThread) { "Frame source requires the main thread" }
+            if (generation == token && activeCallback != null) {
+                activeCallback = null
+                choreographer.removeVsyncCallback(this)
+            }
+        }
+
+        private class VsyncTicket(
+            private val source: VsyncSource,
+            private val token: Long,
+        ) : FrameTicket {
+            override fun cancel() {
+                source.cancelToken(token)
+            }
+        }
+
+        private class OneShotVsync(
+            private val choreographer: Choreographer,
+            private val ownerThread: Thread,
+            private var pending: ((FrameBudget) -> Unit)?,
+        ) : Choreographer.VsyncCallback, FrameTicket {
+            override fun onVsync(data: Choreographer.FrameData) {
                 val consumer = pending
                 pending = null
-                if (consumer != null) deliverVsync(data, consumer)
+                if (consumer != null) VsyncSourceDelivery.deliver(data, consumer)
             }
-            choreographer.postVsyncCallback(oneShot)
-            return FrameTicket {
-                checkMainThread()
-                pending = null
-                choreographer.removeVsyncCallback(oneShot)
-            }
-        }
 
-        private fun deliverVsync(data: Choreographer.FrameData, consumer: (FrameBudget) -> Unit) {
-            var frameTime = 0L
-            var deadline: Long? = null
-            try {
-                // Read frameTimeNanos inside the try block as well: a metadata failure must never
-                // escape into Choreographer and leave SharedFrameDriver stalled.
-                frameTime = data.frameTimeNanos
-                deadline = data.preferredFrameTimeline.deadlineNanos.takeIf { it > 0 }
-            } catch (_: Exception) {
-                // Platform timeline unavailable: keep an advisory budget instead of stalling.
-                if (frameTime <= 0L) frameTime = System.nanoTime()
-                deadline = null
+            override fun cancel() {
+                check(Thread.currentThread() === ownerThread) { "Frame source requires the main thread" }
+                if (pending != null) {
+                    pending = null
+                    choreographer.removeVsyncCallback(this)
+                }
             }
-            consumer(FrameBudget(frameTime, deadline, deadline == null, SOURCE))
-        }
-
-        private fun checkMainThread() {
-            check(Thread.currentThread() === ownerThread) { "Frame source requires the main thread" }
         }
     }
+}
 
-    // Both modifiers are required: a bare `const val` in a private companion still compiles to a
-    // public static field on the outer class, which would freeze it into the JVM API baseline.
-    private companion object {
-        private const val SOURCE = "meguviz.ui.shared-frame.choreographer"
+@SuppressLint("UseRequiresApi")
+@TargetApi(Build.VERSION_CODES.TIRAMISU)
+private object VsyncSourceDelivery {
+    fun deliver(data: Choreographer.FrameData, consumer: (FrameBudget) -> Unit) {
+        var frameTime = 0L
+        var deadline: Long? = null
+        try {
+            // Read frameTimeNanos inside the try block as well: a metadata failure must never
+            // escape into Choreographer and leave SharedFrameDriver stalled.
+            frameTime = data.frameTimeNanos
+            deadline = data.preferredFrameTimeline.deadlineNanos.takeIf { it > 0L }
+        } catch (_: Exception) {
+            // Platform timeline unavailable: keep an advisory budget instead of stalling.
+            if (frameTime <= 0L) frameTime = System.nanoTime()
+            deadline = null
+        }
+        consumer(FrameBudget(frameTime, deadline, deadline == null, CHOREOGRAPHER_SOURCE))
     }
 }

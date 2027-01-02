@@ -126,4 +126,57 @@ class UiPlanValidationTest {
         // Subsequent close() on a directly disposed session is a clean idempotent no-op.
         mounted.close()
     }
+
+    @Test fun validateAndResolveHandle2000DeepNestedTreeIterativelyWithoutStackOverflow() {
+        val depth = 2000
+        var current = PlanNode(key = "n${depth - 1}", componentId = "test.box")
+        for (i in depth - 2 downTo 0) {
+            current = PlanNode(key = "n$i", componentId = "test.box", children = listOf(current))
+        }
+        val plan = UiPlan(rootKind = "frame", nodes = listOf(current))
+        val validated = plan.validate(maxNodes = depth + 10, maxDepth = depth + 10)
+
+        val boxType = ComponentType("test.box", FrameLayout::class.java)
+        val factory = ViewFactory<FrameLayout> { error("resolve must not construct views") }
+        val registry = RegistrySnapshot.install(
+            listOf(FactoryRegistration(ExtensionDescriptor("test.box", "1.0.0"), boxType, factory)),
+        )
+        val adapter = PlanComponent(
+            type = boxType,
+            parentKind = "frame",
+            parentClass = FrameLayout::class.java,
+            parentPolicy = object : ParentPolicy<FrameLayout, FrameLayout.LayoutParams> {},
+            layoutParams = { w, h -> FrameLayout.LayoutParams(w, h) },
+            childKind = "frame",
+        )
+        val resolved = validated.resolve(registry, listOf(adapter))
+        // Walk resolved tree iteratively to confirm all 2000 levels were preserved in order.
+        var cursor: ResolvedNode? = resolved.nodes.single()
+        var walked = 0
+        while (cursor != null) {
+            assertEquals("n$walked", cursor.node.key)
+            walked++
+            cursor = cursor.children.singleOrNull()
+        }
+        assertEquals(depth, walked)
+        assertEquals(1L, registry.candidateChecks)
+    }
+
+    @Test fun planSupportCombineFailurePromotesFatalAndPreventsSelfSuppression() {
+        val supportClass = Class.forName("io.github.jichuo1.meguviz.ui.plan.PlanSupport")
+        val instance = supportClass.getDeclaredField("INSTANCE").apply { isAccessible = true }.get(null)
+        val combine = supportClass.getDeclaredMethod("combineFailure", Throwable::class.java, Throwable::class.java)
+            .apply { isAccessible = true }
+
+        val nonFatal = IllegalStateException("first")
+        val fatal = LinkageError("second fatal")
+        val promoted = combine.invoke(instance, nonFatal, fatal) as Throwable
+        assertTrue(promoted === fatal)
+        assertEquals(1, promoted.suppressed.size)
+        assertTrue(promoted.suppressed[0] === nonFatal)
+
+        val selfCombined = combine.invoke(instance, nonFatal, nonFatal) as Throwable
+        assertTrue(selfCombined === nonFatal)
+        assertEquals(0, selfCombined.suppressed.size)
+    }
 }

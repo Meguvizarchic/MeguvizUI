@@ -38,13 +38,13 @@ Windows 可用 `gradlew.bat`；遇到 JDK Unix-domain socket 临时目录问题�
 
 [SchedulerProbe.java](../scripts/performance/SchedulerProbe.java) 与 [SchedulerProbeV2.java](../scripts/performance/SchedulerProbeV2.java) 在计量前均会核验 FIFO、合并、公平轮转、重入、故障恢复、关闭清空及 `vararg` 数组外部修改隔离。
 
-### 当前 `main` 调度器架构与热路径要点
+### 当前 `1.2.3`（`main`）调度器架构与自适应要点
 
 - **紧凑列式 `StateTable` + 惰性冷数组 + 1 槽 MRU**：以平行数组取代 `LinkedHashMap<Any, StateEntry>`，消除 `Entry`/`StateEntry` 分配；冷数组（`valueActions`/`payloads`/`revisions`/`abandonedBelow`）按需惰性分配；`drain()` 期间对帧快照 `frameStates` 执行 O(1) `consumeIndex`（立即置空对象引用并保持探测链完整，全排空仅需单次 `Arrays.fill(table, 0)`）；1 槽 MRU 身份缓存加速高频同槽合并。
-- **内部零闭包参数化快路径（`submitStateWithValue`）**：`PropertyBinding.submit(value)` 对 `coalescible = true` 属性复用缓存的校验闭包与无捕获 `applyAction`，直接把快照写入 `StateTable.payloads`，彻底消除每次提交的闭包分配。
-- **强类型 `CommandQueue` + 惰性批数组**：单命令路径采用强类型 `Array<(() -> Unit)?>`、`Array<(() -> Boolean)?>`，仅在出现 `submitBatch` 时惰性分配批数组，彻底消除 Kotlin `TypeIntrinsics.beforeCheckcastToFunctionOfArity` 在 JDK 17 上的二级接口缓存慢路径；`discardInvalid` 保持逻辑释放 + 一次 O(C) 压实（历史对比数据见 [data/2026-11-08-discard-sweep.csv](performance/data/2026-11-08-discard-sweep.csv)，行为等价由 600 种子随机重入 `DiscardInvalidEquivalenceTest` 锁定）。
-- **原语 `IntArray` 分组环与冷热拆分**：`GroupTable` 与 `StateIndex` 直接按条目下标建链，消除 `applyState` 每次重查 `groupId()`；纯部分排空直出 `nextStateGroups` 跳过 `LinkedHashSet` 分配；`drain()` 按纯命令 / 纯状态 / 混合分派并外提状态写回。
-- **真实帧 deadline 与跨线程合流**：`ChoreographerFrameDriver` 在 API 33+ 使用 `postVsyncCallback` 复制 `preferredFrameTimeline.deadlineNanos`（`estimated = false`，派生预算 `min(maxFrameWorkNanos, deadline - started - 1ms)`）；`submitStateAsync` / `submitCommandAsync` 通过有界列式 handoff 将 N 次后台提交折叠为 1 次 owner 派发（由 `CrossThreadSubmissionTest` 锁定）；`rebind` / `releaseNode` 批量抑制逐绑定重复 `discardInvalid()` 扫描。
+- **内部零闭包参数化快路径（`submitStateWithValue`）**：`PropertyBinding.submit(value)` 对 `coalescible = true` 属性复用缓存的校验闭包与无捕获 `applyAction`，直接把快照写入 `StateTable.payloads`，消除每次提交的闭包分配。
+- **强类型 `CommandQueue` + 惰性批数组**：单命令路径采用强类型 `Array<(() -> Unit)?>`、`Array<(() -> Boolean)?>`，仅在出现 `submitBatch` 时惰性分配批数组，消除 Kotlin `TypeIntrinsics.beforeCheckcastToFunctionOfArity` 在 JDK 17 上的二级接口缓存慢路径；`discardInvalid` 保持逻辑释放 + 一次 O(C) 压实（历史对比数据见 [data/2026-11-08-discard-sweep.csv](performance/data/2026-11-08-discard-sweep.csv)，行为等价由 600 种子随机重入 `DiscardInvalidEquivalenceTest` 锁定）。
+- **原语 `IntArray` 分组环、迟滞缩容与 `pause()` 空闲释放**：`GroupTable` 与 `StateIndex` 直接按条目下标建链，消除 `applyState` 每次重查 `groupId()`；纯部分排空直出 `nextStateGroups` 跳过 `LinkedHashSet` 分配；`drain()` 按纯命令 / 纯状态 / 混合分派并外提状态写回；内部表与草稿数组超过容量 `64` 且连续 `64` 帧低载（`< 1/8` 或空载）时自动迟滞缩容回基线（表 `16`、草稿 `32`），`pause()` 与 `close()` 立即释放空闲内存。
+- **主线程 VSync Hub、64 位防溢出、保守步长采样与跨线程搭车补投**：`ChoreographerFrameDriver` 在 API 33+ 使用 `postVsyncCallback` 复制 `preferredFrameTimeline.deadlineNanos`（`estimated = false`），并通过按 `Looper` 引用计数的 `MainVsyncHub` 共享同线程 VSync 订阅；`UiScheduler.drain` 使用 64 位饱和差值 `saturatingRemainingNanos` 防止极端时间戳溢出，在默认 `System::nanoTime` 且快步长（`< 16 µs`、剩余 `> 256 µs`）下以保守步长（最高 `4`）减少时钟读取；`submitStateAsync` / `submitCommandAsync` 在 `dispatcher.post` 失败回滚时对并发搭车项执行补投；`:ui-core`、`:ui-widgets`、`:ui-frame-shared`、`:ui-recycler`、`:ui-text` 均附带 AGP 9 R8 Full-Mode `consumer-rules.pro`。
 
 ### `SchedulerProbeV2` 静默主机实测（当前 `main`）
 

@@ -50,7 +50,8 @@ class AndroidFrameDriver(
     /** Registers a single close callback; upstream close clears pending tickets before notifying. */
     fun onClose(action: () -> Unit) {
         dispatcher.checkOwner()
-        check(!isClosed && closeAction == null) { "Frame driver closed or close listener already owned" }
+        check(!isClosed) { "Android frame driver is already closed" }
+        check(closeAction == null) { "Android frame driver close listener is already owned" }
         closeAction = action
     }
 
@@ -61,7 +62,7 @@ class AndroidFrameDriver(
         check(!slot.hasPending()) { "A UI session may have only one pending frame request" }
         val generation = slot.beginRequest(callback)
         try {
-            checkNotNull(channel).requestFrame()
+            checkNotNull(channel) { "Android frame channel is unavailable" }.requestFrame()
         } catch (failure: Throwable) {
             slot.rollbackRequest(generation)
             throw failure

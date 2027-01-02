@@ -477,6 +477,12 @@ public final class io.github.jichuo1.meguviz.ui.UiSession implements java.lang.A
   public final void onClose(kotlin.jvm.functions.Function0<kotlin.Unit>);
     descriptor: (Lkotlin/jvm/functions/Function0;)V
 
+  public final java.lang.AutoCloseable onDetach(kotlin.jvm.functions.Function0<kotlin.Unit>);
+    descriptor: (Lkotlin/jvm/functions/Function0;)Ljava/lang/AutoCloseable;
+
+  public final java.lang.AutoCloseable onResourcesChanged(kotlin.jvm.functions.Function0<kotlin.Unit>);
+    descriptor: (Lkotlin/jvm/functions/Function0;)Ljava/lang/AutoCloseable;
+
   public final <V extends android.view.View> java.lang.AutoCloseable click(io.github.jichuo1.meguviz.ui.ViewRef<V>, kotlin.jvm.functions.Function1<? super V, kotlin.Unit>);
     descriptor: (Lio/github/jichuo1/meguviz/ui/ViewRef;Lkotlin/jvm/functions/Function1;)Ljava/lang/AutoCloseable;
 
@@ -687,6 +693,9 @@ public final class io.github.jichuo1.meguviz.ui.extensions.RegistrySnapshot {
   public final <V extends android.view.View> io.github.jichuo1.meguviz.ui.extensions.ResolvedBinding<V> resolve(io.github.jichuo1.meguviz.ui.ComponentType<V>);
     descriptor: (Lio/github/jichuo1/meguviz/ui/ComponentType;)Lio/github/jichuo1/meguviz/ui/extensions/ResolvedBinding;
 
+  public static final io.github.jichuo1.meguviz.ui.extensions.RegistrySnapshot install(java.util.List<? extends io.github.jichuo1.meguviz.ui.extensions.FactoryRegistration<?>>, java.util.Set<java.lang.String>);
+    descriptor: (Ljava/util/List;Ljava/util/Set;)Lio/github/jichuo1/meguviz/ui/extensions/RegistrySnapshot;
+
   public io.github.jichuo1.meguviz.ui.extensions.RegistrySnapshot(java.util.Map, kotlin.jvm.internal.DefaultConstructorMarker);
     descriptor: (Ljava/util/Map;Lkotlin/jvm/internal/DefaultConstructorMarker;)V
 }
@@ -700,6 +709,17 @@ public final class io.github.jichuo1.meguviz.ui.extensions.RegistrySnapshot$Comp
 
   public io.github.jichuo1.meguviz.ui.extensions.RegistrySnapshot$Companion(kotlin.jvm.internal.DefaultConstructorMarker);
     descriptor: (Lkotlin/jvm/internal/DefaultConstructorMarker;)V
+}
+
+public final class io.github.jichuo1.meguviz.ui.extensions.RegistrySnapshot$Companion$install$lambda$2$$inlined$groupingBy$1 implements kotlin.collections.Grouping<java.lang.String, java.lang.String> {
+  public io.github.jichuo1.meguviz.ui.extensions.RegistrySnapshot$Companion$install$lambda$2$$inlined$groupingBy$1(java.lang.Iterable);
+    descriptor: (Ljava/lang/Iterable;)V
+
+  public java.util.Iterator<java.lang.String> sourceIterator();
+    descriptor: ()Ljava/util/Iterator;
+
+  public java.lang.String keyOf(java.lang.String);
+    descriptor: (Ljava/lang/Object;)Ljava/lang/Object;
 }
 
 public final class io.github.jichuo1.meguviz.ui.extensions.ResolvedBinding<V extends android.view.View> implements io.github.jichuo1.meguviz.ui.ViewFactory<V> {
@@ -1257,6 +1277,9 @@ public final class io.github.jichuo1.meguviz.ui.state.RestorationSnapshot {
 
   public final android.os.Bundle toBundle();
     descriptor: ()Landroid/os/Bundle;
+
+  public static final io.github.jichuo1.meguviz.ui.state.RestorationSnapshot fromBundle(android.os.Bundle);
+    descriptor: (Landroid/os/Bundle;)Lio/github/jichuo1/meguviz/ui/state/RestorationSnapshot;
 }
 
 public final class io.github.jichuo1.meguviz.ui.state.RestorationSnapshot$Companion {
@@ -1283,6 +1306,9 @@ public final class io.github.jichuo1.meguviz.ui.state.StableIdStore {
   public final void rebuild(java.lang.String);
     descriptor: (Ljava/lang/String;)V
 
+  public final void clear$ui_core();
+    descriptor: ()V
+
   public final java.util.Map<io.github.jichuo1.meguviz.ui.state.NodeIdentity, java.lang.Integer> snapshot();
     descriptor: ()Ljava/util/Map;
 
@@ -1293,6 +1319,9 @@ public final class io.github.jichuo1.meguviz.ui.state.StableIdStore {
 public final class io.github.jichuo1.meguviz.ui.state.StateCodecKt {
   public static final <S> io.github.jichuo1.meguviz.ui.state.EncodedState snapshot(io.github.jichuo1.meguviz.ui.state.StateCodec<S>, S);
     descriptor: (Lio/github/jichuo1/meguviz/ui/state/StateCodec;Ljava/lang/Object;)Lio/github/jichuo1/meguviz/ui/state/EncodedState;
+
+  public static final double access$normalizeDecimal(double);
+    descriptor: (D)D
 }
 
 public final class io.github.jichuo1.meguviz.ui.state.StateValue$Decimal implements io.github.jichuo1.meguviz.ui.state.StateValue {
@@ -1311,14 +1340,14 @@ public final class io.github.jichuo1.meguviz.ui.state.StateValue$Decimal impleme
   public static io.github.jichuo1.meguviz.ui.state.StateValue$Decimal copy$default(io.github.jichuo1.meguviz.ui.state.StateValue$Decimal, double, int, java.lang.Object);
     descriptor: (Lio/github/jichuo1/meguviz/ui/state/StateValue$Decimal;DILjava/lang/Object;)Lio/github/jichuo1/meguviz/ui/state/StateValue$Decimal;
 
-  public java.lang.String toString();
-    descriptor: ()Ljava/lang/String;
+  public boolean equals(java.lang.Object);
+    descriptor: (Ljava/lang/Object;)Z
 
   public int hashCode();
     descriptor: ()I
 
-  public boolean equals(java.lang.Object);
-    descriptor: (Ljava/lang/Object;)Z
+  public java.lang.String toString();
+    descriptor: ()Ljava/lang/String;
 }
 
 public final class io.github.jichuo1.meguviz.ui.state.StateValue$Empty implements io.github.jichuo1.meguviz.ui.state.StateValue {
@@ -1509,6 +1538,9 @@ public final class io.github.jichuo1.meguviz.ui.state.ViewRestoration implements
   public final void register(java.lang.String, io.github.jichuo1.meguviz.ui.ViewRef<?>, android.view.View);
     descriptor: (Ljava/lang/String;Lio/github/jichuo1/meguviz/ui/ViewRef;Landroid/view/View;)V
 
+  public final void registerAll(java.util.List<? extends kotlin.Pair<java.lang.String, ? extends io.github.jichuo1.meguviz.ui.ViewRef<?>>>, android.view.View);
+    descriptor: (Ljava/util/List;Landroid/view/View;)V
+
   public final io.github.jichuo1.meguviz.ui.state.RestorationSnapshot snapshot();
     descriptor: ()Lio/github/jichuo1/meguviz/ui/state/RestorationSnapshot;
 
@@ -1649,6 +1681,15 @@ public final class io.github.jichuo1.meguviz.ui.widgets.Properties {
     descriptor: ()Lio/github/jichuo1/meguviz/ui/PropertySpec;
 
   public final io.github.jichuo1.meguviz.ui.PropertySpec<android.widget.CompoundButton, java.lang.Boolean> checked();
+    descriptor: ()Lio/github/jichuo1/meguviz/ui/PropertySpec;
+
+  public static final io.github.jichuo1.meguviz.ui.PropertySpec<android.view.View, java.lang.Float> alpha();
+    descriptor: ()Lio/github/jichuo1/meguviz/ui/PropertySpec;
+
+  public static final io.github.jichuo1.meguviz.ui.PropertySpec<android.view.View, java.lang.Boolean> enabled();
+    descriptor: ()Lio/github/jichuo1/meguviz/ui/PropertySpec;
+
+  public static final io.github.jichuo1.meguviz.ui.PropertySpec<android.view.View, java.lang.CharSequence> contentDescription();
     descriptor: ()Lio/github/jichuo1/meguviz/ui/PropertySpec;
 }
 

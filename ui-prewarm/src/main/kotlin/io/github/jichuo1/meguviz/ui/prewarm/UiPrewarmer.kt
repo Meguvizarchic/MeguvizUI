@@ -71,25 +71,92 @@ class UiPrewarmer(
     private class Entry(val work: PrewarmWork, var units: Int = 0)
     private val queue = ArrayDeque<Entry>()
     private var scheduled = false
+    private var scheduledGeneration = 0L
+    private var probedGeneration = 0L
+    private var scheduledReleasedBaseline = 0L
+    private var yieldOnOverBudget = false
+    private var detachSubscription: AutoCloseable? = null
+    private var resourceSubscription: AutoCloseable? = null
     private var closed = false
     private var discarding = false
     private var running: Entry? = null
     private var deferredStop: PrewarmStop? = null
-    private val scheduleValidity: () -> Boolean = { scheduled && !closed && queue.isNotEmpty() }
-    private val scheduleAction: () -> Unit = { scheduled = false; runUnit() }
     val pendingCount: Int get() { assertOwner(); return queue.size }
 
     init {
         assertOwner()
-        require(capacity > 0 && maxUnitsPerWork > 0 && maxUnitNanos > 0)
+        require(capacity > 0) { "UiPrewarmer capacity must be positive, got $capacity" }
+        require(maxUnitsPerWork > 0) { "UiPrewarmer maxUnitsPerWork must be positive, got $maxUnitsPerWork" }
+        require(maxUnitNanos > 0L) { "UiPrewarmer maxUnitNanos must be positive, got $maxUnitNanos" }
+    }
+
+    private fun configureModeAndSession(session: UiSession?, yieldMode: Boolean) {
+        if (yieldMode) yieldOnOverBudget = true
+        if (session == null) return
+        var detachHandle: AutoCloseable? = null
+        var resourceHandle: AutoCloseable? = null
+        try {
+            detachHandle = session.onDetach(::onDetached)
+            resourceHandle = session.onResourcesChanged(::onResourcesChanged)
+            session.onClose(::close)
+            detachSubscription = detachHandle
+            resourceSubscription = resourceHandle
+        } catch (failure: Throwable) {
+            var combined = failure
+            if (resourceHandle != null) {
+                try { resourceHandle.close() } catch (cleanup: Throwable) { combined = combineFailure(combined, cleanup) }
+            }
+            if (detachHandle != null) {
+                try { detachHandle.close() } catch (cleanup: Throwable) { combined = combineFailure(combined, cleanup) }
+            }
+            try { close() } catch (cleanup: Throwable) { combined = combineFailure(combined, cleanup) }
+            throw combined
+        }
     }
 
     companion object {
-        /** Call [onDetached] before the session scheduler is paused on detach. */
+        /**
+         * Attaches a [UiPrewarmer] to [session], automatically cancelling staged work when [session]
+         * detaches, invalidates local resources, or closes.
+         */
         fun attach(session: UiSession, capacity: Int = 4, maxUnitsPerWork: Int = 32, maxUnitNanos: Long = 2_000_000): UiPrewarmer {
             session.assertOwner()
             val prewarmer = UiPrewarmer(session.scheduler, session::assertOwner, capacity, maxUnitsPerWork, maxUnitNanos)
-            session.onClose(prewarmer::close)
+            prewarmer.configureModeAndSession(session, yieldMode = false)
+            return prewarmer
+        }
+
+        /**
+         * Creates a frame-budget-yielding [UiPrewarmer] where a unit exceeding [maxUnitNanos] yields
+         * to the next frame (or publishes if already complete) instead of aborting with
+         * [PrewarmStop.OVER_BUDGET], while still enforcing [maxUnitsPerWork].
+         */
+        fun yielding(
+            scheduler: UiScheduler,
+            assertOwner: () -> Unit,
+            capacity: Int = 4,
+            maxUnitsPerWork: Int = 32,
+            maxUnitNanos: Long = 2_000_000,
+            nanoTime: () -> Long = System::nanoTime,
+        ): UiPrewarmer {
+            val prewarmer = UiPrewarmer(scheduler, assertOwner, capacity, maxUnitsPerWork, maxUnitNanos, nanoTime)
+            prewarmer.configureModeAndSession(session = null, yieldMode = true)
+            return prewarmer
+        }
+
+        /**
+         * Attaches a frame-budget-yielding [UiPrewarmer] to [session], automatically cancelling
+         * staged work when [session] detaches, invalidates local resources, or closes.
+         */
+        fun attachYielding(
+            session: UiSession,
+            capacity: Int = 4,
+            maxUnitsPerWork: Int = 32,
+            maxUnitNanos: Long = 2_000_000,
+        ): UiPrewarmer {
+            session.assertOwner()
+            val prewarmer = UiPrewarmer(session.scheduler, session::assertOwner, capacity, maxUnitsPerWork, maxUnitNanos)
+            prewarmer.configureModeAndSession(session, yieldMode = true)
             return prewarmer
         }
     }
@@ -100,6 +167,8 @@ class UiPrewarmer(
         if (closed) return PrewarmSubmission.Closed
         if (discarding) return PrewarmSubmission.SchedulerUnavailable
         if (!checkScheduler()) return PrewarmSubmission.SchedulerUnavailable
+        if (closed) return PrewarmSubmission.Closed
+        if (discarding) return PrewarmSubmission.SchedulerUnavailable
         if (queue.size >= capacity) return PrewarmSubmission.AtCapacity
         val entry = Entry(work)
         queue.addLast(entry)
@@ -119,14 +188,37 @@ class UiPrewarmer(
     fun checkScheduler(): Boolean {
         assertOwner()
         if (scheduler.state == SchedulerState.ACTIVE) {
-            // If the shared scheduler cleared its command queue while paused or faulted and later
-            // recovered without notifying this prewarmer, `scheduled` would stay true while no
-            // command remains queued. Self-heal so queued and future prewarm work never stalls.
-            if (scheduled && running == null && scheduler.pendingCommandCount == 0) {
-                scheduled = false
-                if (!closed && queue.isNotEmpty() && !schedule()) {
-                    discardAll(PrewarmStop.SCHEDULER_UNAVAILABLE)
-                    return false
+            if (scheduled && running == null) {
+                var commandStillQueued = false
+                if (scheduler.pendingCommandCount > 0) {
+                    val currentReleased = scheduler.counters.releasedOperations
+                    if (currentReleased == scheduledReleasedBaseline) {
+                        // Nothing has been released from the scheduler since our generation was
+                        // enqueued, so our command is still queued without needing a queue sweep.
+                        commandStillQueued = true
+                    } else {
+                        // Probe via discardInvalid(): our active generation's isValid records
+                        // probedGeneration == scheduledGeneration iff our command is still present
+                        // in this shared scheduler (even when other clients hold pending commands).
+                        probedGeneration = 0L
+                        scheduler.discardInvalid()
+                        if (scheduler.state != SchedulerState.ACTIVE) {
+                            discardAll(PrewarmStop.SCHEDULER_UNAVAILABLE)
+                            return false
+                        }
+                        if (probedGeneration == scheduledGeneration) {
+                            scheduledReleasedBaseline = scheduler.counters.releasedOperations
+                            commandStillQueued = true
+                        }
+                    }
+                }
+                if (!commandStillQueued) {
+                    scheduled = false
+                    advanceGeneration()
+                    if (!closed && queue.isNotEmpty() && !schedule()) {
+                        discardAll(PrewarmStop.SCHEDULER_UNAVAILABLE)
+                        return false
+                    }
                 }
             }
             return true
@@ -139,28 +231,68 @@ class UiPrewarmer(
         assertOwner()
         if (closed) return
         closed = true
-        discardAll(PrewarmStop.CLOSED)
+        val detachSub = detachSubscription; detachSubscription = null
+        val resourceSub = resourceSubscription; resourceSubscription = null
+        var failure: Throwable? = null
+        if (detachSub != null) {
+            try { detachSub.close() } catch (error: Throwable) { failure = combineFailure(failure, error) }
+        }
+        if (resourceSub != null) {
+            try { resourceSub.close() } catch (error: Throwable) { failure = combineFailure(failure, error) }
+        }
+        try {
+            discardAll(PrewarmStop.CLOSED)
+        } catch (error: Throwable) {
+            failure = combineFailure(failure, error)
+        }
+        failure?.let { throw it }
+    }
+
+    private fun advanceGeneration(): Long {
+        var next = ++scheduledGeneration
+        if (next == 0L) next = ++scheduledGeneration
+        return next
     }
 
     private fun schedule(): Boolean {
         if (queue.isEmpty() || closed || scheduled) return true
+        val generation = advanceGeneration()
         scheduled = true
-        val submission = scheduler.submitCommand(isValid = scheduleValidity, action = scheduleAction)
+        val submission = scheduler.submitCommand(
+            isValid = {
+                if (scheduled && scheduledGeneration == generation && !closed && queue.isNotEmpty()) {
+                    probedGeneration = generation
+                    true
+                } else {
+                    false
+                }
+            },
+            action = {
+                if (scheduled && scheduledGeneration == generation) {
+                    scheduled = false
+                    runUnit()
+                }
+            },
+        )
         if (submission is SubmitResult.Rejected || scheduler.state != SchedulerState.ACTIVE) {
             scheduled = false
+            advanceGeneration()
             return false
         }
+        scheduledReleasedBaseline = scheduler.counters.releasedOperations
         return true
     }
 
     private fun runUnit() {
         assertOwner()
+        val frameStarted = if (yieldOnOverBudget) nanoTime() else 0L
         while (!closed) {
             val entry = queue.peekFirst() ?: return
             val work = entry.work
             running = entry
             var primaryFailure: Throwable? = null
             var skippedStale = false
+            var yieldFrame = false
             try {
                 if (!work.isCurrent()) {
                     if (queue.peekFirst() === entry) {
@@ -178,13 +310,14 @@ class UiPrewarmer(
                 } else if (queue.peekFirst() === entry) {
                     val started = nanoTime()
                     val complete = work.step()
-                    val elapsed = nanoTime() - started
+                    val elapsed = saturatingElapsedNanos(started, nanoTime())
                     entry.units++
                     val currentAfter = queue.peekFirst() === entry && work.isCurrent()
+                    val overBudget = elapsed > maxUnitNanos
                     when {
                         queue.peekFirst() !== entry -> Unit // A callback explicitly cancelled or closed the queue.
                         !currentAfter -> finishDiscard(entry, PrewarmStop.RESOURCE_CHANGED)
-                        elapsed > maxUnitNanos -> finishDiscard(entry, PrewarmStop.OVER_BUDGET)
+                        overBudget && !yieldOnOverBudget -> finishDiscard(entry, PrewarmStop.OVER_BUDGET)
                         complete -> {
                             queue.removeFirst()
                             try { work.ready() } catch (error: Throwable) {
@@ -197,6 +330,9 @@ class UiPrewarmer(
                         }
                         entry.units >= maxUnitsPerWork -> finishDiscard(entry, PrewarmStop.UNIT_LIMIT)
                     }
+                }
+                if (skippedStale && yieldOnOverBudget && saturatingElapsedNanos(frameStarted, nanoTime()) > maxUnitNanos) {
+                    yieldFrame = true
                 }
             } catch (error: Throwable) {
                 var combined: Throwable = error
@@ -220,7 +356,7 @@ class UiPrewarmer(
                 } catch (error: Throwable) {
                     cleanupFailure = error
                 }
-                if (!skippedStale || scheduled || closed || primaryFailure != null || cleanupFailure != null || queue.isEmpty()) {
+                if (!skippedStale || yieldFrame || scheduled || closed || primaryFailure != null || cleanupFailure != null || queue.isEmpty()) {
                     try {
                         if (!closed && queue.isNotEmpty() && !schedule()) discardAll(PrewarmStop.SCHEDULER_UNAVAILABLE)
                     } catch (error: Throwable) {
@@ -239,12 +375,18 @@ class UiPrewarmer(
                     }
                 }
             }
-            if (!skippedStale || scheduled) return
+            if (!skippedStale || yieldFrame || scheduled) return
         }
     }
 
+    private fun saturatingElapsedNanos(started: Long, finished: Long): Long {
+        if (finished <= started) return 0L
+        val elapsed = finished - started
+        return if (elapsed < 0L) Long.MAX_VALUE else elapsed
+    }
+
     private fun finishDiscard(entry: Entry, reason: PrewarmStop) {
-        check(queue.removeFirst() === entry)
+        check(queue.removeFirst() === entry) { "Prewarm queue head mutated unexpectedly during discard ($reason)" }
         entry.work.discard(reason)
     }
 
@@ -253,6 +395,7 @@ class UiPrewarmer(
         if (discarding) return
         discarding = true
         scheduled = false
+        advanceGeneration()
         var failure: Throwable? = null
         try {
             while (queue.isNotEmpty()) {

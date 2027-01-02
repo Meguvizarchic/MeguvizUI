@@ -413,4 +413,112 @@ class SharedFrameDriverTest {
         assertSame(sharedError, thrown)
         assertEquals(0, thrown.suppressed.size)
     }
+
+    @Test fun realDeadlineExhaustionDispatchesAtLeastOneDefersRemainingAndRotatesCursor() {
+        val source = FakeSource()
+        val driver = SharedFrameDriver(source, ownerCheck = {})
+        val seen = mutableListOf<String>()
+        driver.requestFrame { seen += "c0" }
+        val t1 = driver.requestFrame { seen += "c1" }
+        driver.requestFrame { seen += "c2" }
+
+        // Real deadline already within 1ms reserve: must dispatch client 0 (never starve), defer c1 & c2, and re-arm.
+        val exhausted = FrameBudget(
+            frameTimeNanos = System.nanoTime(),
+            deadlineNanos = System.nanoTime() + 100_000L,
+            estimated = false,
+            source = "test.vsync",
+        )
+        source.emit(exhausted)
+        assertEquals(listOf("c0"), seen)
+        assertEquals(2, driver.pendingCount)
+        assertTrue("deferred clients must re-arm FrameSource automatically", source.hasRequest())
+
+        // Cancelling a deferred client via its original ticket still works cleanly!
+        t1.cancel()
+        assertEquals(1, driver.pendingCount)
+
+        // Next frame delivers remaining deferred client c2.
+        source.emit(FrameBudget(0L, deadlineNanos = null, estimated = true))
+        assertEquals(listOf("c0", "c2"), seen)
+        assertEquals(0, driver.pendingCount)
+
+        // Now verify rotation across multiple real-deadline frames without starvation.
+        seen.clear()
+        driver.requestFrame { seen += "a" }
+        driver.requestFrame { seen += "b" }
+        driver.requestFrame { seen += "c" }
+        repeat(3) {
+            source.emit(
+                FrameBudget(
+                    frameTimeNanos = System.nanoTime(),
+                    deadlineNanos = System.nanoTime() + 100_000L,
+                    estimated = false,
+                    source = "test.vsync",
+                ),
+            )
+        }
+        assertEquals(3, seen.size)
+        assertEquals(setOf("a", "b", "c"), seen.toSet())
+        assertEquals(0, driver.pendingCount)
+    }
+
+    @Test fun deliverPromotesFatalErrorOverNonFatalAssertionErrorAndRearmError() {
+        val nonFatalErr = AssertionError("client assertion")
+        val fatalErr = LinkageError("client fatal")
+        val source = FakeSource()
+        val driver = SharedFrameDriver(source, ownerCheck = {})
+        driver.requestFrame { throw nonFatalErr }
+        driver.requestFrame { throw fatalErr }
+        val thrown = assertThrows(LinkageError::class.java) { source.emit() }
+        assertSame(fatalErr, thrown)
+        assertEquals(1, thrown.suppressed.size)
+        assertSame(nonFatalErr, thrown.suppressed[0])
+
+        // Re-arm fatal OutOfMemoryError is promoted over client non-fatal AssertionError.
+        var failRearm = false
+        var pending: ((FrameBudget) -> Unit)? = null
+        val oom = OutOfMemoryError("rearm oom")
+        val flakySource = object : FrameSource {
+            override fun requestFrame(callback: (FrameBudget) -> Unit): FrameTicket {
+                if (failRearm) throw oom
+                pending = callback
+                return FrameTicket { pending = null }
+            }
+        }
+        val driver2 = SharedFrameDriver(flakySource, ownerCheck = {})
+        val clientErr = AssertionError("client assertion 2")
+        driver2.requestFrame {
+            driver2.requestFrame { }
+            failRearm = true
+            throw clientErr
+        }
+        val promoted = assertThrows(OutOfMemoryError::class.java) { pending!!.invoke(FrameBudget(0)) }
+        assertSame(oom, promoted)
+        assertEquals(1, promoted.suppressed.size)
+        assertSame(clientErr, promoted.suppressed[0])
+    }
+
+    @Test fun idleBuffersShrinkAfterLowWaterHysteresisAndReleaseOnClose() {
+        val source = FakeSource()
+        val driver = SharedFrameDriver(source, ownerCheck = {})
+        val activeIdsField = SharedFrameDriver::class.java.getDeclaredField("activeIds").apply { isAccessible = true }
+        val snapshotIdsField = SharedFrameDriver::class.java.getDeclaredField("snapshotIds").apply { isAccessible = true }
+
+        repeat(40) { driver.requestFrame { } }
+        source.emit()
+        assertTrue((snapshotIdsField.get(driver) as LongArray).size > 32)
+
+        // 8 consecutive low-water frames shrink buffers back to INITIAL_CAPACITY (8).
+        repeat(8) {
+            driver.requestFrame { }
+            source.emit()
+        }
+        assertEquals(8, (snapshotIdsField.get(driver) as LongArray).size)
+        assertEquals(8, (activeIdsField.get(driver) as LongArray).size)
+
+        driver.close()
+        assertEquals(0, (activeIdsField.get(driver) as LongArray).size)
+        assertEquals(0, (snapshotIdsField.get(driver) as LongArray).size)
+    }
 }

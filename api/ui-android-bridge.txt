@@ -45,6 +45,15 @@ public final class io.github.jichuo1.meguviz.ui.android.AndroidUiBinding impleme
   public void close();
     descriptor: ()V
 
+  public static final io.github.jichuo1.meguviz.ui.android.AndroidUiBinding open(io.github.jichuo1.meguviz.android.window.WindowSession, android.view.View);
+    descriptor: (Lio/github/jichuo1/meguviz/android/window/WindowSession;Landroid/view/View;)Lio/github/jichuo1/meguviz/ui/android/AndroidUiBinding;
+
+  public static final io.github.jichuo1.meguviz.ui.android.AndroidWindowFrameDriver openFrameDriver(io.github.jichuo1.meguviz.android.window.WindowSession, android.view.View);
+    descriptor: (Lio/github/jichuo1/meguviz/android/window/WindowSession;Landroid/view/View;)Lio/github/jichuo1/meguviz/ui/android/AndroidWindowFrameDriver;
+
+  public static final io.github.jichuo1.meguviz.ui.android.AndroidWindowFrameDriver openFrameDriver(io.github.jichuo1.meguviz.android.window.WindowSession, java.lang.Object, boolean);
+    descriptor: (Lio/github/jichuo1/meguviz/android/window/WindowSession;Ljava/lang/Object;Z)Lio/github/jichuo1/meguviz/ui/android/AndroidWindowFrameDriver;
+
   public io.github.jichuo1.meguviz.ui.android.AndroidUiBinding(io.github.jichuo1.meguviz.ui.UiSession, android.view.View, io.github.jichuo1.meguviz.android.window.ViewScope, io.github.jichuo1.meguviz.ui.android.AndroidWindowFrameDriver, kotlin.jvm.internal.DefaultConstructorMarker);
     descriptor: (Lio/github/jichuo1/meguviz/ui/UiSession;Landroid/view/View;Lio/github/jichuo1/meguviz/android/window/ViewScope;Lio/github/jichuo1/meguviz/ui/android/AndroidWindowFrameDriver;Lkotlin/jvm/internal/DefaultConstructorMarker;)V
 
@@ -104,9 +113,4 @@ public final class io.github.jichuo1.meguviz.ui.android.AndroidWindowFrameDriver
 
   public void close();
     descriptor: ()V
-}
-
-public final class io.github.jichuo1.meguviz.ui.android.AndroidWindowFrameDriverKt {
-  public static final void closeAll(java.util.List<? extends kotlin.jvm.functions.Function0<kotlin.Unit>>);
-    descriptor: (Ljava/util/List;)V
 }

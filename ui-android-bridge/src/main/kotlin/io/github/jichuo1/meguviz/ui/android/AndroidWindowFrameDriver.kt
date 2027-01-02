@@ -9,6 +9,7 @@
 package io.github.jichuo1.meguviz.ui.android
 
 import io.github.jichuo1.meguviz.android.runtime.core.FrameTick
+import io.github.jichuo1.meguviz.android.runtime.core.LifecycleScope
 import io.github.jichuo1.meguviz.android.runtime.core.Registration
 import io.github.jichuo1.meguviz.android.window.WindowSession
 import io.github.jichuo1.meguviz.ui.scheduler.FrameBudget
@@ -24,6 +25,7 @@ class AndroidWindowFrameDriver(window: WindowSession, identity: Any, initiallyAt
     override val owner = "meguviz-android.window"
     private val dispatcher = window.dispatcher()
     private val slot = FrameRequestSlot(dispatcher, owner)
+    private var lifecycle: LifecycleScope? = window.lifecycle()
     private var channel: WindowSession.WindowFrameChannel? = null
     private val cancelUpstream = Runnable { channel?.cancelPending() }
     private var registration: Registration? = null
@@ -41,49 +43,76 @@ class AndroidWindowFrameDriver(window: WindowSession, identity: Any, initiallyAt
 
     init {
         dispatcher.checkOwner()
-        channel = window.openFrameChannel(identity, { tick, _ -> deliver(tick) }, 1)
-        try { registration = window.own(Registration(dispatcher) { close() }) }
-        catch (failure: Throwable) {
-            try { channel?.close() } catch (cleanup: Throwable) { if (cleanup !== failure) failure.addSuppressed(cleanup) }
+        val opened = window.openFrameChannel(identity, { tick, _ -> deliver(tick) }, 1)
+        channel = opened
+        try {
+            registration = window.own(Registration(dispatcher) { close() })
+        } catch (failure: Throwable) {
+            var primary = failure
+            try { opened.close() } catch (cleanup: Throwable) {
+                primary = FrameRequestSlot.combineFailure(primary, cleanup)
+            }
             channel = null
-            throw failure
+            lifecycle = null
+            throw primary
         }
     }
 
     internal fun onInternalClose(action: () -> Unit) {
         dispatcher.checkOwner()
-        check(!closed && internalCloseAction == null)
+        check(!closed) { "Window frame driver is already closed" }
+        check(internalCloseAction == null) { "Window frame driver internal close listener is already owned" }
         internalCloseAction = action
     }
 
     /** Registers a single owner-thread callback invoked when this driver closes. */
     fun onClose(action: () -> Unit) {
         dispatcher.checkOwner()
-        check(!closed && closeAction == null) { "Frame driver closed or close listener already owned" }
+        check(!closed) { "Window frame driver is already closed" }
+        check(closeAction == null) { "Window frame driver close listener is already owned" }
         closeAction = action
     }
 
     /**
      * Updates attachment gating on the window owner thread. Detaching cancels any pending upstream
-     * request without dropping the caller's pending callback; reattaching replays the request.
+     * request without dropping the caller's pending callback; reattaching replays the request
+     * unless parent window admission/lifecycle is closed or the upstream channel has already closed.
      */
     fun setAttached(value: Boolean) {
         dispatcher.checkOwner()
         if (closed || attached == value) return
-        attached = value
-        if (!value) channel?.cancelPending()
-        // close() sets closed before clearing channel, and setAttached returns early once closed,
-        // so a pending callback implies a live channel; fail fast if that invariant is ever broken.
-        else if (slot.hasPending()) checkNotNull(channel).requestFrame()
+        if (value) {
+            val activeChannel = channel
+            val activeLifecycle = lifecycle
+            if (activeChannel == null || activeLifecycle == null || activeLifecycle.isClosed || activeLifecycle.admissionClosed()) {
+                return
+            }
+            attached = true
+            if (slot.hasPending()) {
+                try {
+                    activeChannel.requestFrame()
+                } catch (_: IllegalStateException) {
+                    // Upstream FrameScheduler or WindowSession closed the channel before this
+                    // driver closed; close cleanly instead of crashing onViewAttachedToWindow.
+                    attached = false
+                    close()
+                    return
+                }
+            }
+        } else {
+            attached = false
+            channel?.cancelPending()
+        }
     }
 
     /** Enqueues at most one pending frame request on the upstream [WindowSession.WindowFrameChannel]. */
     override fun requestFrame(callback: (FrameBudget) -> Unit): FrameTicket {
         dispatcher.checkOwner()
-        check(!closed && !slot.hasPending()) { "Window driver closed or frame already pending" }
+        check(!closed) { "Window frame driver is already closed" }
+        check(!slot.hasPending()) { "Window frame driver already has a pending frame request" }
         val generation = slot.beginRequest(callback)
         try {
-            if (attached) checkNotNull(channel).requestFrame()
+            if (attached) checkNotNull(channel) { "Window frame driver channel is unavailable" }.requestFrame()
         } catch (failure: Throwable) {
             slot.rollbackRequest(generation)
             throw failure
@@ -101,7 +130,19 @@ class AndroidWindowFrameDriver(window: WindowSession, identity: Any, initiallyAt
         }
         if (!attached) return 0
         val callback = slot.takePending() ?: return 0
-        callback.invoke(tick.toUiBudget(slot.sourceOf(tick)))
+        try {
+            callback.invoke(tick.toUiBudget(slot.sourceOf(tick)))
+        } catch (failure: Throwable) {
+            // Upstream FrameScheduler closes the channel when its drain callback throws; close this
+            // driver immediately so isClosed and onClose stay consistent with the closed channel.
+            var primary = failure
+            try {
+                close()
+            } catch (cleanup: Throwable) {
+                primary = FrameRequestSlot.combineFailure(primary, cleanup)
+            }
+            throw primary
+        }
         return 1
     }
 
@@ -114,6 +155,7 @@ class AndroidWindowFrameDriver(window: WindowSession, identity: Any, initiallyAt
         if (closed) return
         closed = true
         slot.clear()
+        lifecycle = null
         val ownedChannel = channel; channel = null
         val ownedRegistration = registration; registration = null
         val internalAction = internalCloseAction; internalCloseAction = null
@@ -133,12 +175,4 @@ class AndroidWindowFrameDriver(window: WindowSession, identity: Any, initiallyAt
         }
         failure?.let { throw it }
     }
-}
-
-internal fun closeAll(actions: List<() -> Unit>) {
-    var failure: Throwable? = null
-    for (i in actions.indices) {
-        try { actions[i]() } catch (error: Throwable) { failure = FrameRequestSlot.combineFailure(failure, error) }
-    }
-    failure?.let { throw it }
 }

@@ -117,7 +117,7 @@ fun linearParams(width: Int = MatchParent, height: Int = WrapContent, configure:
 fun frameParams(width: Int = MatchParent, height: Int = WrapContent, configure: FrameLayout.LayoutParams.() -> Unit = {}): FrameLayout.LayoutParams
 ```
 
-`Framework` 内置组件与工厂：`text`、`edit`、`button`、`image`、`linear`、`frame`、`scroll` 及对应 `*Factory`（`scroll` 需通过 `view(..., Framework.scroll, params, Framework.scrollFactory)` 挂载）。`Dp.pixels` / `Sp.pixels` 在 `main` 中会校验 `value.isFinite()` 拒绝 `NaN`/`Infinity`。
+`Framework` 内置组件与工厂：`text`、`edit`、`button`、`image`、`linear`、`frame`、`scroll` 及对应 `*Factory`（`scroll` 需通过 `view(..., Framework.scroll, params, Framework.scrollFactory)` 挂载）。`Dp.pixels` / `Sp.pixels` 在 `1.2.3` 中校验有限值、正密度与溢出并归一化 `-0.0f`；`openMeguvizUi()` 通过 `session.onClose` 保活 `UiScope` 并配合销毁钩子双弱引用实现 GC 安全销毁。
 
 ### 3.2 会话、引用与属性（`io.github.jichuo1.meguviz.ui`）
 
@@ -139,7 +139,7 @@ class ViewRef<V : View> internal constructor(...) {
 class UiSession : AutoCloseable {
     // 2 参构造（Central 1.2.0 已有；driver 默认 ChoreographerFrameDriver()）
     constructor(environment: CreationEnvironment, driver: UiFrameDriver = ChoreographerFrameDriver())
-    // 3 参构造 [main / 下一版]：复用宿主 OwnerThreadDispatcher（如 AndroidUiBinding），传 null 则共享主 Looper 派发器
+    // 3 参构造 [1.2.3]：复用宿主 OwnerThreadDispatcher（如 AndroidUiBinding），传 null 则共享主 Looper 派发器
     constructor(environment: CreationEnvironment, driver: UiFrameDriver, ownerDispatcher: OwnerThreadDispatcher?)
 
     val environment: CreationEnvironment
@@ -156,10 +156,12 @@ class UiSession : AutoCloseable {
     fun <V : View> click(ref: ViewRef<V>, action: (V) -> Unit): AutoCloseable
     fun <V : View> onRelease(ref: ViewRef<V>, cleanup: () -> Unit)
     fun onClose(cleanup: () -> Unit)
+    fun onDetach(listener: () -> Unit): AutoCloseable             // [1.2.3] detach() 时通知，返回幂等反注册句柄
+    fun onResourcesChanged(listener: () -> Unit): AutoCloseable   // [1.2.3] invalidateResources() 时通知
     fun rebind(ref: ViewRef<*>)
     fun release(ref: ViewRef<*>)
     fun detach()
-    fun reattach() // [main] DETACHED 下同时允许 PAUSED 或已显式 recover() 为 ACTIVE 的调度器恢复
+    fun reattach() // [1.2.3] DETACHED 下放行 PAUSED 或已显式 recover() 为 ACTIVE 的调度器，拒绝 requestClose() 待决会话
     fun invalidateTheme()
     fun invalidateResources()
     fun requestClose(): CloseRequest
@@ -169,12 +171,15 @@ class UiSession : AutoCloseable {
 }
 ```
 
-内置 `Properties`（`io.github.jichuo1.meguviz.ui.widgets.Properties`；5 个工厂均返回缓存单例，零重复分配）：
+内置 `Properties`（`io.github.jichuo1.meguviz.ui.widgets.Properties`；8 个工厂均返回缓存单例，零重复分配；原有 5 项维持 `Properties.INSTANCE` 实例方法保 `1.0.0` 二进制兼容，后 3 项为 `1.2.3` 新增且带 `@JvmStatic`）：
 - `plainText()`: `PropertySpec<TextView, String>`，`SHARED_READ`、`coalescible = true`（仅适合不可变普通标签，不适合 `EditText` 或带 filter 控件）。
-- `richText()`: `PropertySpec<TextView, CharSequence>`，`ALWAYS_WRITE`、`coalescible = false`、`snapshot = { SpannedString(it) }`。
+- `richText()`: `PropertySpec<TextView, CharSequence>`，`ALWAYS_WRITE`、`coalescible = false`（`String`/`SpannedString` 透传，其余拷贝为 `SpannedString`）。
 - `textColor()`: `PropertySpec<TextView, Int>`，`SHARED_READ`、`coalescible = true`、`resourceSensitive = true`。
-- `visibility()`: `PropertySpec<View, Int>`，`SHARED_READ`、`coalescible = true`。
+- `visibility()`: `PropertySpec<View, Int>`，`SHARED_READ`、`coalescible = true`（`1.2.3` 校验 `VISIBLE`/`INVISIBLE`/`GONE`）。
 - `checked()`: `PropertySpec<CompoundButton, Boolean>`，`ALWAYS_WRITE`、`coalescible = false`（保留重复切换）。
+- `alpha()`（`1.2.3`，`@JvmStatic`）: `PropertySpec<View, Float>`，`EffectMask.PAINT`、`SHARED_READ`、`coalescible = true`（校验有限值 `[0.0, 1.0]` 并归一化 `-0.0f`）。
+- `enabled()`（`1.2.3`，`@JvmStatic`）: `PropertySpec<View, Boolean>`，`EffectMask.PAINT or SEMANTICS`、`SHARED_READ`、`coalescible = true`。
+- `contentDescription()`（`1.2.3`，`@JvmStatic`）: `PropertySpec<View, CharSequence?>`，`EffectMask.SEMANTICS`、`SHARED_READ`、`coalescible = true`（快照可变文本）。
 
 > **零闭包快路径**：当 `PropertySpec.coalescible = true` 时，`PropertyBinding.submit(value)` 会复用缓存的校验与写入闭包，直接走内部 `UiScheduler.submitStateWithValue` 快路径将快照值写入列式状态表 `payloads`，避免每次提交分配捕获闭包。
 
@@ -209,29 +214,35 @@ class UiScheduler(
 }
 ```
 
-`SubmitResult` 取值：`Accepted`、`Coalesced`、`Rejected(reason: RejectionReason)`；`RejectionReason` 取值：`PAUSED`、`FAULTED`、`CLOSED`、`STATE_CAPACITY`、`COMMAND_CAPACITY`、`EMPTY_BATCH`。
+`SubmitResult` 取值：`Accepted`、`Coalesced`、`Rejected(reason: RejectionReason)`；`RejectionReason` 取值：`PAUSED`、`FAULTED`、`CLOSED`、`STATE_CAPACITY`、`COMMAND_CAPACITY`、`EMPTY_BATCH`。`1.2.3` 自适应特性：`ChoreographerFrameDriver` 按主线程 `Looper` 共享引用计数的 `MainVsyncHub`；`UiScheduler` 支持异步派发失败搭车补投、64 位饱和帧预算防溢出、默认 `System::nanoTime` 下保守步长时钟采样（快步长 `< 16 µs` 且剩余 `> 256 µs` 时步长最高 `4`）、连续 64 帧低载迟滞缩容及 `pause()` / `close()` 空闲内存释放。
 
 ### 3.4 状态恢复、P2 模块与可选桥入口
 
-| 类 / 方法 | 包名 | 关键用途（含 `[main / 下一版]` 增量标注） |
+| 类 / 方法 | 包名 | 关键用途（含 `[1.2.3]` 增量标注） |
 | --- | --- | --- |
-| `ViewRestoration` / `RestorationSnapshot` | `io.github.jichuo1.meguviz.ui.state` | 登记稳定 path 与 id，布局后恢复焦点、选区与滚动；不恢复文本（`main` 含合并 VTO 追踪与单槽 `pendingCancel` 防泄漏） |
-| `UiPlan` / `PlanNode` / `PlanComponent` / `MountedUiPlan` | `io.github.jichuo1.meguviz.ui.plan` | `validate() -> resolve() -> bind() -> mount()` 分阶段纯数据挂载（`main` 主动感知直接关闭的 `UiSession`） |
+| `ViewRestoration` / `RestorationSnapshot` | `io.github.jichuo1.meguviz.ui.state` | 登记稳定 path 与 id，布局后恢复焦点、选区与滚动；不恢复文本（`1.2.3` 新增单次扫描批量 `registerAll`、`DETACHED` 保留已保存快照与 `@JvmStatic RestorationSnapshot.fromBundle`） |
+| `RegistrySnapshot` | `io.github.jichuo1.meguviz.ui.extensions` | 静态扩展解析快照（`1.2.3` 为 `install` 新增 `@JvmStatic` 并改用显式迭代栈防深层依赖链爆栈） |
+| `UiPlan` / `PlanNode` / `PlanComponent` / `MountedUiPlan` | `io.github.jichuo1.meguviz.ui.plan` | `validate() -> resolve() -> bind() -> mount()` 分阶段纯数据挂载（`1.2.3` 全流程改用显式迭代栈防爆栈，并主动感知直接关闭的 `UiSession`） |
 | `@GenerateUiFactory(id, schema = 1)` | `io.github.jichuo1.meguviz.ui.codegen` | 为 public 顶层非泛型单一非空 `Context` 构造 View 生成 `*UiGenerated` 与 `*ViewRef` |
-| `UiListAdapter` | `io.github.jichuo1.meguviz.ui.recycler` | 后台有界 Diff 列表适配（4 参不可变快路径 / 5 参 `snapshotItem`）；双槽 `LatestWork` 双端 `0 B`；新增 `onFailedToRecycleView` `[main]` |
-| `PrecomputedTextBinding` | `io.github.jichuo1.meguviz.ui.text` | 默认关闭（`enabled = false`），API 28+ 长纯文本异步预计算，占用 `"text"`；双槽 `LatestTextWork` 双端 `0 B` |
+| `UiListAdapter` | `io.github.jichuo1.meguviz.ui.recycler` | 后台有界 Diff 列表适配（4 参不可变快路径 / 5 参 `snapshotItem`）；双槽 `LatestWork` 双端 `0 B`；`1.2.3` 含惰性 MainLooper、后台空表与头尾裁剪 Diff、`onFailedToRecycleView` 与 R8 消费者规则 |
+| `PrecomputedTextBinding` | `io.github.jichuo1.meguviz.ui.text` | 默认关闭（`enabled = false`），API 28+ 长纯文本异步预计算，占用 `"text"`；双槽 `LatestTextWork` 双端 `0 B`；`1.2.3` 含惰性 MainLooper、`setText` `IAE` 回退、API 33 隔离与 R8 消费者规则 |
 | `ParentScope.nativeRow` / `NativeRowConstraints` | `io.github.jichuo1.meguviz.ui.layouts` | 受限横向 `LinearLayout`，限制初始子控件数 `1..32`（默认 `8`） |
-| `UiPrewarmer` / `PrewarmWork` | `io.github.jichuo1.meguviz.ui.prewarm` | 复用调度器每帧至多 1 个预热单元；新增 5 参构造与 `isNeeded` 预判谓词 `[main]`（跳步不耗帧） |
-| `SharedFrameDriver` / `ChoreographerFrameSource` | `io.github.jichuo1.meguviz.ui.frames` | 同主线程多 `UiSession` 合流到单次平台帧回调；上限 256 个待处理请求，轮转起点防尾饥饿 |
-| `AndroidUiBinding` / `AndroidWindowFrameDriver` / `AndroidFrameDriver` | `io.github.jichuo1.meguviz.ui.android` | `open(window, root)` 接入 `WindowSession` 帧通道、外部资源源并复用 `window.dispatcher()`；新增公开 `AndroidWindowFrameDriver`（含 `isClosed`）与 `AndroidUiBinding.openFrameDriver(window, root)` / `openFrameDriver(window, identity, initiallyAttached)` `[1.2.3]` |
-| `RefBindingSession.attach(ui, code)` | `io.github.jichuo1.meguviz.ui.ref` | 借用 `CodeScope` 创建 `RefViewFactory` 与 `RefViewLease` |
-| `LumenUiBridge` / `SurfaceRegistration` / `PrismRegistration` | `io.github.jichuo1.meguviz.ui.lumen` | 占用 `"background"` 槽，基于 Central `lumen-engine:1.6.6`；`[1.2.3]` 新增 `bind(..., enhancements)`、`@JvmName("bindSource") bind(..., LumenContentSource[, enhancements])`、`bindPrism(ref, palette, options, source: View?) -> PrismRegistration` 与 `SurfaceRegistration.{isClosed, updateEnhancements, setQualityPressure, notifyPositionChanged}` |
+| `UiPrewarmer` / `PrewarmWork` | `io.github.jichuo1.meguviz.ui.prewarm` | 复用调度器每帧至多 1 个预热单元；`1.2.3` 含 5 参 `PrewarmWork.isNeeded`、代际哨兵自愈、`attach`/`attachYielding` 自动联动 `onDetach`/`onResourcesChanged`/`onClose` 及 `yielding`/`attachYielding` 模式 |
+| `SharedFrameDriver` / `ChoreographerFrameSource` | `io.github.jichuo1.meguviz.ui.frames` | 同主线程多 `UiSession` 合流到单次平台帧回调；上限 256 个待处理请求；`1.2.3` 含真实 deadline 轮转切分与延后重排、空闲缓冲迟滞缩容及 R8 消费者规则 |
+| `AndroidUiBinding` / `AndroidWindowFrameDriver` / `AndroidFrameDriver` | `io.github.jichuo1.meguviz.ui.android` | `open(window, root)` 接入 `WindowSession` 帧通道、外部资源源并复用 `window.dispatcher()`；`1.2.3` 新增公开 `AndroidWindowFrameDriver`（含 `isClosed`）并为 `AndroidUiBinding.open` 与两项 `openFrameDriver` 补齐 `@JvmStatic` |
+| `RefBindingSession.attach(ui, code)` | `io.github.jichuo1.meguviz.ui.ref` | 借用 `CodeScope` 创建 `RefViewFactory` 与 `RefViewLease`；AGP 9 R8 Full-Mode 下宿主须为反射构造的目标 View 保留 `<init>(Context)`（及反射查询的方法） |
+| `LumenUiBridge` / `SurfaceRegistration` / `PrismRegistration` | `io.github.jichuo1.meguviz.ui.lumen` | 占用 `"background"` 槽，基于 Central `lumen-engine:1.6.6`；`1.2.3` 新增 `bind(..., enhancements)`、`@JvmName("bindSource") bind(..., LumenContentSource[, enhancements])`、`bindPrism(ref, palette, options, source: View?) -> PrismRegistration` 与 `SurfaceRegistration.{isClosed, updateEnhancements, setQualityPressure, notifyPositionChanged}` |
+
+### 3.5 R8 Full-Mode 消费者规则（`1.2.3`）
+
+- `:ui-core`/`:ui-widgets`/`:ui-frame-shared`/`:ui-recycler`/`:ui-text` 均自带 `consumer-rules.pro` 随 AAR 自动合并：隔离 `ChoreographerFrameDriver`（`LegacySlot`/`VsyncDriver`/`VsyncDelivery`）、`ActivityCallbacksApi29`、`ChoreographerFrameSource`（`LegacySource`/`VsyncSource`/`VsyncSourceDelivery`）及 `PrecomputedTextBinding`（`Platform28`/`Platform31`/`Platform33`），并按原名保留 `ExecutionSlot.flags` 与 `TextExecutionSlot.flags` 供 `AtomicIntegerFieldUpdater` 解析。
+- 使用 `meguviz-ui-ref-bridge` 反射构造自定义 View 时，宿主须在自己的 `proguard-rules.pro` 为反射目标类保留 `<init>(Context)`（或自定义 `parameterTypes` 对应构造器）及反射调用的方法。
 
 ## 4. 家族跨库协同边界
 
 - **单独使用 MeguvizUI**：标准 Android `Activity` / `Fragment` 直接用 `openMeguvizUi()` 或 `UiSession(CreationEnvironment(context))`，不引入任何桥模块。
-- **与 `MeguvizAndroid` 配合**：存在 `WindowSession` 时才引入 `meguviz-ui-android-bridge`。需要完整会话用 `AndroidUiBinding.open(window, root)`；仅需独立 `UiScheduler` 共享窗口帧通道时用 `AndroidUiBinding.openFrameDriver(window, root)`（`[1.2.3]`），不要另建孤立的 `ChoreographerFrameDriver` 或第二套 `Handler`。
-- **与 `MeguvizRef` 配合**：仅动态加载未知 `View` 类或延迟方法调用时引入 `meguviz-ui-ref-bridge`；静态已知类型直接写 Kotlin 工厂或 `@GenerateUiFactory`。
+- **与 `MeguvizAndroid` 配合**：存在 `WindowSession` 时才引入 `meguviz-ui-android-bridge`。需要完整会话用 `AndroidUiBinding.open(window, root)`；仅需独立 `UiScheduler` 共享窗口帧通道时用 `AndroidUiBinding.openFrameDriver(window, root)`（`1.2.3` `@JvmStatic`），不要另建孤立的 `ChoreographerFrameDriver` 或第二套 `Handler`。
+- **与 `MeguvizRef` 配合**：仅动态加载未知 `View` 类或延迟方法调用时引入 `meguviz-ui-ref-bridge`（AGP 9 R8 Full-Mode 下由宿主为动态目标 View 保留 `<init>(Context)`）；静态已知类型直接写 Kotlin 工厂或 `@GenerateUiFactory`。
 - **与 `MeguvizDrawable` / `Lumen` 的冲突避让与前景共存**：
   - `LumenUiBridge`（`bind`/`bindSource`/`bindPrism`）与 `MeguvizDrawable` 的 `UiSession.bindRecipeBackground(ref)` **共享同一 `UiSession` 节点的 `"background"` 属性占位表**，同节点混用会在运行时主动抛出 `Conflicting visual property owner` / `Property already owned: background`；
   - 若需在 Lumen 玻璃背景上叠加 Drawable 前景（如按压态/边框），可使用 `MeguvizDrawable` 的 `UiSession.bindRecipeForeground(ref)`（占用 `"foreground"` 槽，与 `"background"` 互斥无冲突）；
