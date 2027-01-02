@@ -83,6 +83,7 @@ private object SchedulerSupport {
     const val IDLE_FRAMES_TO_SHRINK = 64
     const val SHRINK_TARGET_TABLE = 16
     const val SHRINK_TARGET_SCRATCH = 32
+    const val ZERO_BUDGET_STARVATION_FRAMES = 3
 
     val SYSTEM_NANO_TIME: () -> Long = System::nanoTime
     val REJECTED_RESULTS: Array<SubmitResult.Rejected> =
@@ -195,6 +196,12 @@ class UiScheduler(
         var entryIds: LongArray = LongArray(initialCapacity)
         var revisions: LongArray? = null
         var abandonedBelow: LongArray? = null
+        private class AbandonedVersion(
+            val prevRevision: Long,
+            val prevIsValid: (() -> Boolean)?,
+            val prevAction: (() -> Unit)?,
+        )
+        private var abandonedPatches: Array<HashMap<Long, AbandonedVersion>?>? = null
         var size: Int = 0
             private set
         var usedEntries: Int = 0
@@ -338,6 +345,7 @@ class UiScheduler(
             entryIds[idx] = 0L
             revArr[idx] = 1L
             abandonedBelow!![idx] = 0L
+            abandonedPatches?.set(idx, null)
             tab[bucket] = idx + 1
             size++
             lastIdx = idx
@@ -361,6 +369,7 @@ class UiScheduler(
             val revArr = ensureRevisions()
             revArr[idx] = 1L
             abandonedBelow!![idx] = 0L
+            abandonedPatches?.set(idx, null)
             return idx
         }
 
@@ -471,6 +480,7 @@ class UiScheduler(
             entryIds[idx] = 0L
             revisions?.set(idx, 0L)
             abandonedBelow?.set(idx, 0L)
+            abandonedPatches?.set(idx, null)
             size--
             lastIdx = -1
         }
@@ -487,6 +497,7 @@ class UiScheduler(
             val pl = payloads
             val rev = revisions
             val ab = abandonedBelow
+            val ap = abandonedPatches
             for (read in 0 until u) {
                 val s = sl[read] ?: continue
                 if (write != read) {
@@ -503,6 +514,9 @@ class UiScheduler(
                         rev[write] = rev[read]
                         ab!![write] = ab[read]
                     }
+                    if (ap != null) {
+                        ap[write] = ap[read]
+                    }
                 }
                 write++
             }
@@ -514,6 +528,7 @@ class UiScheduler(
                     va.fill(null, write, u)
                     pl!!.fill(null, write, u)
                 }
+                ap?.fill(null, write, u)
             }
             val tab = table
             tab.fill(0)
@@ -563,6 +578,7 @@ class UiScheduler(
                 va.fill(null, 0, u)
                 payloads!!.fill(null, 0, u)
             }
+            abandonedPatches?.fill(null, 0, u)
             table.fill(0)
             size = 0
             usedEntries = 0
@@ -577,6 +593,71 @@ class UiScheduler(
             valueActions = created
             payloads = arrayOfNulls(cap)
             return created
+        }
+
+        fun recordAbandonedRevision(
+            idx: Int,
+            revision: Long,
+            prevRevision: Long,
+            prevIsValid: (() -> Boolean)?,
+            prevAction: (() -> Unit)?,
+        ) {
+            ensureRevisions()
+            val abArr = abandonedBelow!!
+            if (prevRevision <= abArr[idx] && revision == abArr[idx] + 1L) {
+                abArr[idx] = revision
+                advanceBaseAbandoned(idx, abArr)
+                return
+            }
+            val tablePatches = abandonedPatches ?: arrayOfNulls<HashMap<Long, AbandonedVersion>?>(slots.size).also {
+                abandonedPatches = it
+            }
+            val map = tablePatches[idx] ?: HashMap<Long, AbandonedVersion>(4).also { tablePatches[idx] = it }
+            map[revision] = AbandonedVersion(prevRevision, prevIsValid, prevAction)
+            advanceBaseAbandoned(idx, abArr)
+        }
+
+        fun rollbackHeadRevision(
+            idx: Int,
+            prevRevision: Long,
+            prevIsValid: (() -> Boolean)?,
+            prevAction: (() -> Unit)?,
+        ): Boolean {
+            val abArr = abandonedBelow!!
+            val map = abandonedPatches?.get(idx)
+            var candRev = prevRevision
+            var candValid = prevIsValid
+            var candAction = prevAction
+            while (true) {
+                if (candRev <= abArr[idx]) {
+                    removeIndex(idx)
+                    return false
+                }
+                val patch = map?.remove(candRev)
+                if (patch == null) {
+                    if (map != null && map.isEmpty()) abandonedPatches?.set(idx, null)
+                    restoreExisting(idx, candValid!!, candAction!!, candRev)
+                    return true
+                }
+                candRev = patch.prevRevision
+                candValid = patch.prevIsValid
+                candAction = patch.prevAction
+            }
+        }
+
+        private fun advanceBaseAbandoned(idx: Int, abArr: LongArray) {
+            val patches = abandonedPatches?.get(idx) ?: return
+            while (true) {
+                val nextRev = abArr[idx] + 1L
+                val patch = patches[nextRev] ?: break
+                if (patch.prevRevision <= abArr[idx]) {
+                    patches.remove(nextRev)
+                    abArr[idx] = nextRev
+                } else {
+                    break
+                }
+            }
+            if (patches.isEmpty()) abandonedPatches?.set(idx, null)
         }
 
         private fun ensureRevisions(): LongArray {
@@ -635,6 +716,7 @@ class UiScheduler(
             entryIds = entryIds.copyOf(newCap)
             revisions?.let { revisions = it.copyOf(newCap) }
             abandonedBelow?.let { abandonedBelow = it.copyOf(newCap) }
+            abandonedPatches?.let { abandonedPatches = it.copyOf(newCap) }
         }
 
         fun capacity(): Int = slots.size.coerceAtLeast(table.size)
@@ -676,6 +758,7 @@ class UiScheduler(
                 entryIds = LongArray(newCap)
                 if (revisions != null) revisions = LongArray(newCap)
                 if (abandonedBelow != null) abandonedBelow = LongArray(newCap)
+                abandonedPatches = null
                 usedEntries = 0
                 hasDirtyTable = false
                 lastIdx = -1
@@ -707,6 +790,7 @@ class UiScheduler(
             entryIds = newEntryIds
             revisions?.let { revisions = it.copyOf(newCap) }
             abandonedBelow?.let { abandonedBelow = it.copyOf(newCap) }
+            abandonedPatches?.let { abandonedPatches = it.copyOf(newCap) }
             usedEntries = count
             hasDirtyTable = false
             lastIdx = -1
@@ -1277,6 +1361,7 @@ class UiScheduler(
     private val handoffDrain = Runnable { mergeHandoff(fromDispatch = true, requestFrame = true) }
 
     private var nextStateGroups = ArrayDeque<Any>()
+    private var nextStateGroupsOversized = false
     private var stateEntrySeq = 0L
     private var commandTokenSeq = 0L
     private var overlappingStates = 0
@@ -1285,8 +1370,23 @@ class UiScheduler(
     private var frameIdentity = 0L
     private var frameSequence = 0L
     private var requestingFrame = false
-    // Reused frame callback avoids allocating a lambda per frame request.
-    private val frameCallback: (FrameBudget) -> Unit = { budget -> onFrameDelivered(budget) }
+    private var consecutiveZeroBudgetFrames = 0
+    private var lastFrameWorkCount = 0
+
+    // Reused frame callback implementing FrameWorkReporter so bridge drivers can read
+    // per-frame work progress with zero allocation.
+    private inner class FrameCallback : (FrameBudget) -> Unit, FrameWorkReporter {
+        override fun invoke(budget: FrameBudget) {
+            onFrameDelivered(budget)
+        }
+
+        override fun lastFrameWorkCount(): Int {
+            assertOwner()
+            return lastFrameWorkCount
+        }
+    }
+
+    private val frameCallback: (FrameBudget) -> Unit = FrameCallback()
     private var stateSweeps = 0
     private var commandSweeps = 0
     private var draining = false
@@ -1674,15 +1774,9 @@ class UiScheduler(
                 if (staged != null && idx >= 0 && revArr != null && abArr != null) {
                     if (wasCoalesced) {
                         if (revArr[idx] == revision) {
-                            if (prevRevision <= abArr[idx]) {
-                                // The earlier creator/coalescer already rolled back; remove the slot
-                                // instead of resurrecting an already-rejected value.
-                                staged.removeIndex(idx)
-                            } else {
-                                staged.restoreExisting(idx, prevIsValid!!, prevAction!!, prevRevision)
-                            }
-                        } else if (revision > abArr[idx]) {
-                            abArr[idx] = revision
+                            staged.rollbackHeadRevision(idx, prevRevision, prevIsValid, prevAction)
+                        } else {
+                            staged.recordAbandonedRevision(idx, revision, prevRevision, prevIsValid, prevAction)
                         }
                         if (handoffCoalesced > 0L) handoffCoalesced--
                     } else {
@@ -1692,9 +1786,7 @@ class UiScheduler(
                             // Another producer coalesced onto our staged slot while post was in
                             // flight; mark our revision abandoned so if that coalescer also rolls
                             // back it removes the slot instead of resurrecting our rejected value.
-                            if (revision > abArr[idx]) {
-                                abArr[idx] = revision
-                            }
+                            staged.recordAbandonedRevision(idx, revision, 0L, null, null)
                             if (handoffCoalesced > 0L) handoffCoalesced--
                         }
                     }
@@ -1777,19 +1869,18 @@ class UiScheduler(
     }
 
     private fun mergeHandoff(fromDispatch: Boolean, requestFrame: Boolean) {
-        if (fromDispatch) {
-            handoffDispatchPending.set(false)
-            assertOwner()
-            if (!handoffHasData) return
-        } else {
-            assertOwner()
-            if (!handoffActive) return
-            handoffDispatchPending.set(false)
-            if (!handoffHasData) return
+        assertOwner()
+        if (!handoffActive) {
+            if (fromDispatch) {
+                synchronized(handoffLock) { handoffDispatchPending.set(false) }
+            }
+            return
         }
         var stagedStates: StateTable? = null
         var stagedCommands: CommandQueue? = null
         synchronized(handoffLock) {
+            handoffDispatchPending.set(false)
+            if (!handoffHasData) return
             if (state !== SchedulerState.ACTIVE) {
                 if (state === SchedulerState.CLOSED || state === SchedulerState.FAULTED) {
                     clearHandoffLocked()
@@ -2307,6 +2398,7 @@ class UiScheduler(
     private fun onFrameDelivered(budget: FrameBudget) {
         assertOwner()
         check(!requestingFrame) { "UiFrameDriver must not invoke a requested callback synchronously" }
+        lastFrameWorkCount = 0
         if (frameIdentity == 0L || state !== SchedulerState.ACTIVE) return
         frameIdentity = 0L
         pendingTicket = null
@@ -2392,16 +2484,45 @@ class UiScheduler(
             if (remaining <= reservedTailNanos) 0L
             else minOf(remaining - reservedTailNanos, maxFrameWorkNanos)
         }
-        // VETO-3 & REV-4: adaptive clock stride [1, 4] is enabled strictly for the real system clock
-        // with a real (non-estimated) deadline; injected test clocks always read step-by-step.
-        val adaptiveClock = useSystemClock && deadline != null
+        val hasPendingWork = index != null || fCommands.isNotEmpty()
+        val forceOneOp: Boolean
+        if (workBudgetNanos == 0L && hasPendingWork) {
+            if (consecutiveZeroBudgetFrames >= SchedulerSupport.ZERO_BUDGET_STARVATION_FRAMES) {
+                forceOneOp = true
+                consecutiveZeroBudgetFrames = 0
+            } else {
+                forceOneOp = false
+                consecutiveZeroBudgetFrames++
+            }
+        } else {
+            forceOneOp = false
+            if (workBudgetNanos > 0L) consecutiveZeroBudgetFrames = 0
+        }
+        // Adaptive clock stride [1, 4] applies to all real System.nanoTime frames (skipping the
+        // redundant read when operationCount == 0); injected test clocks always read step-by-step.
+        val adaptiveClock = useSystemClock
         var lastSample = started
         var stride = 1
         var sampleCountdown = 0
+        var operationCount = 0
         try {
-            if (workBudgetNanos > 0L) {
+            if (forceOneOp) {
+                if (state === SchedulerState.ACTIVE) {
+                    if (index == null) {
+                        if (fCommands.batches == null) applySingleCommand(fCommands) else applyCommand(fCommands)
+                        preferState = true
+                    } else if (fCommands.isEmpty()) {
+                        applyState(fStates, index)
+                        preferState = false
+                    } else {
+                        val takeState = preferState
+                        preferState = !takeState
+                        if (takeState) applyState(fStates, index) else applyCommand(fCommands)
+                    }
+                    operationCount = 1
+                }
+            } else if (workBudgetNanos > 0L) {
                 val maxOps = maxOperationsPerFrame
-                var operationCount = 0
                 if (index == null) {
                     if (fCommands.batches == null) {
                         while (state === SchedulerState.ACTIVE && operationCount < maxOps && fCommands.isNotEmpty()) {
@@ -2526,6 +2647,7 @@ class UiScheduler(
                 }
             }
         } finally {
+            lastFrameWorkCount = operationCount
             if ((state === SchedulerState.ACTIVE || state === SchedulerState.PAUSED) &&
                 fStates.isEmpty() && stateSweeps == 0 &&
                 fCommands.isEmpty() && commandSweeps == 0
@@ -2587,6 +2709,9 @@ class UiScheduler(
         }
         if (nextStateGroups.isEmpty()) {
             for (id in 0 until groupCount) nextStateGroups.addLast(g.keyAt(id))
+            if (nextStateGroups.size > SchedulerSupport.SHRINK_TRIGGER_CAPACITY) {
+                nextStateGroupsOversized = true
+            }
             g.clear()
             return
         }
@@ -2607,6 +2732,9 @@ class UiScheduler(
         spareGroupList = surviving
         for (id in 0 until groupCount) {
             if (marked[id]) marked[id] = false else nextStateGroups.addLast(g.keyAt(id))
+        }
+        if (nextStateGroups.size > SchedulerSupport.SHRINK_TRIGGER_CAPACITY) {
+            nextStateGroupsOversized = true
         }
         g.clear()
     }
@@ -2656,6 +2784,9 @@ class UiScheduler(
                 // Pure partial drain with no reentrant states: index.groupRing already holds the
                 // exact live groups in exact rotated round-robin order with zero allocation.
                 index.dumpRemainingKeysTo(nextStateGroups)
+                if (nextStateGroups.size > SchedulerSupport.SHRINK_TRIGGER_CAPACITY) {
+                    nextStateGroupsOversized = true
+                }
             } else {
                 collectNextGroups(states, index)
             }
@@ -2915,6 +3046,7 @@ class UiScheduler(
         scratchCmdPositions = IntArray(0)
         stateLowLoadFrames = 0
         cmdLowLoadFrames = 0
+        consecutiveZeroBudgetFrames = 0
     }
 
     /** Shrinks oversized idle tables and scratch arrays back to baseline (rebuilding payloads non-null). */
@@ -2923,6 +3055,10 @@ class UiScheduler(
             states.shrinkIfOversized(SchedulerSupport.SHRINK_TARGET_TABLE)
             spareStates?.shrinkIfOversized(SchedulerSupport.SHRINK_TARGET_TABLE)
             spareIndex?.shrinkIfOversized(SchedulerSupport.SHRINK_TARGET_TABLE)
+            if (nextStateGroups.isEmpty() && nextStateGroupsOversized) {
+                nextStateGroups = ArrayDeque()
+                nextStateGroupsOversized = false
+            }
             if (scratchStateSlots.size > SchedulerSupport.SHRINK_TRIGGER_CAPACITY) {
                 scratchStateSlots = arrayOfNulls(SchedulerSupport.SHRINK_TARGET_SCRATCH)
             }
@@ -2940,6 +3076,14 @@ class UiScheduler(
                 }
             }
             cmdLowLoadFrames = 0
+        }
+        if (handoffActive && !draining) {
+            synchronized(handoffLock) {
+                handoffStates?.let { if (it.isEmpty()) it.shrinkIfOversized(SchedulerSupport.SHRINK_TARGET_TABLE) }
+                handoffCommands?.let { if (it.isEmpty()) it.shrinkIfOversized(SchedulerSupport.SHRINK_TARGET_TABLE) }
+                spareHandoffStates?.let { if (it.isEmpty()) it.shrinkIfOversized(SchedulerSupport.SHRINK_TARGET_TABLE) }
+                spareHandoffCommands?.let { if (it.isEmpty()) it.shrinkIfOversized(SchedulerSupport.SHRINK_TARGET_TABLE) }
+            }
         }
     }
 

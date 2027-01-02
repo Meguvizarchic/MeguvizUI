@@ -712,6 +712,24 @@ class UiSession private constructor(
         nodeOf(ref).addCleanup(cleanup)
     }
 
+    /**
+     * Registers a cancellable cleanup callback run in reverse registration order when [ref] is
+     * rebound, released, or when this session closes. Calling the returned [AutoCloseable]
+     * unlinks the entry immediately so repeated open/close cycles do not accumulate dead entries.
+     * Capture the native View directly rather than calling `ref.get()` inside [cleanup].
+     * Main thread only.
+     */
+    fun <V : View> onReleaseHandle(ref: ViewRef<V>, cleanup: () -> Unit): AutoCloseable {
+        requireActive()
+        var cleanupEntry: CleanupEntry? = nodeOf(ref).addCleanup(cleanup)
+        return AutoCloseable {
+            assertOwner()
+            val entry = cleanupEntry ?: return@AutoCloseable
+            cleanupEntry = null
+            entry.unlink()
+        }
+    }
+
     /** Registers a session-scoped cleanup callback invoked during [close]. Main thread only. */
     fun onClose(cleanup: () -> Unit) { requireActive(); sessionCleanup += cleanup }
 
@@ -839,6 +857,7 @@ class UiSession private constructor(
         if (state == SessionState.DETACHED) return
         state = SessionState.DETACHED
         attachDomain.advance()
+        val detachedAttach = attachDomain.token()
         var failures: MutableList<Throwable>? = null
         fun record(t: Throwable) {
             val list = failures ?: mutableListOf<Throwable>().also { failures = it }
@@ -849,13 +868,44 @@ class UiSession private constructor(
         } catch (t: Throwable) {
             record(t)
         } finally {
-            try {
-                scheduler.pause()
-            } catch (t: Throwable) {
-                record(t)
+            // Skip pausing if a listener reentrantly reattached, re-detached, or closed this session.
+            if (state == SessionState.DETACHED && attachDomain.token() === detachedAttach) {
+                try {
+                    scheduler.pause()
+                } catch (t: Throwable) {
+                    record(t)
+                }
             }
         }
         failures?.let(::throwCombined)
+    }
+
+    /**
+     * Pauses frame delivery for a transient stop without detaching, clearing pending work, or
+     * advancing the attach epoch. Safe when already detached, closing, disposed, or non-active.
+     * Returns `true` only if this call transitioned an active scheduler into [SchedulerState.PAUSED].
+     * Main thread only.
+     */
+    fun pauseForStop(): Boolean {
+        assertOwner()
+        if (state != SessionState.ACTIVE || closeRequested.get()) return false
+        if (scheduler.state != SchedulerState.ACTIVE) return false
+        scheduler.pause(clearPending = false)
+        return scheduler.state == SchedulerState.PAUSED
+    }
+
+    /**
+     * Resumes a scheduler previously paused by [pauseForStop] without advancing the attach epoch.
+     * Does nothing if the session is closing, detached, disposed, or no longer paused.
+     * Returns `true` only if this call transitioned a paused scheduler back to [SchedulerState.ACTIVE].
+     * Main thread only.
+     */
+    fun resumeFromStop(): Boolean {
+        assertOwner()
+        if (state != SessionState.ACTIVE || closeRequested.get()) return false
+        if (scheduler.state != SchedulerState.PAUSED) return false
+        scheduler.resume()
+        return scheduler.state == SchedulerState.ACTIVE
     }
 
     /**
@@ -881,15 +931,19 @@ class UiSession private constructor(
                 "Only a paused or recovered active scheduler can reattach (schedulerState=${scheduler.state}, sessionState=$state, thread=${Thread.currentThread().name})"
             }
         }
-        check(!closeRequested.get() && state == SessionState.DETACHED) {
-            "Session closed or changed state during reattach (state=$state, closeRequested=${closeRequested.get()}, thread=${Thread.currentThread().name})"
+        check(!closeRequested.get() && state == SessionState.DETACHED && scheduler.state == SchedulerState.ACTIVE) {
+            "Session closed, changed state, or scheduler did not remain active during reattach (state=$state, schedulerState=${scheduler.state}, closeRequested=${closeRequested.get()}, thread=${Thread.currentThread().name})"
         }
         attachDomain.advance()
         state = SessionState.ACTIVE
     }
 
-    /** Advances the session's local theme epoch (used for in-place theme mutations). Main thread only. */
-    fun invalidateTheme() { requireActive(); themeDomain.advance() }
+    /** Advances the session's local theme epoch and notifies [onResourcesChanged] listeners. Main thread only. */
+    fun invalidateTheme() {
+        requireActive()
+        themeDomain.advance()
+        notifyListeners(resourceListeners)
+    }
 
     /**
      * Advances the local resource epoch and notifies [onResourcesChanged] listeners. Throws when an

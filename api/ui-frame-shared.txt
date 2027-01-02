@@ -8,9 +8,6 @@ public final class io.github.jichuo1.meguviz.ui.frames.ChoreographerFrameSource 
     descriptor: (Lkotlin/jvm/functions/Function1;)Lio/github/jichuo1/meguviz/ui/scheduler/FrameTicket;
 }
 
-public final class io.github.jichuo1.meguviz.ui.frames.ChoreographerFrameSourceKt {
-}
-
 public final class io.github.jichuo1.meguviz.ui.frames.SharedFrameDriver implements io.github.jichuo1.meguviz.ui.scheduler.UiFrameDriver,java.lang.AutoCloseable {
   public io.github.jichuo1.meguviz.ui.frames.SharedFrameDriver(io.github.jichuo1.meguviz.ui.frames.FrameSource, java.lang.String, kotlin.jvm.functions.Function0<kotlin.Unit>);
     descriptor: (Lio/github/jichuo1/meguviz/ui/frames/FrameSource;Ljava/lang/String;Lkotlin/jvm/functions/Function0;)V

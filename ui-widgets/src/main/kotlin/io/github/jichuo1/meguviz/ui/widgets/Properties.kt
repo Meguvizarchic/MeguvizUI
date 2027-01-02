@@ -54,7 +54,12 @@ object Properties {
     private val TEXT_COLOR = PropertySpec<TextView, Int>(
         id = "textColor", effect = EffectMask.PAINT, ownership = PropertyOwnership.SHARED_READ,
         resourceSensitive = true,
-        coalescible = true, equivalent = { a, b -> a == b }, read = { it.currentTextColor }, write = { view, color -> view.setTextColor(color) },
+        coalescible = true, equivalent = { a, b -> a == b }, read = { it.currentTextColor },
+        comparisonAllowed = { view ->
+            val colors = view.textColors
+            colors != null && !colors.isStateful
+        },
+        write = { view, color -> view.setTextColor(color) },
     )
 
     private val VISIBILITY = PropertySpec<View, Int>(

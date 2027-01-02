@@ -390,4 +390,231 @@ class SchedulerWave2RegressionTest {
         assertTrue(ex.cause is IllegalStateException)
         assertTrue("failed poster must not retain hub entry", hubMap().isEmpty())
     }
+
+    @Test
+    fun threeConsecutiveZeroBudgetFramesForceOneOpOnFourthAndResetCounter() {
+        val driver = VirtualFrameDriver()
+        val now = 10_000_000L
+        val scheduler = UiScheduler(driver, {}, 16, 16, 16, 2_000_000L, { now })
+        val ran = mutableListOf<Int>()
+        scheduler.submitCommand { ran += 1 }
+        scheduler.submitCommand { ran += 2 }
+        val zeroBudget = FrameBudget(now, deadlineNanos = now + 1_000_000L, estimated = false)
+
+        // Frames 1..3 keep the fixed 1ms reserve tail and skip.
+        repeat(3) { frame ->
+            driver.tick(zeroBudget)
+            assertTrue("frame ${frame + 1} within 1ms tail must yield", ran.isEmpty())
+        }
+        // Frame 4 forces exactly 1 op to prevent indefinite starvation, then resets counter.
+        driver.tick(zeroBudget)
+        assertEquals(listOf(1), ran)
+        // Frame 5 skips again because the counter was reset.
+        driver.tick(zeroBudget)
+        assertEquals(listOf(1), ran)
+        scheduler.close()
+    }
+
+    @Test
+    fun frameWorkReporterReportsZeroWhenSkippedAndPositiveWhenAdvanced() {
+        val driver = VirtualFrameDriver()
+        val now = 5_000_000L
+        val scheduler = UiScheduler(driver, {}, 16, 16, 16, 2_000_000L, { now })
+        val cbField = UiScheduler::class.java.getDeclaredField("frameCallback").apply { isAccessible = true }
+        val reporter = cbField.get(scheduler) as FrameWorkReporter
+
+        scheduler.submitCommand {}
+        driver.tick(FrameBudget(now, deadlineNanos = now + 500_000L, estimated = false))
+        assertEquals(0, reporter.lastFrameWorkCount())
+
+        driver.tick(FrameBudget(now, deadlineNanos = now + 3_000_000L, estimated = false))
+        assertEquals(1, reporter.lastFrameWorkCount())
+        scheduler.close()
+    }
+
+    @Test
+    fun threeThreadOutOfOrderRefusedStateRollbackPreservesAcceptedV1AndHandlesAllFail() {
+        val stateTableClass = Class.forName("io.github.jichuo1.meguviz.ui.scheduler.UiScheduler\$StateTable")
+        val hsField = UiScheduler::class.java.getDeclaredField("handoffStates").apply { isAccessible = true }
+        val insertNew = stateTableClass.getDeclaredMethod(
+            "insertNewWithHash", Any::class.java, Int::class.javaPrimitiveType,
+            Function0::class.java, Function0::class.java, Any::class.java, Function1::class.java, Long::class.javaPrimitiveType,
+        ).apply { isAccessible = true }
+        val updateExisting = stateTableClass.getDeclaredMethod(
+            "updateExisting", Int::class.javaPrimitiveType, Function0::class.java, Function0::class.java,
+        ).apply { isAccessible = true }
+        val unwind = UiScheduler::class.java.getDeclaredMethod(
+            "unwindRefusedState",
+            Any::class.java, Int::class.javaPrimitiveType, Boolean::class.javaPrimitiveType,
+            Function0::class.java, Function0::class.java, Long::class.javaPrimitiveType, Long::class.javaPrimitiveType,
+            OwnerThreadDispatcher::class.java, Long::class.javaPrimitiveType, SubmitResult::class.java, Boolean::class.javaPrimitiveType,
+        ).apply { isAccessible = true }
+        val refuseAll = OwnerThreadDispatcher { false }
+        val valid: () -> Boolean = { true }
+
+        // Case 1: T1=OK (rev=1), T2=FAIL (rev=2), T3=FAIL (rev=3); T2 unwinds before T3 -> v1 must survive!
+        run {
+            val driver = VirtualFrameDriver()
+            val scheduler = UiScheduler(driver, {}, 16, 16, 16, Long.MAX_VALUE, { 0L }, refuseAll)
+            val staged = stateTableClass.getDeclaredConstructor(Int::class.javaPrimitiveType).apply { isAccessible = true }.newInstance(16)
+            hsField.set(scheduler, staged)
+            val log = mutableListOf<String>()
+            val a1: () -> Unit = { log += "v1" }
+            val a2: () -> Unit = { log += "v2" }
+            val a3: () -> Unit = { log += "v3" }
+            val hash = "hot".hashCode() xor ("hot".hashCode() ushr 16)
+            val idx = insertNew.invoke(staged, "hot", hash, valid, a1, null, null, 0L) as Int
+            assertEquals(2L, updateExisting.invoke(staged, idx, valid, a2))
+            assertEquals(3L, updateExisting.invoke(staged, idx, valid, a3))
+            UiScheduler::class.java.getDeclaredField("handoffAccepted").apply { isAccessible = true }.setLong(scheduler, 3L)
+            UiScheduler::class.java.getDeclaredField("handoffCoalesced").apply { isAccessible = true }.setLong(scheduler, 2L)
+            UiScheduler::class.java.getDeclaredField("handoffActive").apply { isAccessible = true }.setBoolean(scheduler, true)
+            UiScheduler::class.java.getDeclaredField("handoffHasData").apply { isAccessible = true }.setBoolean(scheduler, true)
+
+            unwind.invoke(scheduler, "hot", idx, true, valid, a1, 1L, 2L, refuseAll, 0L, SubmitResult.Coalesced, false)
+            unwind.invoke(scheduler, "hot", idx, true, valid, a2, 2L, 3L, refuseAll, 0L, SubmitResult.Coalesced, false)
+
+            val merge = UiScheduler::class.java.getDeclaredMethod("mergeHandoff", Boolean::class.javaPrimitiveType, Boolean::class.javaPrimitiveType)
+                .apply { isAccessible = true }
+            merge.invoke(scheduler, false, true)
+            driver.tick()
+            assertEquals("accepted v1 must survive T2-then-T3 refusal rollback", listOf("v1"), log)
+            val c = scheduler.counters
+            assertEquals(1L, c.acceptedSubmissions)
+            assertEquals(0L, c.coalescedStates)
+            assertEquals(1L, c.appliedOperations)
+            assertEquals(2L, c.rejectedSubmissions)
+            scheduler.close()
+        }
+
+        // Case 2: T1=FAIL, T2=FAIL, T3=FAIL in order T2 -> T1 -> T3 -> slot removed, zero stray state.
+        run {
+            val driver = VirtualFrameDriver()
+            val scheduler = UiScheduler(driver, {}, 16, 16, 16, Long.MAX_VALUE, { 0L }, refuseAll)
+            val staged = stateTableClass.getDeclaredConstructor(Int::class.javaPrimitiveType).apply { isAccessible = true }.newInstance(16)
+            hsField.set(scheduler, staged)
+            val log = mutableListOf<String>()
+            val a1: () -> Unit = { log += "v1" }
+            val a2: () -> Unit = { log += "v2" }
+            val a3: () -> Unit = { log += "v3" }
+            val hash = "hot".hashCode() xor ("hot".hashCode() ushr 16)
+            val idx = insertNew.invoke(staged, "hot", hash, valid, a1, null, null, 0L) as Int
+            assertEquals(2L, updateExisting.invoke(staged, idx, valid, a2))
+            assertEquals(3L, updateExisting.invoke(staged, idx, valid, a3))
+            UiScheduler::class.java.getDeclaredField("handoffAccepted").apply { isAccessible = true }.setLong(scheduler, 3L)
+            UiScheduler::class.java.getDeclaredField("handoffCoalesced").apply { isAccessible = true }.setLong(scheduler, 2L)
+            UiScheduler::class.java.getDeclaredField("handoffActive").apply { isAccessible = true }.setBoolean(scheduler, true)
+            UiScheduler::class.java.getDeclaredField("handoffHasData").apply { isAccessible = true }.setBoolean(scheduler, true)
+
+            unwind.invoke(scheduler, "hot", idx, true, valid, a1, 1L, 2L, refuseAll, 0L, SubmitResult.Coalesced, false)
+            unwind.invoke(scheduler, "hot", idx, false, null, null, 0L, 1L, refuseAll, 0L, SubmitResult.Accepted, false)
+            unwind.invoke(scheduler, "hot", idx, true, valid, a2, 2L, 3L, refuseAll, 0L, SubmitResult.Coalesced, false)
+
+            val sizeMethod = stateTableClass.getDeclaredMethod("getSize").apply { isAccessible = true }
+            assertEquals(0, sizeMethod.invoke(staged))
+            scheduler.close()
+            assertTrue(log.isEmpty())
+            assertEquals(3L, scheduler.counters.rejectedSubmissions)
+            assertEquals(0L, scheduler.counters.acceptedSubmissions)
+        }
+    }
+
+    @Test
+    fun pauseTrimsEmptyHandoffTablesAndNextStateGroupsWhilePreservingNonEmptyHandoff() {
+        val driver = VirtualFrameDriver()
+        val posted = ArrayDeque<Runnable>()
+        val dispatcher = OwnerThreadDispatcher { posted.addLast(it); true }
+        val scheduler = UiScheduler(driver, {}, 256, 256, 256, Long.MAX_VALUE, { 0L }, dispatcher)
+        val slotsField = Class.forName("io.github.jichuo1.meguviz.ui.scheduler.UiScheduler\$StateTable")
+            .getDeclaredField("slots").apply { isAccessible = true }
+        val handoffStatesField = UiScheduler::class.java.getDeclaredField("handoffStates").apply { isAccessible = true }
+        val spareHandoffStatesField = UiScheduler::class.java.getDeclaredField("spareHandoffStates").apply { isAccessible = true }
+        val nextStateGroupsField = UiScheduler::class.java.getDeclaredField("nextStateGroups").apply { isAccessible = true }
+
+        // Grow handoffStates beyond 64, drain into owner, then pause(clearPending = false) trims spare/active empty tables.
+        repeat(80) { i -> assertEquals(SubmitResult.Accepted, scheduler.submitStateAsync("h-$i") {}) }
+        assertTrue((slotsField.get(handoffStatesField.get(scheduler)) as Array<*>).size > 64)
+        while (posted.isNotEmpty()) posted.removeFirst().run()
+        driver.tick()
+
+        // Force nextStateGroups oversized and then empty.
+        val originalGroups = nextStateGroupsField.get(scheduler)
+        UiScheduler::class.java.getDeclaredField("nextStateGroupsOversized").apply { isAccessible = true }.setBoolean(scheduler, true)
+
+        scheduler.pause(clearPending = false)
+        assertEquals(16, (slotsField.get(handoffStatesField.get(scheduler)) as Array<*>).size)
+        spareHandoffStatesField.get(scheduler)?.let {
+            assertEquals(16, (slotsField.get(it) as Array<*>).size)
+        }
+        org.junit.Assert.assertNotSame("empty oversized nextStateGroups must be replaced on pause trim", originalGroups, nextStateGroupsField.get(scheduler))
+        scheduler.resume()
+
+        // Non-empty handoffStates must NOT be cleared or shrunk across light pause(clearPending = false).
+        repeat(80) { i -> assertEquals(SubmitResult.Accepted, scheduler.submitStateAsync("keep-$i") {}) }
+        val beforeCap = (slotsField.get(handoffStatesField.get(scheduler)) as Array<*>).size
+        scheduler.pause(clearPending = false)
+        assertEquals(beforeCap, (slotsField.get(handoffStatesField.get(scheduler)) as Array<*>).size)
+        scheduler.close()
+    }
+
+    @Test
+    fun mainVsyncHubReusesDedicatedSlotPairForMainLooperWhileClearingReferencesAndKeepingNonMainEmpty() {
+        val unsafeClass = Class.forName("sun.misc.Unsafe")
+        val unsafe = unsafeClass.getDeclaredField("theUnsafe").apply { isAccessible = true }.get(null)
+        val allocate = unsafeClass.getMethod("allocateInstance", Class::class.java)
+        val fakeMainLooper = allocate.invoke(unsafe, Looper::class.java) as Looper
+        val hubClass = Class.forName("io.github.jichuo1.meguviz.ui.scheduler.MainVsyncHub")
+        val hubInstance = hubClass.getDeclaredField("INSTANCE").apply { isAccessible = true }.get(null)
+        val hubsField = hubClass.getDeclaredField("hubs").apply { isAccessible = true }
+        val mainLooperField = hubClass.getDeclaredField("mainLooperRef").apply { isAccessible = true }
+        val activeMainField = hubClass.getDeclaredField("activeMainHub").apply { isAccessible = true }
+        val spareMainField = hubClass.getDeclaredField("spareMainHub").apply { isAccessible = true }
+        val requestMethod = hubClass.getDeclaredMethod(
+            "request",
+            Looper::class.java,
+            Thread::class.java,
+            UiFrameDriver::class.java,
+            Function1::class.java,
+        ).apply { isAccessible = true }
+
+        val prevMain = mainLooperField.get(hubInstance)
+        val prevActive = activeMainField.get(hubInstance)
+        val prevSpare = spareMainField.get(hubInstance)
+        try {
+            mainLooperField.set(hubInstance, fakeMainLooper)
+            activeMainField.set(hubInstance, null)
+            spareMainField.set(hubInstance, null)
+            var pendingCb: ((FrameBudget) -> Unit)? = null
+            val poster = object : UiFrameDriver {
+                override val owner = "test.main-poster"
+                override fun requestFrame(callback: (FrameBudget) -> Unit): FrameTicket {
+                    pendingCb = callback
+                    return FrameTicket { if (pendingCb === callback) pendingCb = null }
+                }
+            }
+            fun requestMain(cb: (FrameBudget) -> Unit): FrameTicket =
+                requestMethod.invoke(hubInstance, fakeMainLooper, Thread.currentThread(), poster, cb) as FrameTicket
+
+            requestMain {}
+            val firstHub = activeMainField.get(hubInstance)
+            assertNotNull(firstHub)
+            assertTrue("main looper slot must not populate non-main hubs map", (hubsField.get(hubInstance) as Map<*, *>).isEmpty())
+            pendingCb!!.invoke(FrameBudget(1L, source = "test"))
+            assertNull(activeMainField.get(hubInstance))
+            assertSame("completed main hub must recycle into spareMainHub", firstHub, spareMainField.get(hubInstance))
+
+            // Second frame reuses the exact same LooperHub instance and leaves zero lingering callback refs.
+            requestMain {}
+            assertSame(firstHub, activeMainField.get(hubInstance))
+            pendingCb!!.invoke(FrameBudget(2L, source = "test"))
+            val singleCbField = firstHub!!.javaClass.getDeclaredField("singleCallback").apply { isAccessible = true }
+            val singleTicketField = firstHub.javaClass.getDeclaredField("singleTicket").apply { isAccessible = true }
+            assertNull(singleCbField.get(firstHub))
+            assertNull(singleTicketField.get(firstHub))
+        } finally {
+            mainLooperField.set(hubInstance, prevMain)
+            activeMainField.set(hubInstance, prevActive)
+            spareMainField.set(hubInstance, prevSpare)
+        }
+    }
 }

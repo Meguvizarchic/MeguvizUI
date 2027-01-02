@@ -221,11 +221,24 @@ class ChoreographerFrameDriver : UiFrameDriver {
 
 /**
  * Per-[Looper] reference-counted VSync fan-out hub shared across [ChoreographerFrameDriver]
- * instances on the same thread. Removes its entry from [hubs] immediately before delivery or when
- * the last subscriber cancels so zero static references survive idle frames.
+ * instances on the same thread. Reuses a double-buffered pair of slots exclusively for
+ * [Looper.getMainLooper] (clearing every subscriber reference on idle/cancel/delivery so zero
+ * business objects linger), while non-main [Looper]s are removed from [hubs] whenever idle so
+ * exited threads are never pinned by strong keys.
  */
 private object MainVsyncHub {
+    private const val MAX_RETAINED_EXTRAS = 16
     private val hubs = HashMap<Looper, LooperHub>()
+    private var mainLooperRef: Looper? = null
+    private var activeMainHub: LooperHub? = null
+    private var spareMainHub: LooperHub? = null
+
+    private fun resolveMainLooper(): Looper? =
+        mainLooperRef ?: try {
+            Looper.getMainLooper()?.also { mainLooperRef = it }
+        } catch (_: Throwable) {
+            null
+        }
 
     fun request(
         looper: Looper,
@@ -233,17 +246,35 @@ private object MainVsyncHub {
         poster: UiFrameDriver,
         callback: (FrameBudget) -> Unit,
     ): FrameTicket {
+        val mainLooper = resolveMainLooper()
+        val isMain = mainLooper != null && looper === mainLooper
         val hub: LooperHub
         val needPost: Boolean
         synchronized(hubs) {
-            val existing = hubs[looper]
-            if (existing == null) {
-                hub = LooperHub(looper, mainThread)
-                hubs[looper] = hub
-                needPost = true
+            if (isMain) {
+                val existing = activeMainHub
+                if (existing == null) {
+                    val reused = spareMainHub?.also {
+                        spareMainHub = null
+                        it.resetForReuse()
+                    } ?: LooperHub(looper, mainThread, isMainSlot = true)
+                    hub = reused
+                    activeMainHub = reused
+                    needPost = true
+                } else {
+                    hub = existing
+                    needPost = false
+                }
             } else {
-                hub = existing
-                needPost = false
+                val existing = hubs[looper]
+                if (existing == null) {
+                    hub = LooperHub(looper, mainThread, isMainSlot = false)
+                    hubs[looper] = hub
+                    needPost = true
+                } else {
+                    hub = existing
+                    needPost = false
+                }
             }
         }
         val ticket = hub.add(callback)
@@ -253,7 +284,7 @@ private object MainVsyncHub {
                 poster.requestFrame(hub)
             } catch (failure: Throwable) {
                 hub.rollbackFailedPost(ticket)
-                removeHubIfSame(looper, hub)
+                releaseHubIfSame(looper, hub, recycleMain = true)
                 throw failure
             }
             if (hub.posted && !hub.dispatched) {
@@ -263,9 +294,25 @@ private object MainVsyncHub {
         return ticket
     }
 
-    private fun removeHubIfSame(looper: Looper, hub: LooperHub) {
+    private fun releaseHubIfSame(looper: Looper, hub: LooperHub, recycleMain: Boolean) {
         synchronized(hubs) {
-            if (hubs[looper] === hub) hubs.remove(looper)
+            if (hub.isMainSlot) {
+                if (activeMainHub === hub) activeMainHub = null
+                if (recycleMain && spareMainHub == null) {
+                    hub.trimOversizedExtras()
+                    spareMainHub = hub
+                }
+            } else if (hubs[looper] === hub) {
+                hubs.remove(looper)
+            }
+        }
+    }
+
+    private fun recycleMainHub(hub: LooperHub) {
+        if (!hub.isMainSlot) return
+        hub.trimOversizedExtras()
+        synchronized(hubs) {
+            if (spareMainHub == null) spareMainHub = hub
         }
     }
 
@@ -299,6 +346,7 @@ private object MainVsyncHub {
     private class LooperHub(
         private val looper: Looper,
         private val mainThread: Thread,
+        val isMainSlot: Boolean,
     ) : (FrameBudget) -> Unit {
         var posted: Boolean = false
         var dispatched: Boolean = false
@@ -308,6 +356,23 @@ private object MainVsyncHub {
         private var extraCallbacks: Array<((FrameBudget) -> Unit)?>? = null
         private var extraTickets: Array<HubTicket?>? = null
         private var extraCount: Int = 0
+
+        fun resetForReuse() {
+            posted = false
+            dispatched = false
+            posterTicket = null
+            singleCallback = null
+            singleTicket = null
+            extraCount = 0
+        }
+
+        fun trimOversizedExtras() {
+            val cbs = extraCallbacks
+            if (cbs != null && cbs.size > MAX_RETAINED_EXTRAS) {
+                extraCallbacks = null
+                extraTickets = null
+            }
+        }
 
         fun add(callback: (FrameBudget) -> Unit): HubTicket {
             val ticket = HubTicket(this)
@@ -362,9 +427,9 @@ private object MainVsyncHub {
             }
             if (singleTicket == null && extraCount == 0 && posted) {
                 posted = false
-                removeHubIfSame(looper, this)
                 val pt = posterTicket
                 posterTicket = null
+                releaseHubIfSame(looper, this, recycleMain = true)
                 pt?.cancel()
             }
         }
@@ -391,7 +456,7 @@ private object MainVsyncHub {
         override fun invoke(budget: FrameBudget) {
             dispatched = true
             posted = false
-            removeHubIfSame(looper, this)
+            releaseHubIfSame(looper, this, recycleMain = false)
             posterTicket = null
             val firstCb = singleCallback
             val firstT = singleTicket
@@ -400,45 +465,59 @@ private object MainVsyncHub {
             val count = extraCount
             singleCallback = null
             singleTicket = null
-            extraCallbacks = null
-            extraTickets = null
             extraCount = 0
+            if (!isMainSlot) {
+                extraCallbacks = null
+                extraTickets = null
+            }
 
-            // Single-client fast path: zero extra wrapping, zero loop, zero snapshot allocation.
-            if (count == 0) {
+            try {
+                // Single-client fast path: zero extra wrapping, zero loop, zero snapshot allocation.
+                if (count == 0) {
+                    if (firstCb != null && firstT != null && !firstT.canceled) {
+                        firstT.canceled = true
+                        firstCb(budget)
+                    }
+                    return
+                }
+
+                var failure: Throwable? = null
                 if (firstCb != null && firstT != null && !firstT.canceled) {
                     firstT.canceled = true
-                    firstCb(budget)
+                    try {
+                        firstCb(budget)
+                    } catch (error: Throwable) {
+                        failure = combineFailure(failure, error)
+                    }
                 }
-                return
-            }
-
-            var failure: Throwable? = null
-            if (firstCb != null && firstT != null && !firstT.canceled) {
-                firstT.canceled = true
-                try {
-                    firstCb(budget)
-                } catch (error: Throwable) {
-                    failure = combineFailure(failure, error)
-                }
-            }
-            if (extras != null && extraTs != null) {
-                for (i in 0 until count) {
-                    val ticket = extraTs[i]
-                    val cb = extras[i]
-                    extraTs[i] = null
-                    extras[i] = null
-                    if (ticket != null && cb != null && !ticket.canceled) {
-                        ticket.canceled = true
-                        try {
-                            cb(budget)
-                        } catch (error: Throwable) {
-                            failure = combineFailure(failure, error)
+                if (extras != null && extraTs != null) {
+                    for (i in 0 until count) {
+                        val ticket = extraTs[i]
+                        val cb = extras[i]
+                        extraTs[i] = null
+                        extras[i] = null
+                        if (ticket != null && cb != null && !ticket.canceled) {
+                            ticket.canceled = true
+                            try {
+                                cb(budget)
+                            } catch (error: Throwable) {
+                                failure = combineFailure(failure, error)
+                            }
                         }
                     }
                 }
+                if (failure != null) throw failure
+            } finally {
+                if (isMainSlot) {
+                    if (count > 0 && extras != null && extraTs != null) {
+                        for (i in 0 until count) {
+                            extraTs[i] = null
+                            extras[i] = null
+                        }
+                    }
+                    recycleMainHub(this)
+                }
             }
-            if (failure != null) throw failure
         }
     }
 }

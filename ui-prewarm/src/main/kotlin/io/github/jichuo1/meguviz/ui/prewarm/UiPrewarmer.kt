@@ -9,6 +9,7 @@
 package io.github.jichuo1.meguviz.ui.prewarm
 
 import io.github.jichuo1.meguviz.ui.UiSession
+import io.github.jichuo1.meguviz.ui.scheduler.SchedulerCounters
 import io.github.jichuo1.meguviz.ui.scheduler.SchedulerState
 import io.github.jichuo1.meguviz.ui.scheduler.SubmitResult
 import io.github.jichuo1.meguviz.ui.scheduler.UiScheduler
@@ -72,8 +73,7 @@ class UiPrewarmer(
     private val queue = ArrayDeque<Entry>()
     private var scheduled = false
     private var scheduledGeneration = 0L
-    private var probedGeneration = 0L
-    private var scheduledReleasedBaseline = 0L
+    private var scheduledClearedBaseline = 0L
     private var yieldOnOverBudget = false
     private var detachSubscription: AutoCloseable? = null
     private var resourceSubscription: AutoCloseable? = null
@@ -189,29 +189,11 @@ class UiPrewarmer(
         assertOwner()
         if (scheduler.state == SchedulerState.ACTIVE) {
             if (scheduled && running == null) {
-                var commandStillQueued = false
-                if (scheduler.pendingCommandCount > 0) {
-                    val currentReleased = scheduler.counters.releasedOperations
-                    if (currentReleased == scheduledReleasedBaseline) {
-                        // Nothing has been released from the scheduler since our generation was
-                        // enqueued, so our command is still queued without needing a queue sweep.
-                        commandStillQueued = true
-                    } else {
-                        // Probe via discardInvalid(): our active generation's isValid records
-                        // probedGeneration == scheduledGeneration iff our command is still present
-                        // in this shared scheduler (even when other clients hold pending commands).
-                        probedGeneration = 0L
-                        scheduler.discardInvalid()
-                        if (scheduler.state != SchedulerState.ACTIVE) {
-                            discardAll(PrewarmStop.SCHEDULER_UNAVAILABLE)
-                            return false
-                        }
-                        if (probedGeneration == scheduledGeneration) {
-                            scheduledReleasedBaseline = scheduler.counters.releasedOperations
-                            commandStillQueued = true
-                        }
-                    }
-                }
+                // Coalesces, applies, and stale sweeps all preserve clearedOperations(); only
+                // clearQueues() (pause(clearPending=true) or fault) advances it while our command
+                // is queued, so checking it detects loss in O(1) without sweeping the scheduler.
+                val commandStillQueued = scheduler.pendingCommandCount > 0 &&
+                    clearedOperations(scheduler.counters) == scheduledClearedBaseline
                 if (!commandStillQueued) {
                     scheduled = false
                     advanceGeneration()
@@ -248,6 +230,9 @@ class UiPrewarmer(
         failure?.let { throw it }
     }
 
+    private fun clearedOperations(counters: SchedulerCounters): Long =
+        counters.releasedOperations - counters.coalescedStates - counters.appliedOperations - counters.staleOperations
+
     private fun advanceGeneration(): Long {
         var next = ++scheduledGeneration
         if (next == 0L) next = ++scheduledGeneration
@@ -259,14 +244,7 @@ class UiPrewarmer(
         val generation = advanceGeneration()
         scheduled = true
         val submission = scheduler.submitCommand(
-            isValid = {
-                if (scheduled && scheduledGeneration == generation && !closed && queue.isNotEmpty()) {
-                    probedGeneration = generation
-                    true
-                } else {
-                    false
-                }
-            },
+            isValid = { scheduled && scheduledGeneration == generation && !closed && queue.isNotEmpty() },
             action = {
                 if (scheduled && scheduledGeneration == generation) {
                     scheduled = false
@@ -279,13 +257,13 @@ class UiPrewarmer(
             advanceGeneration()
             return false
         }
-        scheduledReleasedBaseline = scheduler.counters.releasedOperations
+        scheduledClearedBaseline = clearedOperations(scheduler.counters)
         return true
     }
 
     private fun runUnit() {
         assertOwner()
-        val frameStarted = if (yieldOnOverBudget) nanoTime() else 0L
+        val frameStarted = nanoTime()
         while (!closed) {
             val entry = queue.peekFirst() ?: return
             val work = entry.work
@@ -331,7 +309,7 @@ class UiPrewarmer(
                         entry.units >= maxUnitsPerWork -> finishDiscard(entry, PrewarmStop.UNIT_LIMIT)
                     }
                 }
-                if (skippedStale && yieldOnOverBudget && saturatingElapsedNanos(frameStarted, nanoTime()) > maxUnitNanos) {
+                if (skippedStale && saturatingElapsedNanos(frameStarted, nanoTime()) > maxUnitNanos) {
                     yieldFrame = true
                 }
             } catch (error: Throwable) {
@@ -394,6 +372,7 @@ class UiPrewarmer(
         assertOwner()
         if (discarding) return
         discarding = true
+        val wasScheduled = scheduled
         scheduled = false
         advanceGeneration()
         var failure: Throwable? = null
@@ -408,7 +387,7 @@ class UiPrewarmer(
                     failure = combineFailure(failure, error)
                 }
             }
-            scheduler.discardInvalid()
+            if (wasScheduled) scheduler.discardInvalid()
         } finally {
             discarding = false
         }

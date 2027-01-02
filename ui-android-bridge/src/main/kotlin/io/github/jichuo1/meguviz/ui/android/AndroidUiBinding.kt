@@ -9,6 +9,7 @@
 package io.github.jichuo1.meguviz.ui.android
 
 import android.view.View
+import io.github.jichuo1.meguviz.android.runtime.core.LifecycleScope
 import io.github.jichuo1.meguviz.android.runtime.core.Registration
 import io.github.jichuo1.meguviz.android.window.ViewScope
 import io.github.jichuo1.meguviz.android.window.WindowSession
@@ -31,11 +32,13 @@ class AndroidUiBinding private constructor(
     root: View,
     scope: ViewScope,
     driver: AndroidWindowFrameDriver,
+    lifecycle: LifecycleScope,
 ) : AutoCloseable {
     private val dispatcher = scope.dispatcher()
     private var root: View? = root
     private var scope: ViewScope? = scope
     private var driver: AndroidWindowFrameDriver? = driver
+    private var lifecycle: LifecycleScope? = lifecycle
     private var registration: Registration? = null
     private var closed = false
     private val attachment = object : View.OnAttachStateChangeListener {
@@ -48,10 +51,15 @@ class AndroidUiBinding private constructor(
         }
         override fun onViewAttachedToWindow(view: View) {
             if (closed) return
+            val activeLifecycle = this@AndroidUiBinding.lifecycle
+            if (activeLifecycle != null && (activeLifecycle.isClosed || activeLifecycle.admissionClosed())) {
+                return
+            }
             val activeDriver = this@AndroidUiBinding.driver ?: return
             // Attach first so reattach's scheduler.resume() issues the frame request directly
             // instead of relying on setAttached to replay it.
             activeDriver.setAttached(true)
+            if (closed) return
             // scheduler.resume() requires PAUSED; a recovered ACTIVE scheduler may also reattach,
             // while a FAULTED scheduler must still be recovered explicitly first.
             val schedulerState = ui.scheduler.state
@@ -84,6 +92,7 @@ class AndroidUiBinding private constructor(
         val target = root; root = null
         val ownedScope = scope; scope = null
         val ownedDriver = driver; driver = null
+        lifecycle = null
         val ownedRegistration = registration; registration = null
         var failure: Throwable? = null
         if (target != null) {
@@ -129,7 +138,7 @@ class AndroidUiBinding private constructor(
                     driver,
                     OwnerThreadDispatcher { runnable -> ownerDispatcher.post(runnable) },
                 )
-                binding = AndroidUiBinding(ui, root, scope, driver)
+                binding = AndroidUiBinding(ui, root, scope, driver, window.lifecycle())
                 binding.install()
                 return binding
             } catch (failure: Throwable) {

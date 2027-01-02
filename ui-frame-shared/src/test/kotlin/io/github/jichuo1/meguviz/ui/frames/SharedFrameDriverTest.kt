@@ -521,4 +521,35 @@ class SharedFrameDriverTest {
         assertEquals(0, (activeIdsField.get(driver) as LongArray).size)
         assertEquals(0, (snapshotIdsField.get(driver) as LongArray).size)
     }
+
+    @Test fun yieldedMultiClientWithReentrantHeadResetsCursorAndServesAllFourClientsWithoutStarvation() {
+        val source = FakeSource()
+        val driver = SharedFrameDriver(source, ownerCheck = {})
+        val seen = mutableListOf<String>()
+
+        fun rearmA() {
+            driver.requestFrame {
+                seen += "a"
+                rearmA()
+            }
+        }
+        rearmA()
+        driver.requestFrame { seen += "b" }
+        driver.requestFrame { seen += "c" }
+        driver.requestFrame { seen += "d" }
+
+        repeat(4) {
+            source.emit(
+                FrameBudget(
+                    frameTimeNanos = System.nanoTime(),
+                    deadlineNanos = System.nanoTime() + 100_000L,
+                    estimated = false,
+                    source = "test.vsync",
+                ),
+            )
+        }
+        assertEquals(listOf("a", "b", "c", "d"), seen)
+        assertEquals(1, driver.pendingCount)
+        driver.close()
+    }
 }

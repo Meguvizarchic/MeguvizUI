@@ -141,15 +141,16 @@ bridge.close()
 
 ### `ownsSession` 语义
 
-- 默认 `ownsSession = false`：桥**不会**暂停或关闭外部共享的 `LumenSurfaceSession`；此时调用 `pause()` / `resume()` 会因 `check(ownsSession)` 抛出 `IllegalStateException`。
-- `ownsSession = true`：桥允许调用 `pause()` / `resume()`，并在 `close()` 时一并关闭该 session。
+- 默认 `ownsSession = false`：桥**不会**暂停或关闭外部共享的 `LumenSurfaceSession`；此时调用 `pause()` / `resume()` 会因 `check(ownsSession)` 抛出 `IllegalStateException`，也不会在 `ui.detach()` 时暂停外部会话。
+- `ownsSession = true`：桥允许调用 `pause()` / `resume()`，订阅 `ui.onDetach { lumen?.pause() }` 随 UI 脱离同步暂停（`close()` 或构造失败回滚时退订），并在 `close()` 时一并关闭该 session。
 - 构造时自动注册 `ui.onClose { close() }`，`UiSession` 关闭会连带关闭桥并按逆序逐个关闭所有已登记 `SurfaceRegistration` 与 `PrismRegistration`。
 
-### `bind` / `bindPrism` 与 `"background"` 属性占用
+### `bind` / `bindPrism`、失绑检测与 `"background"` 属性占用
 
 1. `bind`、`bindSource` 与 `bindPrism` 均先执行 `ui.reserveProperties(ref, setOf("background"))`，再创建对应的 `LumenSurfaceBinding` 或 `LumenPrismGlass`；创建失败时自动回滚属性占位。
 2. 若同一节点已绑定 `id = "background"` 的 `PropertySpec`、Drawable `RecipeBackground` 或已保留该槽位，会立即抛出 `Conflicting visual property owner`（或 UI 侧抛出 `Property already owned`）。
-3. 节点被 `session.release(ref)` 或 `rebind(ref)` 时会自动触发 `registration.close()`，释放 Lumen binding / prism 与属性占位。
+3. 节点被 `session.release(ref)` 或 `rebind(ref)` 时会自动触发 `registration.close()`，释放 Lumen binding / prism 与属性占位；桥内部通过 `ui.onReleaseHandle(ref)` 登记释放回调，手动调用 `registration.close()` 或 `bridge.close()` 时立即从清理链摘除，避免节点长生命周期下残留过期回调。
+4. **底层失绑检测与租约释放**：`SurfaceRegistration.isClosed` 同步检查底层 `LumenSurfaceBinding.isBound`（与 `PrismRegistration` 对齐）。若底层表面被独立解绑（例如外部共享的 `LumenSurfaceSession` 先行关闭），观测 `isClosed` 或调用 `update` / `updateEnhancements` / `setQualityPressure` / `notifyPositionChanged` 会立即释放持有的 `"background"` 属性租约与桥接登记，不再永久锁死该节点的背景槽位。
 
 ## 与 MeguvizDrawable 的跨栈互斥规则与内存管理注意
 

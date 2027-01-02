@@ -105,7 +105,7 @@ resourceSensitive = true
 | --- | --- | --- | --- | --- |
 | `plainText()` | `TextView, String` / `"text"` | `SHARED_READ`、`coalescible = true`、单次读取 `view.text`（非 `String` 用哨兵跳过比较）、`comparisonAllowed` 排除 `EditText` 与非空 `filters` | 无输入/过滤器副作用的不可变纯标签 | `EditText`、带 `InputFilter` 的文本框、富文本 span、必须保次的写入 |
 | `richText()` | `TextView, CharSequence` / `"text"` | `ALWAYS_WRITE`、`coalescible = false`、`snapshot` 对 `String`/`SpannedString` 透传、其余拷贝为 `SpannedString` | 富文本、span、每次均须触达 `TextView` 的设置 | 需要按 `toString()` 去重的纯文本标签 |
-| `textColor()` | `TextView, Int` / `"textColor"` | `SHARED_READ`、`resourceSensitive = true`、`coalescible = true`、`read = { currentTextColor }` | 主题或资源派生的文本颜色 | 非 `TextView` 控件颜色（需自行定义 spec） |
+| `textColor()` | `TextView, Int` / `"textColor"` | `SHARED_READ`、`resourceSensitive = true`、`coalescible = true`、`read = { currentTextColor }`、`comparisonAllowed` 排除有状态 `ColorStateList`（防止覆盖多状态色表时误跳过） | 主题或资源派生的文本颜色 | 非 `TextView` 控件颜色（需自行定义 spec） |
 | `visibility()` | `View, Int` / `"visibility"` | `SHARED_READ`、`coalescible = true`、`read = { visibility }`；`1.2.3` 校验输入必须为 `VISIBLE` / `INVISIBLE` / `GONE` | 任意 `View` 可见性切换 | 渐变透明度控制（改用 `alpha()`） |
 | `checked()` | `CompoundButton, Boolean` / `"checked"` | `ALWAYS_WRITE`、`coalescible = false`、无 `equivalent` | 复选框、开关等保留每次交互状态的操作 | 需按值合并去重的纯展示状态 |
 | `alpha()`（`1.2.3`，`@JvmStatic`） | `View, Float` / `"alpha"` | `EffectMask.PAINT`、`SHARED_READ`、`coalescible = true`；校验有限值在 `[0.0, 1.0]` 并归一化 `-0.0f` 为 `0.0f` | 任意 `View` 透明度展示状态 | 非有限值或外部属性动画并发改写（外部动画应先 `reserveProperties`） |

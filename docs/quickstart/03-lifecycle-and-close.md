@@ -14,7 +14,7 @@ java.lang.IllegalStateException: UI operation requires the main thread
 
 ## 在 `onDestroy` 关闭
 
-使用 `openMeguvizUi()` 时由框架在 Activity 销毁时自动清理（`1.2.3` 由 `session.onClose` 保持 `UiScope` 存活并在关闭时清空，同时销毁钩子双弱引用 `UiScope` 与 `UiSession`，不构成强引用环且避免 `UiScope` 提前被 GC 后漏关会话）；手动创建的 `UiSession` 必须在宿主销毁处显式关闭：
+使用 `openMeguvizUi()` 时由框架在 Activity 销毁时自动清理（由 `session.onClose` 保持 `UiScope` 存活并在关闭时清空，同时销毁钩子双弱引用 `UiScope` 与 `UiSession`，不构成强引用环且避免 `UiScope` 提前被 GC 后漏关会话），并在 Activity `ON_STOP` / `ON_START` 时自动调用 `session.pauseForStop()` / `resumeFromStop()` 轻暂停与恢复（不脱离会话、不推进 `attachDomain`，也不覆写宿主手工暂停）；手动创建的 `UiSession` 必须在宿主销毁处显式关闭：
 
 ```kotlin
 override fun onDestroy() {
@@ -37,9 +37,11 @@ val request: CloseRequest = session.requestClose()
 
 `requestClose()` 立即返回并置位关闭标记，`completed` 在主线程真正清理完毕后才变为 `true`。若主线程 looper 拒绝投递，将在 `request.failure` 记录 `IllegalStateException("Owner looper rejected close")`。
 
-## `detach` / `reattach` 与会话事件监听
+## `pauseForStop`、`detach` / `reattach` 与会话事件监听
 
-根 View 脱离窗口时，调用 `detach()` 失效旧 attach token 并暂停调度；重新挂回窗口时调用 `reattach()`：
+对于页面退后台等短暂不可见场景（`ON_STOP` / `ON_START`），可使用轻暂停 `pauseForStop()` / `resumeFromStop()`（`1.2.3` 新增）：仅在会话与调度器均活跃时暂停帧派发（不脱离会话、不清空待处理队列、不推进 `attachDomain`），已脱离、关闭或已被宿主手工暂停时安全返回 `false`；`openMeguvizUi()` 的 `UiScope` 已自动接入该路径。
+
+根 View 真正脱离窗口时，调用 `detach()` 失效旧 attach token 并暂停调度；重新挂回窗口时调用 `reattach()`：
 
 ```kotlin
 session.detach()    // 旧 attach token 失效；触发 onDetach 监听；scheduler 进入 PAUSED
@@ -47,8 +49,8 @@ session.detach()    // 旧 attach token 失效；触发 onDetach 监听；schedu
 session.reattach()  // scheduler 恢复 ACTIVE
 ```
 
-- `detach()` 不会清除调度器的 `FAULTED` 状态；未恢复的 `FAULTED` 调度器仍会被 `reattach()` 拒绝。在 `1.2.3` 中，若业务在 `DETACHED` 期间已先对齐 View 状态并显式调用 `scheduler.recover()` 使调度器回到 `ACTIVE`，随后 `reattach()`（及 `AndroidUiBinding` 的 attach 监听器）将放行重挂并推进 `attach` 代际，避免永久卡在 `DETACHED`；若已有 `requestClose()` 待决，`reattach()` 会拒绝恢复。
-- **事件订阅（`1.2.3` 新增）**：`session.onDetach(listener: () -> Unit): AutoCloseable` 在 `detach()` 推进 `attach` 代际后、`scheduler.pause()` 之前回调；`session.onResourcesChanged(listener: () -> Unit): AutoCloseable` 在 `invalidateResources()` 推进本地资源代际后回调。两者均要求主线程调用，返回幂等的反注册 `AutoCloseable` 句柄并在 `close()` 时自动清空（`UiPrewarmer.attach` / `attachYielding` 内部已直接复用这两个入口自动联动）。
+- `detach()` 在监听器若发生重入 `reattach()` / 二次 `detach()` / `close()` 时不会误暂停调度器；不会清除调度器的 `FAULTED` 状态，未恢复的 `FAULTED` 调度器仍会被 `reattach()` 拒绝。若业务在 `DETACHED` 期间已先对齐 View 状态并显式调用 `scheduler.recover()` 使调度器回到 `ACTIVE`，随后 `reattach()`（及 `AndroidUiBinding` 的 attach 监听器）将放行重挂并推进 `attach` 代际，同时在恢复后复核调度器保持 `ACTIVE`；若已有 `requestClose()` 待决，`reattach()` 会拒绝恢复。
+- **事件订阅（`1.2.3` 新增）**：`session.onDetach(listener: () -> Unit): AutoCloseable` 在 `detach()` 推进 `attach` 代际后、`scheduler.pause()` 之前回调；`session.onResourcesChanged(listener: () -> Unit): AutoCloseable` 在 `invalidateResources()` 与 `invalidateTheme()` 时均会回调。两者均要求主线程调用，返回幂等的反注册 `AutoCloseable` 句柄并在 `close()` 时自动清空（`UiPrewarmer.attach` / `attachYielding` 内部已直接复用这两个入口自动联动）。
 
 ## `rebind` 与 `release`
 
@@ -66,18 +68,19 @@ java.lang.IllegalStateException: View reference released
 
 ## 外部资源的配对清理与内存管理注意
 
-在 `configure` 或外部安装的监听器、订阅与动画，库无法自动追踪，须通过 `onRelease` / `onClose` 显式配对释放：
+在 `configure` 或外部安装的监听器、订阅与动画，库无法自动追踪，须通过 `onRelease` / `onReleaseHandle` / `onClose` 显式配对释放：
 
 ```kotlin
 val nativeTitle = title.get()
 nativeTitle.addTextChangedListener(watcher)
-session.onRelease(title) { nativeTitle.removeTextChangedListener(watcher) }
+// 如需在节点存活期间提前撤回清理回调，使用可取消句柄 onReleaseHandle（1.2.3 新增）：
+val releaseHandle = session.onReleaseHandle(title) { nativeTitle.removeTextChangedListener(watcher) }
 
 session.onClose { /* 会话级清理 */ }
 ```
 
-- 清理闭包应直接捕获所需的原生 `View` 引用，避免在节点已释放后再调用 `ref.get()` 重新解析。
-- **避免使用 `WeakHashMap<View, Binding>`**：`PropertyBinding`、`SurfaceRegistration`、`PrismRegistration`、`RefViewLease`、`Drawable` 等对象通过内部会话或回调链间接强引用目标 `View`。将它们作为 value 存入以 `View` 为 key 的 `WeakHashMap` 会形成强引用环导致内存泄漏；应统一交由 `UiSession` / `onRelease` 或显式字段配对 `close()` 管理。
+- 清理闭包应直接捕获所需的原生 `View` 引用，避免在节点已释放后再调用 `ref.get()` 重新解析；手动调用 `releaseHandle.close()` 会立即从节点清理链摘除，避免桥接或临时绑定提前关闭后在长生命周期节点上累积回调。
+- **避免使用 `WeakHashMap<View, Binding>`**：`PropertyBinding`、`SurfaceRegistration`、`PrismRegistration`、`RefViewLease`、`Drawable` 等对象通过内部会话或回调链间接强引用目标 `View`。将它们作为 value 存入以 `View` 为 key 的 `WeakHashMap` 会形成强引用环导致内存泄漏；应统一交由 `UiSession` / `onRelease` / `onReleaseHandle` 或显式字段配对 `close()` 管理。
 
 ## 保留视觉属性
 

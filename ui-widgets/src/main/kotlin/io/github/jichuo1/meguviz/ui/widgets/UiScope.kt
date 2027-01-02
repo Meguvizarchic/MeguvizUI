@@ -94,6 +94,7 @@ private class ActivityDestroyHook(
     private var registeredApplication: Application? = null
     private var registeredOnActivity = false
     private var unregistered = false
+    private var autoPausedByLifecycle = false
 
     fun register(activity: Activity) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
@@ -111,6 +112,7 @@ private class ActivityDestroyHook(
     fun unregister() {
         if (unregistered) return
         unregistered = true
+        autoPausedByLifecycle = false
         val activity = activityRef.get()
         if (activity != null) {
             val existing = OpenedScopes.map[activity]?.get()
@@ -158,10 +160,30 @@ private class ActivityDestroyHook(
     }
 
     override fun onActivityCreated(activity: Activity, savedInstanceState: Bundle?) = Unit
-    override fun onActivityStarted(activity: Activity) = Unit
+
+    override fun onActivityStarted(activity: Activity) {
+        if (unregistered) return
+        val expected = activityRef.get()
+        if (expected == null || activity !== expected) return
+        if (!autoPausedByLifecycle) return
+        autoPausedByLifecycle = false
+        sessionRef.get()?.resumeFromStop()
+    }
+
     override fun onActivityResumed(activity: Activity) = Unit
     override fun onActivityPaused(activity: Activity) = Unit
-    override fun onActivityStopped(activity: Activity) = Unit
+
+    override fun onActivityStopped(activity: Activity) {
+        if (unregistered) return
+        val expected = activityRef.get()
+        if (expected == null || activity !== expected) return
+        if (autoPausedByLifecycle) return
+        val session = sessionRef.get() ?: return
+        if (session.pauseForStop()) {
+            autoPausedByLifecycle = true
+        }
+    }
+
     override fun onActivitySaveInstanceState(activity: Activity, outState: Bundle) = Unit
 }
 
