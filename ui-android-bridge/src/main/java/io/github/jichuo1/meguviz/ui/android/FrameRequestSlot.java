@@ -25,6 +25,7 @@ final class FrameRequestSlot {
     private final OwnerDispatcher dispatcher;
     private final String owner;
     private Function1<? super FrameBudget, Unit> pendingCallback;
+    private Runnable pendingOnCancel;
     private long requestGeneration;
     // Invariant: source == owner + ":" + upstreamSource; rebuilt only when the upstream label changes.
     private String upstreamSource = "unknown";
@@ -44,27 +45,34 @@ final class FrameRequestSlot {
         long generation = ++requestGeneration;
         if (generation == 0L) generation = ++requestGeneration;
         pendingCallback = callback;
+        pendingOnCancel = null;
         return generation;
     }
 
     void rollbackRequest(long generation) {
         if (requestGeneration == generation) {
             pendingCallback = null;
+            pendingOnCancel = null;
         }
     }
 
     Function1<? super FrameBudget, Unit> takePending() {
         Function1<? super FrameBudget, Unit> callback = pendingCallback;
         pendingCallback = null;
+        pendingOnCancel = null;
         return callback;
     }
 
     void clear() {
         pendingCallback = null;
+        pendingOnCancel = null;
     }
 
     FrameTicket createTicket(long generation, Runnable onCancel) {
-        return new GenerationTicket(this, generation, onCancel);
+        if (generation != 0L && requestGeneration == generation && pendingCallback != null) {
+            pendingOnCancel = onCancel;
+        }
+        return new GenerationTicket(this, generation);
     }
 
     String sourceOf(FrameTick tick) {
@@ -76,30 +84,31 @@ final class FrameRequestSlot {
         return source;
     }
 
-    private boolean cancelIfCurrent(long generation) {
+    private Runnable cancelIfCurrent(long generation) {
         dispatcher.checkOwner();
         if (generation != 0L && requestGeneration == generation && pendingCallback != null) {
             pendingCallback = null;
-            return true;
+            Runnable action = pendingOnCancel;
+            pendingOnCancel = null;
+            return action;
         }
-        return false;
+        return null;
     }
 
     private static final class GenerationTicket implements FrameTicket {
         private final FrameRequestSlot slot;
         private final long generation;
-        private final Runnable onCancel;
 
-        GenerationTicket(FrameRequestSlot slot, long generation, Runnable onCancel) {
+        GenerationTicket(FrameRequestSlot slot, long generation) {
             this.slot = slot;
             this.generation = generation;
-            this.onCancel = onCancel;
         }
 
         @Override
         public void cancel() {
-            if (slot.cancelIfCurrent(generation)) {
-                onCancel.run();
+            Runnable action = slot.cancelIfCurrent(generation);
+            if (action != null) {
+                action.run();
             }
         }
     }
@@ -114,7 +123,9 @@ final class FrameRequestSlot {
     static Throwable combineFailure(Throwable current, Throwable next) {
         if (current == null) return next;
         if (current == next) return current;
-        if (!isFatal(current) && isFatal(next)) {
+        boolean promote = (!isFatal(current) && isFatal(next))
+                || (!(current instanceof Error) && next instanceof Error);
+        if (promote) {
             next.addSuppressed(current);
             return next;
         }

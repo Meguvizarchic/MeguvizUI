@@ -38,10 +38,10 @@ class MainActivity : Activity() {
 }
 ```
 
-- **幂等**：同一 `Activity` 再次调用返回同一个未关闭实例；主动 `ui.close()` 后再次调用会建立新会话。
+- **幂等与 GC 安全销毁**：同一 `Activity` 再次调用返回同一个未关闭实例；`1.2.3` 由 `session.onClose` 持有 `UiScope` 并在关闭时立刻清空（不形成 `Activity -> Hook -> UiScope` 强引用环），同时销毁钩子双弱引用 `UiScope` 与 `UiSession`，即使未显式保存 `UiScope` 变量也会在 `Activity` 销毁时可靠关闭会话；主动 `ui.close()` 后再次调用会建立新会话。
 - **无 AndroidX 依赖**：裸 `android.app.Activity` 即可使用；非主线程或已销毁的 `Activity` 直接抛异常。
 - **非 `Activity` / `Fragment` 宿主**：显式创建 `UiSession(CreationEnvironment(themedContext))` 并在宿主销毁处调用 `session.close()`（完整示例见 [02 · 显示第一屏](quickstart/02-first-screen.md)）。
-- **已有 `WindowSession` 窗口**：不调用 `openMeguvizUi()`，改用 Android 桥的 `AndroidUiBinding.open(window, root)`；仅复用帧通道给独立 `UiScheduler` 时用 `AndroidUiBinding.openFrameDriver(window, root)`（`[main]`，见 [Android 桥](guides/bridges-android.md)）。
+- **已有 `WindowSession` 窗口**：不调用 `openMeguvizUi()`，改用 Android 桥的 `AndroidUiBinding.open(window, root)`；仅复用帧通道给独立 `UiScheduler` 时用 `AndroidUiBinding.openFrameDriver(window, root)`（`1.2.3`，见 [Android 桥](guides/bridges-android.md)）。
 
 > 若工程尚未从 `1.0.0` 升级到 `1.2.0`，旧版没有 `openMeguvizUi()`、`ViewRef.bind(...)` 与 `String` key 重载，需沿用 `session.bind(view, Properties.plainText())` 与 `ViewKey("title")`。升级对照见 [1.0 → 1.2 迁移指南](migration/1.0-to-1.2.md)。
 
@@ -69,6 +69,9 @@ public final class MainActivity extends Activity {
         // Java 必须使用 String key 重载（ViewKey 为 Kotlin value class，JVM 方法名带混淆后缀）
         ViewRef<TextView> title = ui.getScope().text("title", new FrameLayout.LayoutParams(-1, -2));
         title.bind(Properties.INSTANCE.plainText()).submit("Updated");
+        // 1.2.3 新增的 Properties.alpha() / enabled() / contentDescription()、
+        // AndroidUiBinding.open / openFrameDriver、RegistrySnapshot.install 与
+        // RestorationSnapshot.fromBundle 均带 @JvmStatic，Java 可直接静态调用。
     }
 }
 ```
@@ -80,11 +83,11 @@ public final class MainActivity extends Activity {
 | 需求 | 推荐写法（快路径） | 不推荐写法 |
 | --- | --- | --- |
 | 挂载常见原生控件 | `scope.text("id", params)` / `edit` / `button` / `image` / `linear` / `frame` | 再包一层 `mountText` / `mountButton` 工具函数 |
-| 高频展示属性更新 | 一次 `ref.bind(Properties.plainText()/textColor()/visibility())` + 多次 `binding.submit(v)` | 每帧手写 `scheduler.submitState(slot) { view.text = v }`（每次分配闭包） |
+| 高频展示属性更新 | 一次 `ref.bind(Properties.plainText()/textColor()/visibility()/alpha()/enabled()/contentDescription())` + 多次 `binding.submit(v)` | 每帧手写 `scheduler.submitState(slot) { view.text = v }`（每次分配闭包） |
 | 后台线程刷新 UI | `session.submitStateAsync(slot, token::isCurrent) { ... }` | 循环 `Handler.post` 产生 N 次主线程派发 |
 | 因果保次交互 | `session.click`、`Properties.checked()`、`scheduler.submitBatch(op1, op2)` | 把点击/焦点放入可合并状态通道导致丢失次数 |
-| 复用 `WindowSession` 帧通道 | `AndroidUiBinding.open(window, root)` / `openFrameDriver(window, root)` `[main]` | 在已有窗口会话下另建孤立 `ChoreographerFrameDriver` |
-| 状态保存与表现恢复 | 业务模型自存 + `ViewRestoration` 恢复焦点/选区/滚动 | 指望 UI 快照恢复 `EditText` 文本 |
+| 复用 `WindowSession` 帧通道 | `AndroidUiBinding.open(window, root)` / `openFrameDriver(window, root)`（`1.2.3`） | 在已有窗口会话下另建孤立 `ChoreographerFrameDriver` |
+| 状态保存与表现恢复 | 业务模型自存 + `ViewRestoration`（`register` / `registerAll`）恢复焦点/选区/滚动 | 指望 UI 快照恢复 `EditText` 文本 |
 
 > 完整 9 组反模式对照见 [迁移对照与排障](../.agents/skills/meguviz-ui/references/migration-patterns.md#2-常见误区与推荐写法对照) 与 [性能调优](performance/tuning.md)。
 

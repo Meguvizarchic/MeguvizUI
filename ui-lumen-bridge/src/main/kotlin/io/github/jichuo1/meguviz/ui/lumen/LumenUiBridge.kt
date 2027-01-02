@@ -39,7 +39,19 @@ import io.github.jichuo1.meguviz.ui.ViewRef
 class LumenUiBridge(private val ui: UiSession, lumen: LumenSurfaceSession, private val ownsSession: Boolean = false) : AutoCloseable {
     private var lumen: LumenSurfaceSession? = lumen
     private val registrations = LinkedHashSet<AutoCloseable>()
-    init { ui.onClose { close() } }
+    private val removeRegistration: (AutoCloseable) -> Unit = { registrations.remove(it) }
+
+    init {
+        try {
+            ui.onClose { close() }
+        } catch (failure: Throwable) {
+            this.lumen = null
+            if (ownsSession) {
+                throw LumenBridgeSupport.rollbackCloseable(failure, lumen)
+            }
+            throw failure
+        }
+    }
 
     /**
      * Binds [ref] to a Lumen glass/frosted surface with optional backdrop [source] View.
@@ -48,7 +60,7 @@ class LumenUiBridge(private val ui: UiSession, lumen: LumenSurfaceSession, priva
      * automatically when [ref] is rebound/released or when this bridge closes.
      */
     fun <V : View> bind(ref: ViewRef<V>, options: LumenSurfaceOptions, source: View? = null): SurfaceRegistration =
-        bindSurface(ref) { engine, view -> engine.bind(view, options, source) }
+        bindSurface(ref, options, null) { engine, view -> engine.bind(view, options, source) }
 
     /**
      * Binds [ref] to a Lumen surface with optional backdrop [source] View and [enhancements]
@@ -60,7 +72,7 @@ class LumenUiBridge(private val ui: UiSession, lumen: LumenSurfaceSession, priva
         source: View?,
         enhancements: LumenSurfaceEnhancements,
     ): SurfaceRegistration =
-        bindSurface(ref) { engine, view -> engine.bind(view, options, source, enhancements) }
+        bindSurface(ref, options, enhancements) { engine, view -> engine.bind(view, options, source, enhancements) }
 
     /**
      * Binds [ref] to a Lumen surface fed by a custom [LumenContentSource] (for example a viewport
@@ -73,7 +85,7 @@ class LumenUiBridge(private val ui: UiSession, lumen: LumenSurfaceSession, priva
         options: LumenSurfaceOptions,
         source: LumenContentSource,
     ): SurfaceRegistration =
-        bindSurface(ref) { engine, view -> engine.bindSource(view, options, source) }
+        bindSurface(ref, options, null) { engine, view -> engine.bindSource(view, options, source) }
 
     /**
      * Binds [ref] to a Lumen surface fed by a custom [LumenContentSource] with [enhancements].
@@ -86,7 +98,7 @@ class LumenUiBridge(private val ui: UiSession, lumen: LumenSurfaceSession, priva
         source: LumenContentSource,
         enhancements: LumenSurfaceEnhancements,
     ): SurfaceRegistration =
-        bindSurface(ref) { engine, view -> engine.bindSource(view, options, source, enhancements) }
+        bindSurface(ref, options, enhancements) { engine, view -> engine.bindSource(view, options, source, enhancements) }
 
     /**
      * Binds [ref] to a session-managed [LumenPrismGlass] surface using [palette], [options], and
@@ -100,56 +112,79 @@ class LumenUiBridge(private val ui: UiSession, lumen: LumenSurfaceSession, priva
         palette: LumenPalette,
         options: LumenPrismOptions = LumenPrismOptions(),
         source: View? = null,
-    ): PrismRegistration {
-        ui.assertOwner()
-        val engine = checkNotNull(lumen) {
-            "Lumen bridge closed: the bridge was already closed, so bindPrism() is refused. Create a new bridge for the new session."
-        }
-        val ownership = ui.reserveProperties(ref, LumenBridgeSupport.BACKGROUND_PROPERTIES)
-        val prism = try {
-            LumenPrismGlass(ref.get(), palette, options, engine, source)
-        } catch (failure: Throwable) {
-            throw LumenBridgeSupport.rollbackCloseable(failure, ownership)
-        }
-        val registration = PrismRegistration(ui, prism, ownership) { registrations.remove(it) }
-        registrations += registration
-        try {
-            ui.onRelease(ref) { registration.close() }
-        } catch (failure: Throwable) {
-            throw LumenBridgeSupport.rollbackCloseable(failure, registration)
-        }
-        return registration
-    }
+    ): PrismRegistration = bindManaged(
+        ref = ref,
+        operationName = "bindPrism",
+        createTarget = { engine, view -> LumenPrismGlass(view, palette, options, engine, source) },
+        createRegistration = { prism, ownership ->
+            PrismRegistration(ui, prism, ownership, removeRegistration).also {
+                it.seedInitialState(options, palette)
+            }
+        },
+    )
 
     private fun <V : View> bindSurface(
         ref: ViewRef<V>,
+        initialOptions: LumenSurfaceOptions,
+        initialEnhancements: LumenSurfaceEnhancements?,
         createBinding: (LumenSurfaceSession, V) -> LumenSurfaceBinding,
-    ): SurfaceRegistration {
+    ): SurfaceRegistration = bindManaged(
+        ref = ref,
+        operationName = "bind",
+        createTarget = createBinding,
+        createRegistration = { binding, ownership ->
+            SurfaceRegistration(ui, binding, ownership, removeRegistration).also {
+                it.seedInitialState(initialOptions, initialEnhancements)
+            }
+        },
+    )
+
+    private fun <V : View, T : AutoCloseable, R : AutoCloseable> bindManaged(
+        ref: ViewRef<V>,
+        operationName: String,
+        createTarget: (LumenSurfaceSession, V) -> T,
+        createRegistration: (T, AutoCloseable) -> R,
+    ): R {
         ui.assertOwner()
         val engine = checkNotNull(lumen) {
-            "Lumen bridge closed: the bridge was already closed, so bind() is refused. Create a new bridge for the new session."
+            "Lumen bridge closed: the bridge was already closed, so $operationName() is refused. Create a new bridge for the new session."
         }
         val ownership = ui.reserveProperties(ref, LumenBridgeSupport.BACKGROUND_PROPERTIES)
-        val binding = try {
-            createBinding(engine, ref.get())
+        val target = try {
+            createTarget(engine, ref.get())
         } catch (failure: Throwable) {
             throw LumenBridgeSupport.rollbackCloseable(failure, ownership)
         }
-        val registration = SurfaceRegistration(ui, binding, ownership) { registrations.remove(it) }
+        val registration = try {
+            createRegistration(target, ownership)
+        } catch (failure: Throwable) {
+            var combined = LumenBridgeSupport.rollbackCloseable(failure, target)
+            combined = LumenBridgeSupport.rollbackCloseable(combined, ownership)
+            throw combined
+        }
         registrations += registration
         try {
             ui.onRelease(ref) { registration.close() }
         } catch (failure: Throwable) {
+            registrations.remove(registration)
             throw LumenBridgeSupport.rollbackCloseable(failure, registration)
         }
         return registration
     }
 
     /** Pauses the owned [LumenSurfaceSession]. Refused when [ownsSession] is `false`. */
-    fun pause() { ui.assertOwner(); check(ownsSession); checkNotNull(lumen).pause() }
+    fun pause() {
+        ui.assertOwner()
+        check(ownsSession) { "Cannot pause a borrowed LumenSurfaceSession (ownsSession=false)" }
+        checkNotNull(lumen) { "Lumen bridge closed: cannot pause() after close()" }.pause()
+    }
 
     /** Resumes the owned [LumenSurfaceSession]. Refused when [ownsSession] is `false`. */
-    fun resume() { ui.assertOwner(); check(ownsSession); checkNotNull(lumen).resume() }
+    fun resume() {
+        ui.assertOwner()
+        check(ownsSession) { "Cannot resume a borrowed LumenSurfaceSession (ownsSession=false)" }
+        checkNotNull(lumen) { "Lumen bridge closed: cannot resume() after close()" }.resume()
+    }
 
     /**
      * Closes all active registrations in reverse order and releases their `"background"` leases.
@@ -180,6 +215,13 @@ class SurfaceRegistration internal constructor(
     private var binding: LumenSurfaceBinding? = binding
     private var ownership: AutoCloseable? = ownership
     private var onClosed: ((SurfaceRegistration) -> Unit)? = onClosed
+    private var lastOptions: LumenSurfaceOptions? = null
+    private var lastEnhancements: LumenSurfaceEnhancements? = null
+
+    internal fun seedInitialState(options: LumenSurfaceOptions, enhancements: LumenSurfaceEnhancements?) {
+        lastOptions = options
+        lastEnhancements = enhancements
+    }
 
     /** True after [close] (including automatic release on node rebind/release or bridge close). */
     val isClosed: Boolean
@@ -191,13 +233,19 @@ class SurfaceRegistration internal constructor(
     /** Updates the underlying surface [options]; throws if already closed. */
     fun update(options: LumenSurfaceOptions) {
         ui.assertOwner()
-        checkNotNull(binding) { "Surface registration closed" }.update(options)
+        val current = checkNotNull(binding) { "Surface registration closed" }
+        if (lastOptions == options) return
+        current.update(options)
+        lastOptions = options
     }
 
     /** Updates surface [enhancements] in place; throws if already closed. */
     fun updateEnhancements(enhancements: LumenSurfaceEnhancements) {
         ui.assertOwner()
-        checkNotNull(binding) { "Surface registration closed" }.updateEnhancements(enhancements)
+        val current = checkNotNull(binding) { "Surface registration closed" }
+        if (lastEnhancements == enhancements) return
+        current.updateEnhancements(enhancements)
+        lastEnhancements = enhancements
     }
 
     /** Forwards quality/thermal [pressure] to the underlying Lumen binding; throws if closed. */
@@ -217,9 +265,11 @@ class SurfaceRegistration internal constructor(
         ui.assertOwner()
         val current = binding ?: return
         binding = null
+        lastOptions = null
+        lastEnhancements = null
         val lease = ownership; ownership = null
         val callback = onClosed; onClosed = null
-        val failure = LumenBridgeSupport.closeRegistrationParts(current, lease, callback?.let { Runnable { it.invoke(this) } })
+        val failure = LumenBridgeSupport.closeRegistrationParts(current, lease, callback, this)
         failure?.let { throw it }
     }
 }
@@ -239,49 +289,80 @@ class PrismRegistration internal constructor(
     private var prism: LumenPrismGlass? = prism
     private var ownership: AutoCloseable? = ownership
     private var onClosed: ((PrismRegistration) -> Unit)? = onClosed
+    private var lastOptions: LumenPrismOptions? = null
+    private var lastPalette: LumenPalette? = null
 
-    /** True after [close] or once the underlying [LumenPrismGlass] has closed. */
+    internal fun seedInitialState(options: LumenPrismOptions, palette: LumenPalette) {
+        lastOptions = options
+        lastPalette = palette
+    }
+
+    /**
+     * True after [close] or once the underlying [LumenPrismGlass] has closed.
+     *
+     * If the underlying [LumenPrismGlass] closed independently (for example when a borrowed
+     * [LumenSurfaceSession] closed first), observing [isClosed] releases the held `"background"`
+     * property reservation and bridge entry immediately so callers that guard `if (!isClosed)`
+     * never leave the `"background"` slot leaked.
+     */
     val isClosed: Boolean
         get() {
             ui.assertOwner()
             val current = prism ?: return true
-            return current.isClosed
+            if (!current.isClosed) return false
+            close()
+            return true
         }
+
+    private fun requireActivePrism(): LumenPrismGlass {
+        val current = checkNotNull(prism) { "Prism registration closed" }
+        if (current.isClosed) {
+            close()
+            error("Prism registration closed")
+        }
+        return current
+    }
 
     /** Updates prism [options]; throws if closed. */
     fun update(options: LumenPrismOptions) {
         ui.assertOwner()
-        checkNotNull(prism) { "Prism registration closed" }.update(options)
+        val current = requireActivePrism()
+        if (lastOptions == options) return
+        current.update(options)
+        lastOptions = options
     }
 
     /** Updates the prism [palette]; throws if closed. */
     fun updatePalette(palette: LumenPalette) {
         ui.assertOwner()
-        checkNotNull(prism) { "Prism registration closed" }.updatePalette(palette)
+        val current = requireActivePrism()
+        if (lastPalette == palette) return
+        current.updatePalette(palette)
+        lastPalette = palette
     }
 
     /** Notifies the prism controller that the bound View's position changed; throws if closed. */
     fun notifyPositionChanged() {
         ui.assertOwner()
-        checkNotNull(prism) { "Prism registration closed" }.notifyPositionChanged()
+        requireActivePrism().notifyPositionChanged()
     }
 
     /** Adjusts material [opacity] on the prism surface without rebuilding options; throws if closed. */
     fun setMaterialOpacity(opacity: Float) {
         ui.assertOwner()
-        checkNotNull(prism) { "Prism registration closed" }.setMaterialOpacity(opacity)
+        requireActivePrism().setMaterialOpacity(opacity)
     }
 
     /** Adjusts material [opacity] with explicit [legibility] override; throws if closed. */
     fun setMaterialOpacity(opacity: Float, legibility: LumenMaterialLegibility) {
         ui.assertOwner()
-        checkNotNull(prism) { "Prism registration closed" }.setMaterialOpacity(opacity, legibility)
+        requireActivePrism().setMaterialOpacity(opacity, legibility)
     }
 
     /** Returns current [LumenPrismDiagnostics]; throws if closed. */
     fun diagnostics(): LumenPrismDiagnostics {
         ui.assertOwner()
-        return checkNotNull(prism) { "Prism registration closed" }.diagnostics()
+        return requireActivePrism().diagnostics()
     }
 
     /** Idempotently closes the [LumenPrismGlass] and releases the `"background"` property slot. */
@@ -289,9 +370,11 @@ class PrismRegistration internal constructor(
         ui.assertOwner()
         val current = prism ?: return
         prism = null
+        lastOptions = null
+        lastPalette = null
         val lease = ownership; ownership = null
         val callback = onClosed; onClosed = null
-        val failure = LumenBridgeSupport.closeRegistrationParts(current, lease, callback?.let { Runnable { it.invoke(this) } })
+        val failure = LumenBridgeSupport.closeRegistrationParts(current, lease, callback, this)
         failure?.let { throw it }
     }
 }

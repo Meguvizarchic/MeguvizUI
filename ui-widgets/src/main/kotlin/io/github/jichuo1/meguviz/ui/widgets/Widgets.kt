@@ -32,21 +32,42 @@ import kotlin.math.roundToInt
 val MatchParent: Int = ViewGroup.LayoutParams.MATCH_PARENT
 val WrapContent: Int = ViewGroup.LayoutParams.WRAP_CONTENT
 
-/** Density-independent pixel value; [pixels] rejects `NaN` and `±Infinity` while allowing finite negative offsets. */
+/** Density-independent pixel value; [pixels] rejects `NaN`, `±Infinity`, non-positive/non-finite density, and conversion overflow while allowing finite negative offsets. */
 @JvmInline value class Dp(val value: Float) {
-    /** Converts this finite dp value to rounded pixels using [context]'s display metrics. */
+    /** Converts this finite dp value to rounded pixels using [context]'s display metrics (normalizing `-0.0f` to `0.0f`). */
     fun pixels(context: Context): Int {
         require(value.isFinite()) { "Dp value must be finite: $value" }
-        return TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, value, context.resources.displayMetrics).roundToInt()
+        val normalized = if (value == 0f) 0f else value
+        val metrics = context.resources.displayMetrics
+        val density = metrics.density
+        require(density.isFinite() && density > 0f) { "Display density must be finite and positive: $density" }
+        val raw = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, normalized, metrics)
+        require(raw.isFinite()) { "Dp value $normalized overflowed pixel conversion (density=$density)" }
+        return when {
+            raw >= Int.MAX_VALUE.toFloat() -> Int.MAX_VALUE
+            raw <= Int.MIN_VALUE.toFloat() -> Int.MIN_VALUE
+            else -> raw.roundToInt()
+        }
     }
 }
 
-/** Scale-independent pixel value; [pixels] rejects `NaN` and `±Infinity`. */
+/** Scale-independent pixel value; [pixels] rejects `NaN`, `±Infinity`, non-positive/non-finite density, and conversion overflow. */
 @JvmInline value class Sp(val value: Float) {
-    /** Converts this finite sp value to pixels using [context]'s display metrics. */
+    /** Converts this finite sp value to pixels using [context]'s display metrics (normalizing `-0.0f` to `0.0f`). */
     fun pixels(context: Context): Float {
         require(value.isFinite()) { "Sp value must be finite: $value" }
-        return TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_SP, value, context.resources.displayMetrics)
+        val normalized = if (value == 0f) 0f else value
+        val metrics = context.resources.displayMetrics
+        val density = metrics.density
+        require(density.isFinite() && density > 0f) { "Display density must be finite and positive: $density" }
+        @Suppress("DEPRECATION")
+        val scaledDensity = metrics.scaledDensity
+        require(scaledDensity.isFinite() && scaledDensity > 0f) {
+            "Display scaledDensity must be finite and positive: $scaledDensity"
+        }
+        val raw = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_SP, normalized, metrics)
+        require(raw.isFinite()) { "Sp value $normalized overflowed pixel conversion (scaledDensity=$scaledDensity)" }
+        return if (raw == 0f) 0f else raw
     }
 }
 

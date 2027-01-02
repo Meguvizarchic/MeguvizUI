@@ -202,4 +202,138 @@ class LumenUiBridgeContractTest {
         assertNull(closeAllResult)
         assertEquals(listOf("prism-2", "reg-1", "reg-0", "session"), order)
     }
+
+    private class FakeLongSparseArray<E> : android.util.LongSparseArray<E>() {
+        private val map = LinkedHashMap<Long, E>()
+        override fun put(key: Long, value: E) { map[key] = value }
+        override fun get(key: Long): E? = map[key]
+        override fun remove(key: Long) { map.remove(key) }
+        override fun size(): Int = map.size
+        override fun keyAt(index: Int): Long = map.keys.elementAt(index)
+        override fun valueAt(index: Int): E = map.values.elementAt(index)
+        override fun clear() { map.clear() }
+    }
+
+    private fun allocateUnsafe(clazz: Class<*>): Any {
+        val unsafeClass = Class.forName("sun.misc.Unsafe")
+        val unsafe = unsafeClass.getDeclaredField("theUnsafe").apply { isAccessible = true }.get(null)
+        return unsafeClass.getMethod("allocateInstance", Class::class.java).invoke(unsafe, clazz)!!
+    }
+
+    @Suppress("UNCHECKED_CAST")
+    private fun newJvmSessionAndRef(): Pair<UiSession, ViewRef<View>> {
+        val context = allocateUnsafe(android.content.ContextWrapper::class.java) as android.content.Context
+        val driver = object : io.github.jichuo1.meguviz.ui.scheduler.UiFrameDriver {
+            override val owner = "test.lumen"
+            override fun requestFrame(callback: (io.github.jichuo1.meguviz.ui.scheduler.FrameBudget) -> Unit) =
+                io.github.jichuo1.meguviz.ui.scheduler.FrameTicket {}
+        }
+        val ctor = UiSession::class.java.getDeclaredConstructor(
+            io.github.jichuo1.meguviz.ui.CreationEnvironment::class.java,
+            io.github.jichuo1.meguviz.ui.scheduler.UiFrameDriver::class.java,
+            Thread::class.java,
+            io.github.jichuo1.meguviz.ui.scheduler.OwnerThreadDispatcher::class.java,
+        ).apply { isAccessible = true }
+        val session = ctor.newInstance(
+            io.github.jichuo1.meguviz.ui.CreationEnvironment(context),
+            driver,
+            Thread.currentThread(),
+            io.github.jichuo1.meguviz.ui.scheduler.OwnerThreadDispatcher { true },
+        )
+        val fakeNodes = allocateUnsafe(FakeLongSparseArray::class.java) as FakeLongSparseArray<*>
+        FakeLongSparseArray::class.java.getDeclaredField("map").apply { isAccessible = true }
+            .set(fakeNodes, LinkedHashMap<Long, Any>())
+        UiSession::class.java.getDeclaredField("nodes").apply { isAccessible = true }.set(session, fakeNodes)
+        val fakeView = allocateUnsafe(View::class.java) as View
+        val registerMethod = UiSession::class.java.declaredMethods
+            .first { it.name.startsWith("register") && it.parameterCount == 5 }
+            .apply { isAccessible = true }
+        val ref = registerMethod.invoke(
+            session,
+            fakeView,
+            null,
+            "glass",
+            io.github.jichuo1.meguviz.ui.ComponentType("test.view", View::class.java),
+            io.github.jichuo1.meguviz.ui.NativeOwnership.BORROWED,
+        ) as ViewRef<View>
+        return session to ref
+    }
+
+    @Test
+    fun prismRegistrationReleasesBackgroundPropertyWhenUnderlyingPrismClosesFirst() {
+        val (session, ref) = newJvmSessionAndRef()
+        val prismClosedField = com.lumen.coacervation.engine.host.LumenPrismGlass::class.java
+            .getDeclaredField("closed")
+            .apply { isAccessible = true }
+        try {
+            // Case 1: observing isClosed after underlying LumenPrismGlass closed releases "background" slot immediately.
+            val fakePrism1 = allocateUnsafe(com.lumen.coacervation.engine.host.LumenPrismGlass::class.java)
+                as com.lumen.coacervation.engine.host.LumenPrismGlass
+            prismClosedField.setBoolean(fakePrism1, false)
+            val lease1 = session.reserveProperties(ref, setOf("background"))
+            var onClosedCount1 = 0
+            val reg1 = PrismRegistration(session, fakePrism1, lease1) { onClosedCount1++ }
+            val opts = LumenPrismOptions()
+            val palette = LumenPalette(1, 2, 3, 4, 5, 6, 7, 8, 9)
+            reg1.seedInitialState(opts, palette)
+
+            assertFalse(reg1.isClosed)
+            // Equality short-circuit avoids calling underlying native update()/updatePalette().
+            reg1.update(opts)
+            reg1.updatePalette(palette)
+            org.junit.Assert.assertThrows(IllegalStateException::class.java) {
+                session.reserveProperties(ref, setOf("background"))
+            }
+
+            // Underlying prism closes independently (e.g. borrowed LumenSurfaceSession closed first).
+            prismClosedField.setBoolean(fakePrism1, true)
+            assertTrue(reg1.isClosed)
+            assertEquals("observing isClosed must invoke bridge removal callback", 1, onClosedCount1)
+            // "background" slot is now released and immediately re-reservable!
+            val reacquired = session.reserveProperties(ref, setOf("background"))
+            reacquired.close()
+
+            // Case 2: calling update() after underlying prism closed also releases "background" and throws ISE.
+            val fakePrism2 = allocateUnsafe(com.lumen.coacervation.engine.host.LumenPrismGlass::class.java)
+                as com.lumen.coacervation.engine.host.LumenPrismGlass
+            prismClosedField.setBoolean(fakePrism2, false)
+            val lease2 = session.reserveProperties(ref, setOf("background"))
+            var onClosedCount2 = 0
+            val reg2 = PrismRegistration(session, fakePrism2, lease2) { onClosedCount2++ }
+            prismClosedField.setBoolean(fakePrism2, true)
+            org.junit.Assert.assertThrows(IllegalStateException::class.java) { reg2.update(opts) }
+            assertEquals(1, onClosedCount2)
+            session.reserveProperties(ref, setOf("background")).close()
+
+            // Case 3: SurfaceRegistration equality short-circuit skips native update()/updateEnhancements().
+            val fakeBinding = allocateUnsafe(com.lumen.coacervation.engine.host.LumenSurfaceBinding::class.java)
+                as com.lumen.coacervation.engine.host.LumenSurfaceBinding
+            val surfOpts = LumenSurfaceOptions()
+            val surfReg = SurfaceRegistration(session, fakeBinding, AutoCloseable {}) {}
+            surfReg.seedInitialState(surfOpts, LumenSurfaceEnhancements.DEFAULT)
+            surfReg.update(surfOpts)
+            surfReg.updateEnhancements(LumenSurfaceEnhancements.DEFAULT)
+        } finally {
+            session.close()
+        }
+    }
+
+    @Test
+    fun lumenUiBridgeConstructorFailureClosesOwnedSessionOnlyWhenOwnsSessionIsTrue() {
+        val (session, _) = newJvmSessionAndRef()
+        session.close() // forces ui.onClose { close() } in LumenUiBridge.init to fail
+
+        val fakeLumen = allocateUnsafe(LumenSurfaceSession::class.java) as LumenSurfaceSession
+        // ownsSession = false must NOT attempt to close fakeLumen.
+        val borrowedFailure = org.junit.Assert.assertThrows(IllegalStateException::class.java) {
+            LumenUiBridge(session, fakeLumen, ownsSession = false)
+        }
+        assertEquals(0, borrowedFailure.suppressed.size)
+
+        // ownsSession = true attempts to close fakeLumen (which runs close() and fails on JVM Looper stub -> suppressed).
+        val ownedFailure = org.junit.Assert.assertThrows(IllegalStateException::class.java) {
+            LumenUiBridge(session, fakeLumen, ownsSession = true)
+        }
+        assertEquals("ownsSession=true must invoke lumen.close() on constructor rollback", 1, ownedFailure.suppressed.size)
+    }
 }

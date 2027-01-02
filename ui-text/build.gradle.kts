@@ -7,6 +7,7 @@ android {
     compileSdk = 37
     defaultConfig {
         minSdk = 27
+        consumerProguardFiles("consumer-rules.pro")
         testInstrumentationRunner = "io.github.jichuo1.meguviz.ui.text.TextInstrumentation"
     }
     compileOptions { sourceCompatibility = JavaVersion.VERSION_17; targetCompatibility = JavaVersion.VERSION_17 }

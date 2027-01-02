@@ -31,7 +31,7 @@ private object TextMainHandler {
     @Volatile private var cachedHandler: Handler? = null
 
     fun current(): Handler {
-        val main = Looper.getMainLooper()
+        val main = checkNotNull(Looper.getMainLooper()) { "Main looper is unavailable" }
         val existing = cachedHandler
         if (existing != null && cachedLooper === main) return existing
         return synchronized(this) {
@@ -75,7 +75,7 @@ class PrecomputedTextBinding<V : TextView>(
         val density: Int,
         val version: Long,
     )
-    private val handler = TextMainHandler.current()
+    private var resolvedHandler: Handler? = null
     private val postLock = Any()
     private var version = 0L
     private val slot = Any()
@@ -89,9 +89,10 @@ class PrecomputedTextBinding<V : TextView>(
     private val worker = LatestTextWork<Input, CharSequence>(background, Executor { task ->
         synchronized(postLock) {
             if (!closed) {
-                val message = Message.obtain(handler, task)
+                val targetHandler = requireHandlerLocked()
+                val message = Message.obtain(targetHandler, task)
                 message.obj = postLock
-                if (!handler.sendMessage(message)) {
+                if (!targetHandler.sendMessage(message)) {
                     message.recycle()
                     error("Main looper rejected text result")
                 }
@@ -100,7 +101,7 @@ class PrecomputedTextBinding<V : TextView>(
     }, { input -> Platform28.calculate(input.text, input.params) }, ::finish)
 
     init {
-        require(minimumLength > 0)
+        require(minimumLength > 0) { "PrecomputedTextBinding minimumLength must be positive, got $minimumLength" }
         val owned = session.reserveProperties(ref, setOf("text"))
         reservation = owned
         try { session.onRelease(ref) { closeInternal(discardFromScheduler = false) } } catch (failure: Throwable) {
@@ -110,12 +111,19 @@ class PrecomputedTextBinding<V : TextView>(
         }
     }
 
+    private fun requireHandlerLocked(): Handler {
+        resolvedHandler?.let { return it }
+        val current = TextMainHandler.current()
+        resolvedHandler = current
+        return current
+    }
+
     /** Returns false when a normal setter was queued instead of precomputation. */
     fun submit(value: CharSequence): Boolean {
         val session = checkNotNull(owner) { "Binding closed: this PrecomputedTextBinding was already closed, so the call is refused. Create a new binding." }
         session.assertOwner()
-        check(!closed)
-        val ref = checkNotNull(reference)
+        check(!closed) { "Binding closed: this PrecomputedTextBinding was already closed, so submit() is refused." }
+        val ref = checkNotNull(reference) { "PrecomputedTextBinding ViewRef is unavailable" }
         val view = ref.get()
         val token = ref.token(resources = true)
         val hasFilters = !view.filters.isNullOrEmpty()
@@ -126,7 +134,12 @@ class PrecomputedTextBinding<V : TextView>(
         parameterRetries = 0
         currentToken = token
         if (usePlainFallback) {
-            val copy = if (value is Spanned) SpannedString(value) else value.toString()
+            val copy: CharSequence = when {
+                value is String -> value
+                value.javaClass === SpannedString::class.java -> value
+                value is Spanned -> SpannedString(value)
+                else -> value.toString()
+            }
             val valid: () -> Boolean = { !closed && token.isCurrent() && version == currentVersion }
             val result = if (value is String && view !is android.widget.EditText && !hasFilters) {
                 session.scheduler.submitState(slot, isValid = valid) { ref.get().text = copy }
@@ -142,7 +155,7 @@ class PrecomputedTextBinding<V : TextView>(
     fun invalidate() {
         val session = checkNotNull(owner) { "Binding closed: this PrecomputedTextBinding was already closed, so the call is refused. Create a new binding." }
         session.assertOwner()
-        check(!closed)
+        check(!closed) { "Binding closed: this PrecomputedTextBinding was already closed, so invalidate() is refused." }
         version++
         currentToken = null
         worker.invalidate()
@@ -175,7 +188,17 @@ class PrecomputedTextBinding<V : TextView>(
         }) {
             // Parameters may still change before the frame; the setter keeps the latest text correct.
             val target = ref.get()
-            target.text = if (currentParamsMatch(target, input)) computed else input.text
+            if (currentParamsMatch(target, input)) {
+                try {
+                    target.text = computed
+                } catch (_: IllegalArgumentException) {
+                    // TextView.setText(PrecomputedText) throws IAE if paint/metrics drifted despite
+                    // matching Params; fall back to plain text so UiScheduler does not fault.
+                    target.text = input.text
+                }
+            } else {
+                target.text = input.text
+            }
         }
         if (result is SubmitResult.Rejected) failureHandler?.invoke(IllegalStateException("Text update rejected: ${result.reason}"))
     }
@@ -226,7 +249,7 @@ class PrecomputedTextBinding<V : TextView>(
         if (closed) return
         synchronized(postLock) {
             closed = true
-            handler.removeCallbacksAndMessages(postLock)
+            resolvedHandler?.removeCallbacksAndMessages(postLock)
         }
         version++
         worker.close()
@@ -251,7 +274,7 @@ class PrecomputedTextBinding<V : TextView>(
         fun matches(actual: Any, expected: Any): Boolean {
             val current = actual as PrecomputedText.Params
             val saved = expected as PrecomputedText.Params
-            return current == saved && (Build.VERSION.SDK_INT < 33 || current.lineBreakConfig == saved.lineBreakConfig)
+            return current == saved && (Build.VERSION.SDK_INT < 33 || Platform33.lineBreakMatches(current, saved))
         }
         fun calculate(text: String, params: Any): CharSequence = PrecomputedText.create(text, params as PrecomputedText.Params)
     }
@@ -260,5 +283,12 @@ class PrecomputedTextBinding<V : TextView>(
     @TargetApi(31)
     private object Platform31 {
         fun fontWeightAdjustment(config: Configuration): Int = config.fontWeightAdjustment
+    }
+
+    @SuppressLint("UseRequiresApi")
+    @TargetApi(33)
+    private object Platform33 {
+        fun lineBreakMatches(current: PrecomputedText.Params, saved: PrecomputedText.Params): Boolean =
+            current.lineBreakConfig == saved.lineBreakConfig
     }
 }

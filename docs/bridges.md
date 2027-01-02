@@ -31,8 +31,8 @@ python scripts/import-upstream-candidates.py --repository <android-maven-reposit
 ## 三个桥的真实边界
 
 - **Lumen 桥**：使用真实 Maven Central `lumen-engine:1.6.6` 的 `LumenSurfaceSession`、`LumenSurfaceBinding` 与 `LumenPrismGlass`，为宿主保留 `"background"` 属性槽；当前 `main` 新增 `LumenSurfaceEnhancements`、`LumenContentSource`（`@JvmName("bindSource")`）、托管棱镜 `bindPrism` / `PrismRegistration` 及 `SurfaceRegistration.{isClosed, updateEnhancements, setQualityPressure, notifyPositionChanged}`；材质、采样与动画由 Lumen 管理，是否随桥关闭由 `ownsSession` 决定（默认 `false`）。
-- **Ref 桥**：使用真实 `CodeScope`、`QuerySpec`、`ConstructorPlan` 与 `MethodPlan`；UI 侧持有独立 receiver lease，同时检查代码域 epoch 与 `ViewRef` 生命周期，不伪造上游接口，也不维护全局 receiver 缓存。
-- **Android 桥**：使用真实 `WindowSession`、`FrameScheduler.FrameChannel` 与 `ResourceState` 资源状态；在同一上游帧回调中执行有界 UI drain。在 `1.2.3` 中 `AndroidUiBinding.open(window, root)` 经 3 参 `UiSession` 直接复用 `window.dispatcher()` 避免重复创建主 `Handler`，另提供轻量 `AndroidUiBinding.openFrameDriver(...)` 与公开 `AndroidWindowFrameDriver` 供独立 `UiScheduler` 共享窗口帧通道。必须先关闭 `AndroidUiBinding`（或 `AndroidWindowFrameDriver`），再关闭共享窗口或 `FrameScheduler`。
+- **Ref 桥**：使用真实 `CodeScope`、`QuerySpec`、`ConstructorPlan` 与 `MethodPlan`；UI 侧持有独立 receiver lease，同时检查代码域 epoch 与 `ViewRef` 生命周期，不伪造上游接口，也不维护全局 receiver 缓存。在 AGP 9 R8 Full-Mode 下通过 `viewFactory` 反射构造自定义 View 时，宿主须自行保留目标类的 `<init>(Context)` 及反射调用方法（见 [Ref 桥指南](guides/bridges-ref.md)）。
+- **Android 桥**：使用真实 `WindowSession`、`FrameScheduler.FrameChannel` 与 `ResourceState` 资源状态；在同一上游帧回调中执行有界 UI drain。在 `1.2.3` 中 `AndroidUiBinding.open(window, root)`（`@JvmStatic`）经 3 参 `UiSession` 直接复用 `window.dispatcher()` 避免重复创建主 `Handler`，另提供轻量 `@JvmStatic AndroidUiBinding.openFrameDriver(...)` 与公开 `AndroidWindowFrameDriver` 供独立 `UiScheduler` 共享窗口帧通道。必须先关闭 `AndroidUiBinding`（或 `AndroidWindowFrameDriver`），再关闭共享窗口或 `FrameScheduler`。
 
 ## 联合快路径与后台任务
 

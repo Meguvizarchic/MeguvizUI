@@ -71,7 +71,10 @@ fun interface ViewFactory<V : View> { fun create(environment: CreationEnvironmen
 
 /** Stable component identity (`id`, `viewClass`, positive `schema`) shared by mounts, plans, and registries. */
 class ComponentType<V : View>(val id: String, val viewClass: Class<V>, val schema: Int = 1) {
-    init { require(id.isNotBlank()); require(schema > 0) }
+    init {
+        require(id.isNotBlank()) { "ComponentType id must not be blank" }
+        require(schema > 0) { "ComponentType schema must be > 0, got $schema for id='$id'" }
+    }
 }
 
 /**
@@ -81,7 +84,11 @@ class ComponentType<V : View>(val id: String, val viewClass: Class<V>, val schem
  * which wrap into [ViewKey] with identical validation and zero extra object allocation.
  */
 @JvmInline
-value class ViewKey(val value: String) { init { require(value.isNotBlank()) } }
+value class ViewKey(val value: String) {
+    init {
+        require(value.isNotBlank()) { "ViewKey value must not be blank" }
+    }
+}
 
 /** LP is invariant: a LinearLayout policy cannot accept FrameLayout parameters. */
 interface ParentPolicy<P : ViewGroup, LP : ViewGroup.LayoutParams> {

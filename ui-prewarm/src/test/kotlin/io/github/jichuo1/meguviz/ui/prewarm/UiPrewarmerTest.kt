@@ -372,4 +372,98 @@ class UiPrewarmerTest {
         assertEquals(1, thrown.suppressed.size)
         assertSame(nonFatal, thrown.suppressed[0])
     }
+
+    @Test fun selfHealsOnSharedSchedulerEvenWhenExternalClientsKeepCommandQueueNonEmpty() {
+        val queue = UiPrewarmer(scheduler, {}, maxUnitNanos = Long.MAX_VALUE)
+        assertEquals(PrewarmSubmission.Accepted, queue.submit(work()))
+
+        // Pause clears all pending commands (including prewarmer's scheduled command), then resume.
+        scheduler.pause(clearPending = true)
+        scheduler.resume()
+
+        // Another client immediately enqueues a command, so scheduler.pendingCommandCount == 1 (non-empty!).
+        val externalLog = mutableListOf<String>()
+        scheduler.submitCommand { externalLog += "external" }
+        assertEquals(1, scheduler.pendingCommandCount)
+
+        // Generation-sentinel probe must detect that prewarmer's own command is gone and reschedule it.
+        assertTrue(queue.checkScheduler())
+        assertEquals(2, scheduler.pendingCommandCount)
+        driver.tick()
+        assertEquals(listOf("external"), externalLog)
+        assertEquals(listOf("ready"), events)
+        assertEquals(0, queue.pendingCount)
+    }
+
+    @Test fun sixtyFourBitElapsedOverflowTriggersOverBudgetInsteadOfWrappingNegative() {
+        var now = Long.MIN_VALUE + 10L
+        val queue = UiPrewarmer(scheduler, {}, maxUnitNanos = 1_000_000L, nanoTime = { now })
+        queue.submit(work(step = {
+            now = Long.MAX_VALUE - 10L // finished - started overflows signed Long to negative without saturation
+            true
+        }))
+        driver.tick()
+        assertEquals(listOf("discard:OVER_BUDGET"), events)
+        assertEquals(0, queue.pendingCount)
+    }
+
+    @Test fun yieldingModeContinuesOverBudgetUnitsUntilCompleteOrUnitLimit() {
+        var now = 0L
+        val queue = UiPrewarmer.yielding(scheduler, {}, maxUnitsPerWork = 3, maxUnitNanos = 5L, nanoTime = { now })
+        var steps = 0
+        queue.submit(work(step = {
+            now += 20L // exceeds maxUnitNanos every step
+            ++steps == 2
+        }))
+        driver.tick()
+        assertTrue("incomplete over-budget unit must yield instead of discarding", events.isEmpty())
+        assertEquals(1, queue.pendingCount)
+        driver.tick()
+        assertEquals(listOf("ready"), events)
+        assertEquals(0, queue.pendingCount)
+
+        // Still enforces maxUnitsPerWork in yielding mode.
+        events.clear()
+        queue.submit(work(step = { now += 20L; false }))
+        repeat(3) { driver.tick() }
+        assertEquals(listOf("discard:UNIT_LIMIT"), events)
+    }
+
+    @Test fun attachSubscribesToSessionDetachResourcesAndCloseAndUnsubscribesOnClose() {
+        val unsafeClass = Class.forName("sun.misc.Unsafe")
+        val unsafe = unsafeClass.getDeclaredField("theUnsafe").apply { isAccessible = true }.get(null)
+        val allocate = unsafeClass.getMethod("allocateInstance", Class::class.java)
+        val context = allocate.invoke(unsafe, android.content.ContextWrapper::class.java) as android.content.Context
+        val localDriver = VirtualFrameDriver()
+        val sessionCtor = io.github.jichuo1.meguviz.ui.UiSession::class.java.getDeclaredConstructor(
+            io.github.jichuo1.meguviz.ui.CreationEnvironment::class.java,
+            io.github.jichuo1.meguviz.ui.scheduler.UiFrameDriver::class.java,
+            Thread::class.java,
+            io.github.jichuo1.meguviz.ui.scheduler.OwnerThreadDispatcher::class.java,
+        ).apply { isAccessible = true }
+        val session = sessionCtor.newInstance(
+            io.github.jichuo1.meguviz.ui.CreationEnvironment(context),
+            localDriver,
+            Thread.currentThread(),
+            io.github.jichuo1.meguviz.ui.scheduler.OwnerThreadDispatcher { true },
+        )
+        try {
+            val prewarmer = UiPrewarmer.attach(session, maxUnitNanos = Long.MAX_VALUE)
+            assertEquals(PrewarmSubmission.Accepted, prewarmer.submit(work()))
+            session.invalidateResources()
+            assertEquals(listOf("discard:RESOURCE_CHANGED"), events)
+
+            assertEquals(PrewarmSubmission.Accepted, prewarmer.submit(work()))
+            session.detach()
+            assertEquals(listOf("discard:RESOURCE_CHANGED", "discard:DETACHED"), events)
+
+            session.reattach()
+            assertEquals(PrewarmSubmission.Accepted, prewarmer.submit(work()))
+            prewarmer.close()
+            assertEquals(listOf("discard:RESOURCE_CHANGED", "discard:DETACHED", "discard:CLOSED"), events)
+            assertEquals(PrewarmSubmission.Closed, prewarmer.submit(work()))
+        } finally {
+            session.scheduler.close()
+        }
+    }
 }

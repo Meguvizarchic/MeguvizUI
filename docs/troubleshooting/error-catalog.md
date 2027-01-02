@@ -714,15 +714,9 @@
 | `Background executor must run off the owner thread` | `LatestWork.kt`、`LatestTextWork.kt` | `background` Executor 在 owner 线程执行 |
 | `Owner executor ran on the wrong thread` | `LatestWork.kt`、`LatestTextWork.kt` | `owner` Executor 不在 owner 线程执行 |
 
-无消息的 `check`（抛无消息 `IllegalStateException`）：
+`1.2.3` 起原有多处无消息 `check` / `require` 已补齐带上下文的诊断消息（包括 `UiSession` 的 `detach` / `reattach` / `release` / `transfer`、`ViewRestoration` / `UiListAdapter` / `PrecomputedTextBinding` 的 `closed` 校验、`AndroidWindowFrameDriver` 内部关闭槽、`UiPrewarmer` 队列与容量校验、`Identity` / `Properties` / `UiScheduler` 参数校验、`Properties.alpha()` 有限区间 `[0.0, 1.0]` 与 `Properties.visibility()` 合法枚举校验，以及 `StateValue.Decimal` 有限值校验）；消费历史 Central `1.2.0` 制品时上述条目仍可能抛出无消息的 `IllegalStateException` / `IllegalArgumentException`。
 
-- `UiSession.kt`：`check(ref.session === this)` — 用其他会话的 `ViewRef` 解析或 release；`check(state != SessionState.DISPOSED)` — dispose 后 detach；`check(state == SessionState.DETACHED)` — 非 DETACHED 时 reattach；`check(!views.containsKey(view))` — `transfer` 传入已被本会话管理的 View。
 - `LumenUiBridge.kt`：`check(ownsSession)` — 在 `ownsSession = false` 的共享 Lumen 会话桥上调用 `pause()` / `resume()`。
-- `ViewRestoration.kt` / `UiListAdapter.kt` / `PrecomputedTextBinding.kt`：`check(!closed)` — 在已关闭的实例上继续调用公开操作。
-- `AndroidWindowFrameDriver.kt`：`check(!closed && internalCloseAction == null)` — 内部关闭监听槽重复注册。
-- `UiPrewarmer.kt`：`check(queue.removeFirst() === entry)` — 内部队列一致性。
-
-此外，构造参数校验大量使用无消息 `require`（空字符串、非正数等），例如 `ComponentType` 的 `require(id.isNotBlank())`/`require(schema > 0)`（`Identity.kt`）、`ViewKey` 的 `require(value.isNotBlank())`（`Identity.kt`）、`PropertySpec` 的 `require(id.isNotBlank())`（`Properties.kt`）、`UiScheduler` 的容量/预算校验（`UiScheduler.kt`）、`UiPrewarmer` 的容量校验（`UiPrewarmer.kt`）、`PrecomputedTextBinding` 的 `require(minimumLength > 0)`（`PrecomputedTextBinding.kt`）。遇到无消息的 `IllegalArgumentException` 时，优先检查这些构造参数。
 
 ---
 

@@ -11,6 +11,8 @@ package io.github.jichuo1.meguviz.ui.lumen;
 import java.util.Collections;
 import java.util.List;
 import java.util.Set;
+import kotlin.Unit;
+import kotlin.jvm.functions.Function1;
 
 /**
  * Package-private failure-combining and managed cleanup helpers for {@link LumenUiBridge}.
@@ -70,6 +72,36 @@ final class LumenBridgeSupport {
         if (onClosed != null) {
             try {
                 onClosed.run();
+            } catch (Throwable error) {
+                failure = combineFailure(failure, error);
+            }
+        }
+        return failure;
+    }
+
+    static <T> Throwable closeRegistrationParts(
+            AutoCloseable target,
+            AutoCloseable lease,
+            Function1<? super T, Unit> onClosed,
+            T registration) {
+        Throwable failure = null;
+        if (target != null) {
+            try {
+                target.close();
+            } catch (Throwable error) {
+                failure = combineFailure(failure, error);
+            }
+        }
+        if (lease != null) {
+            try {
+                lease.close();
+            } catch (Throwable error) {
+                failure = combineFailure(failure, error);
+            }
+        }
+        if (onClosed != null) {
+            try {
+                onClosed.invoke(registration);
             } catch (Throwable error) {
                 failure = combineFailure(failure, error);
             }

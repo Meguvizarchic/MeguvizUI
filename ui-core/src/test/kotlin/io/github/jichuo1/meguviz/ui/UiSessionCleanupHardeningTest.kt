@@ -120,7 +120,8 @@ class UiSessionCleanupHardeningTest {
 
             // Reattach while still FAULTED must remain refused.
             val refused = org.junit.Assert.assertThrows(IllegalStateException::class.java) { session.reattach() }
-            assertEquals("Only a paused scheduler can resume", refused.message)
+            assertTrue("reattach refusal must mention paused/recovered and FAULTED: ${refused.message}",
+                refused.message?.contains("paused") == true && refused.message?.contains("FAULTED") == true)
             assertEquals(SessionState.DETACHED, session.state)
 
             // Explicitly recover the scheduler, then reattach must succeed and advance attachDomain.

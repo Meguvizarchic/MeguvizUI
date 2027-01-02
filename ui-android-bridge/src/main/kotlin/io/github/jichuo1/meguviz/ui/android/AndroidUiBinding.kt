@@ -65,11 +65,11 @@ class AndroidUiBinding private constructor(
 
     private fun install() {
         dispatcher.checkOwner()
-        val ownedScope = checkNotNull(scope)
-        val target = checkNotNull(root)
+        val ownedScope = checkNotNull(scope) { "AndroidUiBinding ViewScope is unavailable" }
+        val target = checkNotNull(root) { "AndroidUiBinding root View is unavailable" }
         registration = ownedScope.own(Registration(dispatcher) { close() })
         target.addOnAttachStateChangeListener(attachment)
-        checkNotNull(driver).onClose { close() }
+        checkNotNull(driver) { "AndroidUiBinding frame driver is unavailable" }.onClose { close() }
         ui.onClose { close() }
     }
 
@@ -113,6 +113,7 @@ class AndroidUiBinding private constructor(
          * owned by another [ViewScope] in this window. Close the returned binding before closing
          * [window].
          */
+        @JvmStatic
         fun open(window: WindowSession, root: View): AndroidUiBinding {
             window.requirePermission(WindowSession.Permission.APPLY_LOCAL)
             val scope = window.scope(root)
@@ -151,6 +152,7 @@ class AndroidUiBinding private constructor(
          * state automatically and unregisters the attach listener on [AndroidWindowFrameDriver.close],
          * leaving [AndroidWindowFrameDriver.onClose] free for the caller's scheduler cleanup.
          */
+        @JvmStatic
         fun openFrameDriver(window: WindowSession, root: View): AndroidWindowFrameDriver {
             window.dispatcher().checkOwner()
             val driver = AndroidWindowFrameDriver(window, root, root.isAttachedToWindow)
@@ -181,6 +183,7 @@ class AndroidUiBinding private constructor(
          * [identity] without attaching to a [View]. Callers drive [AndroidWindowFrameDriver.setAttached]
          * explicitly if attachment gating is needed.
          */
+        @JvmStatic
         fun openFrameDriver(
             window: WindowSession,
             identity: Any,

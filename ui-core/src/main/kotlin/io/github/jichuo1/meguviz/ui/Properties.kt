@@ -52,7 +52,7 @@ class PropertySpec<V : View, T>(
     val write: (V, T) -> Unit,
 ) {
     init {
-        require(id.isNotBlank())
+        require(id.isNotBlank()) { "PropertySpec id must not be blank" }
         require(ownership != PropertyOwnership.SHARED_READ || read != null) { "Shared comparison requires a live getter" }
     }
 }
@@ -96,7 +96,7 @@ class PropertyBinding<V : View, T> internal constructor(
     fun submit(value: T): SubmitResult {
         ref.session.assertOwner()
         check(!closed) { "Binding closed: this property binding was already released (its view ref or session was released or closed), so submit() is refused. Bind the property again on a live view ref." }
-        val spec = checkNotNull(property)
+        val spec = checkNotNull(property) { "Binding closed: property spec unavailable for slot=$slot" }
         val snapshot = spec.snapshot(value)
         val valid = validityOf(ref.token(resources = spec.resourceSensitive))
         if (spec.coalescible) {
@@ -110,7 +110,7 @@ class PropertyBinding<V : View, T> internal constructor(
     fun operation(value: T): ScheduledOperation {
         ref.session.assertOwner()
         check(!closed) { "Binding closed: this property binding was already released (its view ref or session was released or closed), so operation() is refused. Bind the property again on a live view ref." }
-        val spec = checkNotNull(property)
+        val spec = checkNotNull(property) { "Binding closed: property spec unavailable for slot=$slot" }
         val snapshot = spec.snapshot(value)
         return ScheduledOperation(isValid = validityOf(ref.token(resources = spec.resourceSensitive)), action = { apply(snapshot) })
     }
@@ -130,7 +130,7 @@ class PropertyBinding<V : View, T> internal constructor(
 
     @Suppress("UNCHECKED_CAST")
     private fun apply(value: T) {
-        val spec = checkNotNull(property)
+        val spec = checkNotNull(property) { "Binding closed: property spec unavailable during apply for slot=$slot" }
         val view = ref.get()
         val equals = if (spec.comparisonAllowed(view)) spec.equivalent else null
         if (closed) return
@@ -138,7 +138,10 @@ class PropertyBinding<V : View, T> internal constructor(
         // part of the published API baseline.
         val skip = when (spec.ownership) {
             PropertyOwnership.EXCLUSIVE -> equals != null && applied !== PropertySentinels.UNSET && equals(applied as T, value)
-            PropertyOwnership.SHARED_READ -> equals != null && equals(spec.read!!.invoke(view), value)
+            PropertyOwnership.SHARED_READ -> equals != null && equals(
+                checkNotNull(spec.read) { "PropertySpec '${spec.id}' with SHARED_READ requires a live getter" }.invoke(view),
+                value,
+            )
             PropertyOwnership.ALWAYS_WRITE -> false
         }
         if (closed) return

@@ -180,13 +180,16 @@ class RefViewFactory<V : View> internal constructor(
     private var arguments: ((CreationEnvironment) -> Array<out Any?>)? = arguments
 
     override fun create(environment: CreationEnvironment): V {
-        val owner = checkNotNull(owner) { "Dynamic factory is closed: its Ref binding session was closed. Create the factory from a live session." }
-        owner.activeScope()
-        val values = checkNotNull(arguments).invoke(environment)
-        owner.activeScope()
-        val instance = checkNotNull(plan).newInstance(values)
-        owner.activeScope()
-        return checkNotNull(checkNotNull(type).cast(instance))
+        val currentOwner = checkNotNull(owner) { "Dynamic factory is closed: its Ref binding session was closed. Create the factory from a live session." }
+        currentOwner.activeScope()
+        val argsProvider = checkNotNull(arguments) { "Dynamic factory arguments provider is unavailable" }
+        val values = argsProvider.invoke(environment)
+        currentOwner.activeScope()
+        val ctorPlan = checkNotNull(plan) { "Dynamic factory constructor plan is unavailable" }
+        val instance = ctorPlan.newInstance(values)
+        currentOwner.activeScope()
+        val expectedType = checkNotNull(type) { "Dynamic factory target class is unavailable" }
+        return checkNotNull(expectedType.cast(instance)) { "Dynamic factory constructed null instance for ${expectedType.name}" }
     }
 
     override fun close() {
@@ -225,22 +228,27 @@ internal class ReceiverLease<T : Any>(
     }
     fun assertOwner() { owner?.assertOwner() }
 
-    fun value(): T {
-        val current = checkNotNull(owner) { "Receiver lease is closed: the lease (or its Ref binding session) was released before value() was called. Take a new lease." }
-        current.activeScope()
+    private fun validateAndScope(): CodeScope {
+        val current = checkNotNull(owner) { "Receiver lease is closed: the lease (or its Ref binding session) was released before use. Take a new lease." }
+        var scope = current.activeScope()
         val validator = valid
         if (validator !== RefBridgeSupport.ALWAYS_VALID) {
             check(validator?.invoke() == true) { "View binding token is stale: the view was rebound or released after this lease was taken. Take a new lease from the current binding." }
-            current.activeScope()
+            scope = current.activeScope()
         }
+        checkNotNull(receiver) { "Receiver lease is closed: the lease (or its Ref binding session) was released before use. Take a new lease." }
+        return scope
+    }
+
+    fun value(): T {
+        validateAndScope()
         return checkNotNull(receiver) { "Receiver lease is closed: the lease (or its Ref binding session) was released before value() was called. Take a new lease." }
     }
 
     fun method(query: QuerySpec): RefMethodHandle {
-        value()
-        val scope = checkNotNull(owner).activeScope()
+        val scope = validateAndScope()
         val plan = scope.bindMethod(scope.resolve(query).requireSingle())
-        value()
+        validateAndScope()
         return RefMethodHandle(this, plan).also(methods::add)
     }
 
@@ -272,7 +280,7 @@ class RefMethodHandle internal constructor(receiver: ReceiverLease<*>, plan: Met
 
     private fun invokeArray(arguments: Array<out Any?>): Any? {
         val value = checkNotNull(receiver) { "Method handle is closed: its receiver lease was released. Obtain a new method handle from a live session." }.value()
-        return checkNotNull(plan).invoke(value, arguments)
+        return checkNotNull(plan) { "Method handle plan is unavailable" }.invoke(value, arguments)
     }
 
     /** Submit through the owning UiSession scheduler; this remains an ordered, unmerged command. */

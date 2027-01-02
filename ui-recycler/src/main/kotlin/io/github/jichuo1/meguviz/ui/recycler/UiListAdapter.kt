@@ -12,10 +12,17 @@ import android.os.Handler
 import android.os.Looper
 import android.os.Message
 import androidx.recyclerview.widget.DiffUtil
+import androidx.recyclerview.widget.ListUpdateCallback
 import androidx.recyclerview.widget.RecyclerView
 import java.util.Collections
 import java.util.IdentityHashMap
 import java.util.concurrent.Executor
+
+private const val DIFF_NONE = 0
+private const val DIFF_INSERT_RANGE = 1
+private const val DIFF_REMOVE_RANGE = 2
+private const val DIFF_UTIL = 3
+private val EMPTY_IDS = LongArray(0)
 
 /** Marks the constructor that copies only the submitted list, never its elements. */
 private object ImmutableModels : (Any) -> Any { override fun invoke(p1: Any): Any = p1 }
@@ -24,8 +31,13 @@ private object AdapterMainHandler {
     @Volatile private var cachedLooper: Looper? = null
     @Volatile private var cachedHandler: Handler? = null
 
+    fun resolveOwnerThread(): Thread {
+        val main = try { Looper.getMainLooper() } catch (_: RuntimeException) { null }
+        return main?.thread ?: Thread.currentThread()
+    }
+
     fun current(): Handler {
-        val main = Looper.getMainLooper()
+        val main = checkNotNull(Looper.getMainLooper()) { "Main looper is unavailable" }
         val existing = cachedHandler
         if (existing != null && cachedLooper === main) return existing
         return synchronized(this) {
@@ -38,6 +50,46 @@ private object AdapterMainHandler {
                 created
             }
         }
+    }
+}
+
+private object AdapterSupport {
+    @Suppress("DEPRECATION")
+    fun isFatal(error: Throwable): Boolean =
+        error is VirtualMachineError || error is ThreadDeath || error is LinkageError
+
+    fun combineFailure(current: Throwable?, next: Throwable): Throwable {
+        if (current == null) return next
+        if (current === next) return current
+        val promote = (isFatal(next) && !isFatal(current)) || (next is Error && current !is Error)
+        return if (promote) {
+            next.addSuppressed(current)
+            next
+        } else {
+            current.addSuppressed(next)
+            current
+        }
+    }
+}
+
+private class OffsetListUpdateCallback(
+    private val adapter: RecyclerView.Adapter<*>,
+    private val offset: Int,
+) : ListUpdateCallback {
+    override fun onInserted(position: Int, count: Int) {
+        adapter.notifyItemRangeInserted(position + offset, count)
+    }
+
+    override fun onRemoved(position: Int, count: Int) {
+        adapter.notifyItemRangeRemoved(position + offset, count)
+    }
+
+    override fun onMoved(fromPosition: Int, toPosition: Int) {
+        adapter.notifyItemMoved(fromPosition + offset, toPosition + offset)
+    }
+
+    override fun onChanged(position: Int, count: Int, payload: Any?) {
+        adapter.notifyItemRangeChanged(position + offset, count, payload)
     }
 }
 
@@ -141,50 +193,127 @@ abstract class UiListAdapter<T : Any, H : RecyclerView.ViewHolder>(
     ) : this(background, ImmutableModels as (T) -> T, stableId, itemCallback, onDiffFailure)
 
     private class Change<T>(val old: List<T>, val oldIds: LongArray, val next: List<T>)
-    private class Diff(val ids: LongArray, val result: DiffUtil.DiffResult)
+    private class Diff(
+        val ids: LongArray,
+        val kind: Int,
+        val offset: Int,
+        val count: Int,
+        val result: DiffUtil.DiffResult?,
+    )
     private val copyOnly = snapshotItem === ImmutableModels
-    private val handler = AdapterMainHandler.current()
-    private val ownerThread: Thread = handler.looper.thread
+    private var resolvedHandler: Handler? = null
+    private val ownerThread: Thread = AdapterMainHandler.resolveOwnerThread()
     private val postLock = Any()
     private val bindings = IdentityHashMap<H, BindingEpoch>()
     private val attached = Collections.newSetFromMap(IdentityHashMap<RecyclerView, Boolean>())
     private var items: List<T> = emptyList()
-    private var itemIds = LongArray(0)
+    private var itemIds = EMPTY_IDS
     private var failureHandler: ((Throwable) -> Unit)? = onDiffFailure
     @Volatile private var closed = false
     private val worker = LatestWork<Change<T>, Diff>(background, Executor { command ->
         synchronized(postLock) {
             if (!closed) {
-                val message = Message.obtain(handler, command)
+                val targetHandler = requireHandlerLocked()
+                val message = Message.obtain(targetHandler, command)
                 message.obj = postLock
-                if (!handler.sendMessage(message)) {
+                if (!targetHandler.sendMessage(message)) {
                     message.recycle()
                     error("Main looper rejected list result")
                 }
             }
         }
     }, { change ->
-        val ids = LongArray(change.next.size) { stableId(change.next[it]) }
+        val ids = if (change.next.isEmpty()) EMPTY_IDS else LongArray(change.next.size) { stableId(change.next[it]) }
         require(StableIdValidator.validate(ids)) { "Stable IDs must be unique and not NO_ID" }
-        Diff(ids, DiffUtil.calculateDiff(object : DiffUtil.Callback() {
-            override fun getOldListSize() = change.old.size
-            override fun getNewListSize() = change.next.size
-            override fun areItemsTheSame(oldItemPosition: Int, newItemPosition: Int): Boolean {
-                val same = itemCallback.areItemsTheSame(change.old[oldItemPosition], change.next[newItemPosition])
-                check(same == (change.oldIds[oldItemPosition] == ids[newItemPosition])) { "Diff identity must agree with stable IDs" }
-                return same
+        val old = change.old
+        val next = change.next
+        if (old.isEmpty()) {
+            if (next.isEmpty()) Diff(ids, DIFF_NONE, 0, 0, null)
+            else Diff(ids, DIFF_INSERT_RANGE, 0, next.size, null)
+        } else if (next.isEmpty()) {
+            Diff(ids, DIFF_REMOVE_RANGE, 0, old.size, null)
+        } else {
+            val packed = trimUnchangedBounds(old, change.oldIds, next, ids)
+            val prefix = (packed ushr 32).toInt()
+            val suffix = packed.toInt()
+            val midOldSize = old.size - prefix - suffix
+            val midNewSize = next.size - prefix - suffix
+            when {
+                midOldSize == 0 && midNewSize == 0 -> Diff(ids, DIFF_NONE, 0, 0, null)
+                midOldSize == 0 -> Diff(ids, DIFF_INSERT_RANGE, prefix, midNewSize, null)
+                midNewSize == 0 -> Diff(ids, DIFF_REMOVE_RANGE, prefix, midOldSize, null)
+                else -> Diff(ids, DIFF_UTIL, prefix, 0, DiffUtil.calculateDiff(object : DiffUtil.Callback() {
+                    override fun getOldListSize() = midOldSize
+                    override fun getNewListSize() = midNewSize
+                    override fun areItemsTheSame(oldItemPosition: Int, newItemPosition: Int): Boolean {
+                        val oldIndex = prefix + oldItemPosition
+                        val newIndex = prefix + newItemPosition
+                        val same = itemCallback.areItemsTheSame(old[oldIndex], next[newIndex])
+                        check(same == (change.oldIds[oldIndex] == ids[newIndex])) { "Diff identity must agree with stable IDs" }
+                        return same
+                    }
+                    override fun areContentsTheSame(oldItemPosition: Int, newItemPosition: Int): Boolean =
+                        itemCallback.areContentsTheSame(old[prefix + oldItemPosition], next[prefix + newItemPosition])
+                    override fun getChangePayload(oldItemPosition: Int, newItemPosition: Int): Any? =
+                        itemCallback.getChangePayload(old[prefix + oldItemPosition], next[prefix + newItemPosition])
+                }))
             }
-            override fun areContentsTheSame(oldItemPosition: Int, newItemPosition: Int): Boolean =
-                itemCallback.areContentsTheSame(change.old[oldItemPosition], change.next[newItemPosition])
-            override fun getChangePayload(oldItemPosition: Int, newItemPosition: Int): Any? =
-                itemCallback.getChangePayload(change.old[oldItemPosition], change.next[newItemPosition])
-        }))
+        }
     }, { change, diff ->
         assertOwner()
-        if (!closed) { items = change.next; itemIds = diff.ids; diff.result.dispatchUpdatesTo(this) }
+        if (!closed) {
+            items = change.next
+            itemIds = diff.ids
+            when (diff.kind) {
+                DIFF_NONE -> Unit
+                DIFF_INSERT_RANGE -> notifyItemRangeInserted(diff.offset, diff.count)
+                DIFF_REMOVE_RANGE -> notifyItemRangeRemoved(diff.offset, diff.count)
+                else -> {
+                    val result = checkNotNull(diff.result) { "Missing DiffResult for DIFF_UTIL dispatch" }
+                    if (diff.offset == 0) result.dispatchUpdatesTo(this)
+                    else result.dispatchUpdatesTo(OffsetListUpdateCallback(this, diff.offset))
+                }
+            }
+        }
     }, { error -> assertOwner(); if (!closed) failureHandler?.invoke(error) })
 
     init { assertOwner(); setHasStableIds(true) }
+
+    private fun requireHandlerLocked(): Handler {
+        resolvedHandler?.let { return it }
+        val current = AdapterMainHandler.current()
+        resolvedHandler = current
+        return current
+    }
+
+    private fun trimUnchangedBounds(
+        old: List<T>,
+        oldIds: LongArray,
+        next: List<T>,
+        newIds: LongArray,
+    ): Long {
+        val oldSize = old.size
+        val newSize = next.size
+        val minSize = minOf(oldSize, newSize)
+        var prefix = 0
+        while (prefix < minSize) {
+            val sameItem = itemCallback.areItemsTheSame(old[prefix], next[prefix])
+            check(sameItem == (oldIds[prefix] == newIds[prefix])) { "Diff identity must agree with stable IDs" }
+            if (!sameItem || !itemCallback.areContentsTheSame(old[prefix], next[prefix])) break
+            prefix++
+        }
+        val maxSuffix = minSize - prefix
+        var suffix = 0
+        while (suffix < maxSuffix) {
+            val oldIndex = oldSize - 1 - suffix
+            val newIndex = newSize - 1 - suffix
+            val sameItem = itemCallback.areItemsTheSame(old[oldIndex], next[newIndex])
+            check(sameItem == (oldIds[oldIndex] == newIds[newIndex])) { "Diff identity must agree with stable IDs" }
+            if (!sameItem || !itemCallback.areContentsTheSame(old[oldIndex], next[newIndex])) break
+            suffix++
+        }
+        return (prefix.toLong() shl 32) or (suffix.toLong() and 0xFFFF_FFFFL)
+    }
 
     /**
      * Snapshots immediately on the owner thread (only the list itself for the immutable-model
@@ -193,7 +322,9 @@ abstract class UiListAdapter<T : Any, H : RecyclerView.ViewHolder>(
      * failure callback and never applied. A list superseded before its diff starts is not validated.
      */
     fun submitList(input: List<T>) {
-        assertOwner(); check(!closed)
+        assertOwner()
+        check(!closed) { "UiListAdapter is already closed" }
+        if (items.isEmpty() && input.isEmpty() && worker.isIdleAndOpen()) return
         val snapshot: List<T> = when {
             input.isEmpty() -> emptyList()
             copyOnly -> ArrayList(input)
@@ -211,7 +342,8 @@ abstract class UiListAdapter<T : Any, H : RecyclerView.ViewHolder>(
     final override fun onBindViewHolder(holder: H, position: Int) = bind(holder, position, emptyList())
     final override fun onBindViewHolder(holder: H, position: Int, payloads: MutableList<Any>) = bind(holder, position, payloads)
     private fun bind(holder: H, position: Int, payloads: List<Any>) {
-        assertOwner(); check(!closed)
+        assertOwner()
+        check(!closed) { "UiListAdapter is already closed" }
         val epoch = bindings[holder]
         if (epoch != null) epoch.advance() else bindings[holder] = BindingEpoch()
         onRebind(holder)
@@ -259,7 +391,8 @@ abstract class UiListAdapter<T : Any, H : RecyclerView.ViewHolder>(
     protected open fun onRecycled(holder: H) = Unit
 
     final override fun onAttachedToRecyclerView(recyclerView: RecyclerView) {
-        assertOwner(); check(!closed)
+        assertOwner()
+        check(!closed) { "UiListAdapter is already closed" }
         attached.add(recyclerView)
         super.onAttachedToRecyclerView(recyclerView)
     }
@@ -273,34 +406,33 @@ abstract class UiListAdapter<T : Any, H : RecyclerView.ViewHolder>(
     override fun close() {
         assertOwner()
         if (closed) return
-        check(attached.isEmpty()) { "Detach the adapter from every RecyclerView before close" }
-        synchronized(postLock) {
-            closed = true
-            handler.removeCallbacksAndMessages(postLock)
+        check(attached.isEmpty()) {
+            "Detach the adapter from every RecyclerView (recyclerView.adapter = null) before close"
         }
-        worker.close()
-        failureHandler = null
-        bindings.values.forEach(BindingEpoch::advance)
-        val holders = bindings.keys.toList()
-        bindings.clear()
-        items = emptyList()
-        itemIds = LongArray(0)
         var failure: Throwable? = null
+        val holders: List<H>
+        try {
+            synchronized(postLock) {
+                closed = true
+                resolvedHandler?.removeCallbacksAndMessages(postLock)
+            }
+        } catch (error: Throwable) {
+            closed = true
+            failure = AdapterSupport.combineFailure(failure, error)
+        } finally {
+            try { worker.close() } catch (error: Throwable) {
+                failure = AdapterSupport.combineFailure(failure, error)
+            }
+            failureHandler = null
+            bindings.values.forEach(BindingEpoch::advance)
+            holders = bindings.keys.toList()
+            bindings.clear()
+            items = emptyList()
+            itemIds = EMPTY_IDS
+        }
         holders.forEach { holder ->
             try { onRebind(holder) } catch (error: Throwable) {
-                val current = failure
-                failure = when {
-                    current == null -> error
-                    current === error -> current
-                    error is Error && current !is Error -> {
-                        error.addSuppressed(current)
-                        error
-                    }
-                    else -> {
-                        current.addSuppressed(error)
-                        current
-                    }
-                }
+                failure = AdapterSupport.combineFailure(failure, error)
             }
         }
         failure?.let { throw it }

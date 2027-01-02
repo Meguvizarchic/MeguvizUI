@@ -80,6 +80,9 @@ private object ActivityCallbacksApi29 {
  * Weakly-referenced destroy observer registered on the Activity (API 29+) or Application (API 27-28)
  * and actively unregistered on either `onActivityDestroyed` or explicit `UiScope`/`UiSession.close()`,
  * preventing strong Activity/FrameLayout retention when callers close a scope before destruction.
+ * Holds weak references to [activity], [scope], and [session] so [onActivityDestroyed] closes the
+ * session directly even if [scope] were no longer strongly referenced, without forming a strong
+ * Activity reference cycle.
  */
 private class ActivityDestroyHook(
     activity: Activity,
@@ -87,6 +90,7 @@ private class ActivityDestroyHook(
 ) : Application.ActivityLifecycleCallbacks {
     private val activityRef = WeakReference(activity)
     private val scopeRef = WeakReference(scope)
+    private val sessionRef = WeakReference(scope.session)
     private var registeredApplication: Application? = null
     private var registeredOnActivity = false
     private var unregistered = false
@@ -109,8 +113,10 @@ private class ActivityDestroyHook(
         unregistered = true
         val activity = activityRef.get()
         if (activity != null) {
-            val expected = scopeRef.get()
-            if (expected != null && OpenedScopes.map[activity]?.get() === expected) {
+            val existing = OpenedScopes.map[activity]?.get()
+            val expectedScope = scopeRef.get()
+            val expectedSession = sessionRef.get()
+            if (existing != null && (existing === expectedScope || (expectedSession != null && existing.session === expectedSession))) {
                 OpenedScopes.map.remove(activity)
             }
         }
@@ -132,10 +138,23 @@ private class ActivityDestroyHook(
         if (expected != null && activity !== expected) return
         if (expected == null && registeredApplication != null) {
             unregister()
+            scopeRef.clear()
+            sessionRef.clear()
             return
         }
-        unregister()
-        scopeRef.get()?.close()
+        val scope = scopeRef.get()
+        val session = sessionRef.get()
+        try {
+            unregister()
+            if (scope != null) {
+                scope.close()
+            } else {
+                session?.close()
+            }
+        } finally {
+            scopeRef.clear()
+            sessionRef.clear()
+        }
     }
 
     override fun onActivityCreated(activity: Activity, savedInstanceState: Bundle?) = Unit
@@ -150,21 +169,25 @@ private class ActivityDestroyHook(
  * One-line entry: creates the root [FrameLayout], a [UiSession] for this Activity and a [FrameScope]
  * over that root, and closes the session when the Activity is destroyed. No `onDestroy` needed.
  *
- * - **Idempotent**: calling this again on the same Activity returns the same open scope, so calling it
- *   from `onResume`-like repeated paths does not stack sessions.
+ * - **Idempotent**: calling this again on the same Activity returns the same open scope while the
+ *   session stays live (the session's `onClose` hook keeps [UiScope] reachable without forming a
+ *   strong Activity cycle).
  * - **Misuse throws**: a non-main thread or an already destroyed Activity raises instead of returning
  *   a session nobody closes.
  * - **No AndroidX**: this is the framework `Activity` extension, so a plain `android.app.Activity`
  *   works and no `LifecycleOwner` is required.
  *
  * The root is caller-owned: pass it to `setContentView` yourself and keep building through
- * [UiScope.scope]. For a `WindowSession`-backed session use the Android bridge's
- * `AndroidUiBinding.open(window, root)` instead.
+ * [UiScope.scope]. For a `WindowSession`-backed binding in `:ui-android-bridge`, use
+ * `AndroidUiBinding.open(window, root)` instead, which returns an `AndroidUiBinding` whose `ui`
+ * property is the [UiSession] and closes with `window` (or via `close()`).
  */
 fun Activity.openMeguvizUi(): UiScope {
     // No @JvmOverloads: there are no default parameters, so the single JVM signature is
     // UiScopeKt.openMeguvizUi(Activity), which Java callers use directly.
-    check(Looper.myLooper() === Looper.getMainLooper()) { "openMeguvizUi must be called on the main thread" }
+    check(Looper.myLooper() === Looper.getMainLooper()) {
+        "openMeguvizUi must be called on the main thread (current=${Thread.currentThread().name})"
+    }
     check(!isDestroyed) { "${javaClass.name} is destroyed" }
     OpenedScopes.map[this]?.get()?.let { existing ->
         if (!existing.isClosed) return existing
@@ -172,10 +195,19 @@ fun Activity.openMeguvizUi(): UiScope {
     }
     val scope = UiScope(UiSession(CreationEnvironment(this)), FrameLayout(this))
     val hook = ActivityDestroyHook(this, scope)
+    // Keep UiScope reachable for as long as the session remains open without creating a strong
+    // Activity -> Hook -> Scope cycle; cleared as soon as the session closes.
+    var retainedScope: UiScope? = scope
     try {
         hook.register(this)
-        scope.session.onClose { hook.unregister() }
+        scope.session.onClose {
+            if (retainedScope != null) {
+                retainedScope = null
+            }
+            hook.unregister()
+        }
     } catch (failure: Throwable) {
+        retainedScope = null
         try { hook.unregister() } catch (cleanup: Throwable) { if (cleanup !== failure) failure.addSuppressed(cleanup) }
         try { scope.close() } catch (cleanup: Throwable) { if (cleanup !== failure) failure.addSuppressed(cleanup) }
         throw failure

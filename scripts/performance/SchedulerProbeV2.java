@@ -11,7 +11,6 @@ import io.github.jichuo1.meguviz.ui.scheduler.FrameBudget;
 import io.github.jichuo1.meguviz.ui.scheduler.FrameTicket;
 import io.github.jichuo1.meguviz.ui.scheduler.OwnerThreadDispatcher;
 import io.github.jichuo1.meguviz.ui.scheduler.RejectionReason;
-import io.github.jichuo1.meguviz.ui.scheduler.ScheduledOperation;
 import io.github.jichuo1.meguviz.ui.scheduler.StateSlot;
 import io.github.jichuo1.meguviz.ui.scheduler.StateUpdate;
 import io.github.jichuo1.meguviz.ui.scheduler.SubmitResult;

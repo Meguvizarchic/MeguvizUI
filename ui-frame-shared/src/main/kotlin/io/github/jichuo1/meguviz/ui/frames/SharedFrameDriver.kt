@@ -26,6 +26,23 @@ interface FrameSource {
     fun requestFrame(callback: (FrameBudget) -> Unit): FrameTicket
 }
 
+private val EMPTY_SHARED_IDS = LongArray(0)
+private val EMPTY_SHARED_CALLBACKS = arrayOfNulls<((FrameBudget) -> Unit)?>(0)
+
+private fun interface RequestCanceller {
+    fun cancel(request: Long, hintIndex: Int)
+}
+
+private class RequestTicket(
+    private val canceller: RequestCanceller,
+    private val request: Long,
+    private val hintIndex: Int,
+) : FrameTicket {
+    override fun cancel() {
+        canceller.cancel(request, hintIndex)
+    }
+}
+
 private object SharedDriverMainThread {
     @Volatile private var cachedLooper: Looper? = null
     @Volatile private var cachedThread: Thread? = null
@@ -66,10 +83,11 @@ private object SharedDriverMainThread {
  * - Fan-out uses a snapshot, so a client may request, cancel or close from inside a callback;
  *   such work is deferred to the next frame.
  * - Multi-client frames advance a rotating start cursor so tail sessions are not starved when a
- *   real platform deadline exhausts the frame budget mid-fan-out.
+ *   real platform deadline exhausts the frame budget mid-fan-out. At least one client runs per
+ *   frame, and any remaining clients yielded by a real deadline stay queued for the next frame.
  * - A client throwing a non-`Error` does not stop the others. An `Error` is recorded, the other
- *   clients still run, and the first `Error` is rethrown after the fan-out and state recovery so
- *   the platform still sees it (matching the single-driver contract).
+ *   clients still run, and the highest-priority `Error` (promoting fatal JVM errors over non-fatal
+ *   `Error`s) is rethrown after the fan-out and state recovery so the platform still sees it.
  * - A [requestFrame] that throws accepted nothing: its callback is never delivered and it holds
  *   no capacity, so a caller may retry without accumulating duplicates. Requests accepted
  *   earlier keep their tickets and stay pending.
@@ -98,6 +116,7 @@ class SharedFrameDriver(
 
     private var nextRequest = 0L
     private var rotationCursor = 0
+    private var lowWaterFrames = 0
     private var sourceTicket: FrameTicket? = null
     private var requested = false
     /** True while [FrameSource.requestFrame] runs; a synchronous callback is a contract violation. */
@@ -121,9 +140,13 @@ class SharedFrameDriver(
             return activeLive
         }
 
-    // A lambda, not `::deliver`: a bound reference to a private function compiles to a synthetic
-    // class that calls a public static `access$deliver`, which would leak into the JVM API baseline.
+    // Lambdas, not `::method`: a bound reference to a private function compiles to a synthetic
+    // class that calls a public static `access$...`, which would leak into the JVM API baseline.
     private val onFrame: (FrameBudget) -> Unit = { budget -> deliver(budget) }
+    private val canceller = RequestCanceller { request, hintIndex ->
+        assertOwner()
+        cancelRequest(request, hintIndex)
+    }
 
     override fun requestFrame(callback: (FrameBudget) -> Unit): FrameTicket {
         assertOwner()
@@ -132,7 +155,7 @@ class SharedFrameDriver(
         check(nextRequest != Long.MAX_VALUE) { "Shared frame driver request identities exhausted" }
         val request = ++nextRequest
         if (activeSize == activeIds.size) {
-            if (activeLive < activeSize) compactActive() else growActive()
+            if (activeLive < activeSize) compactActive() else growActive(activeIds.size * 2)
         }
         val index = activeSize
         activeIds[index] = request
@@ -148,10 +171,7 @@ class SharedFrameDriver(
             removeActive(request, index)
             throw failure
         }
-        return FrameTicket {
-            assertOwner()
-            cancelRequest(request, index)
-        }
+        return RequestTicket(canceller, request, index)
     }
 
     private fun cancelRequest(request: Long, hintIndex: Int) {
@@ -208,10 +228,74 @@ class SharedFrameDriver(
         activeSize = write
     }
 
-    private fun growActive() {
-        val nextCapacity = minOf(activeIds.size * 2, MAX_CLIENTS)
+    private fun growActive(minCapacity: Int) {
+        val target = maxOf(INITIAL_CAPACITY, minCapacity)
+        var nextCapacity = maxOf(INITIAL_CAPACITY, activeIds.size)
+        while (nextCapacity < target) {
+            val doubled = nextCapacity shl 1
+            nextCapacity = if (doubled > nextCapacity) doubled else target
+        }
         activeIds = activeIds.copyOf(nextCapacity)
         activeCallbacks = activeCallbacks.copyOf(nextCapacity)
+    }
+
+    private fun requeueDeferred(
+        batchIds: LongArray,
+        batchCallbacks: Array<((FrameBudget) -> Unit)?>,
+        count: Int,
+    ) {
+        var deferredCount = 0
+        for (i in 0 until count) {
+            if (batchCallbacks[i] != null) deferredCount++
+        }
+        if (deferredCount == 0) return
+        if (activeLive < activeSize) compactActive()
+        val existing = activeSize
+        val needed = deferredCount + existing
+        if (activeIds.size < needed) {
+            growActive(needed)
+        }
+        // Deferred entries always have strictly smaller request IDs than any re-entrant requests
+        // added during this frame, so placing them before existing active entries preserves
+        // strictly ascending request-id order for binary search in cancelRequest.
+        if (existing > 0) {
+            System.arraycopy(activeIds, 0, activeIds, deferredCount, existing)
+            System.arraycopy(activeCallbacks, 0, activeCallbacks, deferredCount, existing)
+        }
+        var write = 0
+        for (i in 0 until count) {
+            val cb = batchCallbacks[i] ?: continue
+            activeIds[write] = batchIds[i]
+            activeCallbacks[write] = cb
+            write++
+        }
+        activeSize = needed
+        activeLive = needed
+    }
+
+    private fun maybeShrinkIdleBuffers(dispatchedBatchCount: Int) {
+        if (snapshotIds.size <= SHRINK_THRESHOLD && activeIds.size <= SHRINK_THRESHOLD) {
+            lowWaterFrames = 0
+            return
+        }
+        val lowSnapshot = dispatchedBatchCount <= (snapshotIds.size ushr 2)
+        val lowActive = activeLive <= (activeIds.size ushr 2)
+        if (lowSnapshot && lowActive) {
+            if (++lowWaterFrames >= SHRINK_HYSTERESIS_FRAMES) {
+                if (snapshotIds.size > SHRINK_THRESHOLD) {
+                    snapshotIds = LongArray(INITIAL_CAPACITY)
+                    snapshotCallbacks = arrayOfNulls(INITIAL_CAPACITY)
+                }
+                if (activeLive == 0 && activeIds.size > SHRINK_THRESHOLD) {
+                    activeIds = LongArray(INITIAL_CAPACITY)
+                    activeCallbacks = arrayOfNulls(INITIAL_CAPACITY)
+                    activeSize = 0
+                }
+                lowWaterFrames = 0
+            }
+        } else {
+            lowWaterFrames = 0
+        }
     }
 
     private fun requestSourceIfNeeded() {
@@ -247,12 +331,13 @@ class SharedFrameDriver(
         if (closed) return
         dispatching = true
         var firstError: Error? = null
+        var count = 0
         try {
             // Double-buffer swap: `snapshot*` becomes this frame's work and `active*` collects
             // requests made from inside the callbacks for the next frame.
             val batchIds = activeIds
             val batchCallbacks = activeCallbacks
-            val count = activeSize
+            count = activeSize
             activeIds = snapshotIds
             activeCallbacks = snapshotCallbacks
             activeSize = 0
@@ -260,22 +345,34 @@ class SharedFrameDriver(
             snapshotIds = batchIds
             snapshotCallbacks = batchCallbacks
             snapshotSize = count
+            val deadline = if (budget.estimated) null else budget.deadlineNanos
             val start = if (count <= 1) 0 else rotationCursor % count
             var dispatched = 0
+            var yielded = false
             for (offset in 0 until count) {
                 // A callback may close the driver; stop handing out frames and let finally clear.
                 if (closed) break
                 val idx = if (start + offset < count) start + offset else start + offset - count
                 val callback = batchCallbacks[idx] ?: continue
+                if (dispatched > 0 && deadline != null && isDeadlineExhausted(deadline, System.nanoTime())) {
+                    yielded = true
+                    break
+                }
+                batchCallbacks[idx] = null
                 dispatched++
                 try {
                     callback(budget)
                 } catch (failure: Throwable) {
                     lastFailure = "${failure.javaClass.name}: ${failure.message}"
-                    if (failure is Error && firstError == null) firstError = failure
+                    if (failure is Error) firstError = combineError(firstError, failure)
                 }
             }
-            if (dispatched > 1) {
+            if (yielded && !closed) {
+                requeueDeferred(batchIds, batchCallbacks, count)
+            }
+            if (yielded) {
+                rotationCursor = (start + dispatched) and Int.MAX_VALUE
+            } else if (dispatched > 1) {
                 rotationCursor = (start + 1) and Int.MAX_VALUE
             }
         } finally {
@@ -288,7 +385,12 @@ class SharedFrameDriver(
                 activeCallbacks.fill(null, 0, activeSize)
                 activeSize = 0
                 activeLive = 0
+                activeIds = EMPTY_SHARED_IDS
+                activeCallbacks = EMPTY_SHARED_CALLBACKS
+                snapshotIds = EMPTY_SHARED_IDS
+                snapshotCallbacks = EMPTY_SHARED_CALLBACKS
             } else {
+                maybeShrinkIdleBuffers(count)
                 try {
                     requestSourceIfNeeded()
                 } catch (postFailure: Throwable) {
@@ -296,8 +398,7 @@ class SharedFrameDriver(
                     // the owner thread. requestSourceIfNeeded already recorded lastFailure and kept
                     // the requests pending; the next requestFrame retries the source.
                     if (postFailure is Error) {
-                        if (firstError == null) throw postFailure
-                        if (postFailure !== firstError) firstError.addSuppressed(postFailure)
+                        firstError = combineError(firstError, postFailure)
                     }
                 }
             }
@@ -338,6 +439,10 @@ class SharedFrameDriver(
             activeLive = 0
             snapshotCallbacks.fill(null, 0, snapshotSize)
             snapshotSize = 0
+            activeIds = EMPTY_SHARED_IDS
+            activeCallbacks = EMPTY_SHARED_CALLBACKS
+            snapshotIds = EMPTY_SHARED_IDS
+            snapshotCallbacks = EMPTY_SHARED_CALLBACKS
         }
         cancelSource()
     }
@@ -346,12 +451,38 @@ class SharedFrameDriver(
         ownerCheck()
     }
 
+    private fun isDeadlineExhausted(deadlineNanos: Long, nowNanos: Long): Boolean {
+        if (deadlineNanos <= nowNanos) return true
+        val remaining = deadlineNanos - nowNanos
+        if (remaining < 0L) return false
+        return remaining <= DEADLINE_RESERVE_NANOS
+    }
+
+    @Suppress("DEPRECATION")
+    private fun isFatal(error: Throwable): Boolean =
+        error is VirtualMachineError || error is ThreadDeath || error is LinkageError
+
+    private fun combineError(current: Error?, next: Error): Error {
+        if (current == null) return next
+        if (current === next) return current
+        if (isFatal(next) && !isFatal(current)) {
+            next.addSuppressed(current)
+            return next
+        }
+        current.addSuppressed(next)
+        return current
+    }
+
     // Both modifiers are required: a bare `const val` in a private companion still compiles to a
     // public static field on the outer class, which would freeze it into the JVM API baseline.
     private companion object {
         private const val INITIAL_CAPACITY = 8
         /** Bounded so a leaked client cannot grow the fan-out without limit. */
         private const val MAX_CLIENTS = 256
+        /** Matches UiScheduler's fixed traversal/draw reserve tail on real platform deadlines. */
+        private const val DEADLINE_RESERVE_NANOS = 1_000_000L
+        private const val SHRINK_THRESHOLD = 32
+        private const val SHRINK_HYSTERESIS_FRAMES = 8
 
         private fun assertMainThread() {
             SharedDriverMainThread.assertMainThread()

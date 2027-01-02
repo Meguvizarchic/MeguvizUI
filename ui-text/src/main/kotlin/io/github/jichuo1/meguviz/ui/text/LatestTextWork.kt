@@ -25,6 +25,7 @@ private object TextSlotFlags {
     const val STARTED = 2
     const val DELIVERING = 4
     const val BG_DONE = 8
+    const val COMPUTED = 16
     private val updater: AtomicIntegerFieldUpdater<TextExecutionSlot> =
         AtomicIntegerFieldUpdater.newUpdater(TextExecutionSlot::class.java, "flags")
 
@@ -180,6 +181,10 @@ internal class LatestTextWork<I, O>(
                 slot.output = null
                 slot.failure = null
             }
+            // Volatile release barrier before handoff to owner.execute, pairing with
+            // TextSlotFlags.setFlag(slot, DELIVERING) on the owner thread so custom non-locking
+            // Executors still observe slot.output and slot.failure safely under the JMM.
+            TextSlotFlags.setFlag(slot, TextSlotFlags.COMPUTED)
             try {
                 owner.execute(slot.ownerTask)
             } catch (failure: Throwable) {

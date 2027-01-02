@@ -8,6 +8,7 @@ android {
     compileSdk = 37
     defaultConfig {
         minSdk = 27
+        consumerProguardFiles("consumer-rules.pro")
         testInstrumentationRunner = "io.github.jichuo1.meguviz.ui.frames.FrameSharedInstrumentation"
     }
     compileOptions {

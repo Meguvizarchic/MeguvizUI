@@ -19,6 +19,7 @@ fun interface FrameTicket { fun cancel() }
 默认平台驱动为 `ChoreographerFrameDriver`（`owner = "android.choreographer"`）：
 - API `33+` 使用 `Choreographer.postVsyncCallback`，在回调中**立即复制** `frameTimeNanos` 与 `preferredFrameTimeline.deadlineNanos`，生成 `FrameBudget(deadlineNanos = ..., estimated = false)`。
 - API `<= 32` 使用 `postFrameCallback`，生成 `deadlineNanos = null`、`estimated = true`，调度器仅使用固定工作预算。
+- **主线程按 `Looper` 共享 VSync Hub（`1.2.3`）**：同一线程上的多个 `ChoreographerFrameDriver` 通过按 `Looper` 引用计数的 `MainVsyncHub` 合并为单次平台 VSync 注册；回调派发前或最后一个订阅取消时立即移出静态表，空闲帧不留任何静态引用，单客户端路径零额外快照分配。
 
 `FrameBudget` 是纯数据对象，不持有任何平台回调引用：
 
@@ -54,7 +55,7 @@ fun interface OwnerThreadDispatcher {
 
 调度器同时保留了不含 `dispatcher` 的 **7 参次级构造器**（内部以 `dispatcher = null` 委托，并带有完全相同的默认值），确保以 `1.0.0` 编译的旧调用方可以直接链接运行。
 
-当 `dispatcher` 为 `null` 时，异步提交入口（`submitStateAsync` / `submitCommandAsync`）一律返回 `Rejected(CLOSED)`；`UiSession` 默认按主 Looper 共享缓存派发器，在当前 `main` 中也支持 3 参构造 `UiSession(environment, driver, ownerDispatcher)` 让宿主（如 `AndroidUiBinding`）直接复用上游派发器、避免重复创建主 `Handler`。
+当 `dispatcher` 为 `null` 时，异步提交入口（`submitStateAsync` / `submitCommandAsync`）一律返回 `Rejected(CLOSED)`；`UiSession` 默认按主 Looper 共享缓存派发器，在 `1.2.3` 中也支持 3 参构造 `UiSession(environment, driver, ownerDispatcher)` 让宿主（如 `AndroidUiBinding`）直接复用上游派发器、避免重复创建主 `Handler`。
 
 **首选快路径**：常规展示属性应优先一次绑定后反复调用 `PropertyBinding.submit(value)`——当 `spec.coalescible = true` 时，绑定内部会复用校验与写入闭包并走引擎内部的 `submitStateWithValue` 零闭包快路径，避免每帧手写 `session.scheduler.submitState(slot) { ... }` 分配闭包。只有非属性命令、一次性操作或跨节点协调才需要直接调用 `session.scheduler`。
 
@@ -119,9 +120,9 @@ fun submitCommandAsync(isValid: () -> Boolean = { true }, action: () -> Unit): S
 - **有界容量**：handoff 上限与 `stateCapacity` / `commandCapacity` 相同，超限拒绝与同步入口一致。
 - **帧开头合并**：`drain()` 起始将暂存更新并入本帧队列（`mergeHandoff`）；若当前主线程队列暂满，剩余被接受项继续留在 handoff 等待后续帧空位，不会静默丢失。
 - **线程归属安全**：`isValid` 与 `action` 始终只在 owner 主线程运行，后台不触碰 `View`。
-- **派发拒绝一致性**：若派发器拒绝本次投递，调度器仅回滚未被 owner 取走的该条目并返回 `Rejected(CLOSED)`；若 owner 在此期间已将其并入队列执行，则返回原本的 `Accepted` / `Coalesced`，确保返回值与实际执行严格对齐。当派发器恢复后，异步入口自动重新可用；若需要保证极端退出场景下的必达性，请采用同步入口或业务侧可靠队列。
+- **派发拒绝一致性与搭车补投（`1.2.3`）**：若派发器拒绝本次投递或 `post` 抛错，调度器回滚未被 owner 取走的当前条目；若并发生产者已搭车向同一 handoff 写入其他条目，回滚时会尝试补投一次派发，防止其他已被接受的更新滞留。若 owner 在此期间已将当前条目并入队列执行，则返回原本的 `Accepted` / `Coalesced`，确保返回值与实际执行对齐。当派发器恢复后，异步入口自动重新可用；若需要保证极端退出场景下的必达性，请采用同步入口或业务侧可靠队列。
 
-> **内部数据结构与成本说明（`main`）**：`UiScheduler` 采用紧凑插入序平坦列式表 `StateTable`（冷数组按需惰性分配、配 1 槽 MRU 身份缓存加速同槽合并）、强类型 `CommandQueue`（消除 `TypeIntrinsics` 校验）与原语 `IntArray` 分组环。在稳态下 256 槽完整排空与异步合并的调度器自身分配仅 `0–40 B`（见 [构建、验证与贡献](../development.md) 中的 `SchedulerProbeV2` 静默探针数据）；跨线程入口的核心收益是将 N 次 `Handler.post` 压为 1 次派发。
+> **内部数据结构与成本说明（`1.2.3`）**：`UiScheduler` 采用紧凑插入序平坦列式表 `StateTable`（冷数组按需惰性分配、配 1 槽 MRU 身份缓存加速同槽合并）、强类型 `CommandQueue`（消除 `TypeIntrinsics` 校验）与原语 `IntArray` 分组环。在稳态下 256 槽完整排空与异步合并的调度器自身分配仅 `0–40 B`（见 [构建、验证与贡献](../development.md) 中的 `SchedulerProbeV2` 静默探针数据）；跨线程入口的核心收益是将 N 次 `Handler.post` 压为 1 次派发。
 
 ### `StateSlot` 与公平轮转
 
@@ -154,13 +155,14 @@ sealed class SubmitResult {
 
 - 单帧最多执行 `maxOperationsPerFrame`（默认 `64`）个操作；
 - 状态队列与命令队列同时非空时通过 `preferState` 交替执行；
-- 单调时间预算：
-  - `estimated = false`（平台给出真实 deadline）：取 `min(maxFrameWorkNanos, deadline - started - 1_000_000)`，为 traversal/draw 预留 `1ms` 尾部；
-  - `estimated = true`（deadline 未知或估计）：仅采用 `maxFrameWorkNanos`（默认 `2ms`）。
+- 单调时间预算与 64 位饱和防溢出（`1.2.3`）：
+  - `estimated = false`（平台给出真实 deadline）：采用 64 位饱和差值 `saturatingRemainingNanos(deadline, started)` 防止极端时间戳有符号溢出，取 `min(maxFrameWorkNanos, remaining - 1_000_000)`，为 traversal/draw 预留 `1 ms` 尾部；
+  - `estimated = true`（deadline 未知或估计）：仅采用 `maxFrameWorkNanos`（默认 `2 ms`）。
+- **系统时钟保守步长采样（`1.2.3`）**：当使用默认 `System::nanoTime` 时，若单步执行时间 `< 16 µs` 且剩余预算 `> 256 µs`，时钟采样步长会保守递增（最高 `4` 个操作采样一次 `System.nanoTime()`）；一旦出现慢操作或剩余预算逼近 `256 µs`，步长立刻回退为 `1`（逐操作采样）。注入自定义 `nanoTime` 时始终逐操作采样。
 
 时间预算在操作边界检查，不中断单个执行中的 setter。每个操作运行前即时复核 `isValid`；无效条目直接释放（计入 `staleOperations`）。若校验器或 `action` 抛出异常，调度器记录 `SchedulerFailure`，切入 `FAULTED` 并清空待处理队列（`Error` 会继续向上抛出）。
 
-## 暂停、恢复、清理与关闭
+## 暂停、恢复、清理、空闲缩容与关闭
 
 ```kotlin
 fun pause(clearPending: Boolean = true)   // detach 默认清空队列；clearPending = false 时保留
@@ -172,6 +174,7 @@ override fun close()
 
 - `recover()` 要求调用方先手动核对或重建真实的 `View` 与业务状态。
 - `discardInvalid()` 在 `rebind`、节点释放与绑定关闭后触发，清理失效闭包并释放占用容量。
+- **64 帧迟滞缩容与 `pause()` 空闲内存释放（`1.2.3`）**：当内部状态表、命令队列、分组索引或临时草稿数组扩容超过 `64` 后，若连续 `64` 帧处于空载或低负载（占用低于当前容量的 `1/8`），调度器自动将其缩容回基线（表 `16`、草稿 `32`），避免峰值后长期滞留大数组；调用 `pause()` 或 `close()` 时也会立即执行空闲内存修剪（`close()` 同时缩容并释放 handoff 备用缓冲）。
 - `close()` 置为 `CLOSED`、取消待处理帧票据并释放全部队列引用，不抢占已经进入的用户回调。
 
 ## 可观测性

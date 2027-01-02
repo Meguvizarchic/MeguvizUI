@@ -150,6 +150,9 @@ public final class io.github.jichuo1.meguviz.ui.prewarm.UiPrewarmer implements j
 
   public void close();
     descriptor: ()V
+
+  public static final void access$configureModeAndSession(io.github.jichuo1.meguviz.ui.prewarm.UiPrewarmer, io.github.jichuo1.meguviz.ui.UiSession, boolean);
+    descriptor: (Lio/github/jichuo1/meguviz/ui/prewarm/UiPrewarmer;Lio/github/jichuo1/meguviz/ui/UiSession;Z)V
 }
 
 public final class io.github.jichuo1.meguviz.ui.prewarm.UiPrewarmer$Companion {
@@ -157,6 +160,18 @@ public final class io.github.jichuo1.meguviz.ui.prewarm.UiPrewarmer$Companion {
     descriptor: (Lio/github/jichuo1/meguviz/ui/UiSession;IIJ)Lio/github/jichuo1/meguviz/ui/prewarm/UiPrewarmer;
 
   public static io.github.jichuo1.meguviz.ui.prewarm.UiPrewarmer attach$default(io.github.jichuo1.meguviz.ui.prewarm.UiPrewarmer$Companion, io.github.jichuo1.meguviz.ui.UiSession, int, int, long, int, java.lang.Object);
+    descriptor: (Lio/github/jichuo1/meguviz/ui/prewarm/UiPrewarmer$Companion;Lio/github/jichuo1/meguviz/ui/UiSession;IIJILjava/lang/Object;)Lio/github/jichuo1/meguviz/ui/prewarm/UiPrewarmer;
+
+  public final io.github.jichuo1.meguviz.ui.prewarm.UiPrewarmer yielding(io.github.jichuo1.meguviz.ui.scheduler.UiScheduler, kotlin.jvm.functions.Function0<kotlin.Unit>, int, int, long, kotlin.jvm.functions.Function0<java.lang.Long>);
+    descriptor: (Lio/github/jichuo1/meguviz/ui/scheduler/UiScheduler;Lkotlin/jvm/functions/Function0;IIJLkotlin/jvm/functions/Function0;)Lio/github/jichuo1/meguviz/ui/prewarm/UiPrewarmer;
+
+  public static io.github.jichuo1.meguviz.ui.prewarm.UiPrewarmer yielding$default(io.github.jichuo1.meguviz.ui.prewarm.UiPrewarmer$Companion, io.github.jichuo1.meguviz.ui.scheduler.UiScheduler, kotlin.jvm.functions.Function0, int, int, long, kotlin.jvm.functions.Function0, int, java.lang.Object);
+    descriptor: (Lio/github/jichuo1/meguviz/ui/prewarm/UiPrewarmer$Companion;Lio/github/jichuo1/meguviz/ui/scheduler/UiScheduler;Lkotlin/jvm/functions/Function0;IIJLkotlin/jvm/functions/Function0;ILjava/lang/Object;)Lio/github/jichuo1/meguviz/ui/prewarm/UiPrewarmer;
+
+  public final io.github.jichuo1.meguviz.ui.prewarm.UiPrewarmer attachYielding(io.github.jichuo1.meguviz.ui.UiSession, int, int, long);
+    descriptor: (Lio/github/jichuo1/meguviz/ui/UiSession;IIJ)Lio/github/jichuo1/meguviz/ui/prewarm/UiPrewarmer;
+
+  public static io.github.jichuo1.meguviz.ui.prewarm.UiPrewarmer attachYielding$default(io.github.jichuo1.meguviz.ui.prewarm.UiPrewarmer$Companion, io.github.jichuo1.meguviz.ui.UiSession, int, int, long, int, java.lang.Object);
     descriptor: (Lio/github/jichuo1/meguviz/ui/prewarm/UiPrewarmer$Companion;Lio/github/jichuo1/meguviz/ui/UiSession;IIJILjava/lang/Object;)Lio/github/jichuo1/meguviz/ui/prewarm/UiPrewarmer;
 
   public io.github.jichuo1.meguviz.ui.prewarm.UiPrewarmer$Companion(kotlin.jvm.internal.DefaultConstructorMarker);

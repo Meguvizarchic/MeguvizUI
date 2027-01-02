@@ -8,7 +8,12 @@
 
 package io.github.jichuo1.meguviz.ui.android
 
+import io.github.jichuo1.meguviz.android.runtime.core.ErrorSink
+import io.github.jichuo1.meguviz.android.runtime.core.FrameDriver
+import io.github.jichuo1.meguviz.android.runtime.core.FrameScheduler
+import io.github.jichuo1.meguviz.android.runtime.core.LifecycleScope
 import io.github.jichuo1.meguviz.android.runtime.core.OwnerDispatcher
+import io.github.jichuo1.meguviz.android.window.WindowSession
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -18,8 +23,9 @@ import org.junit.Assert.assertSame
 import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.lang.reflect.Modifier
 
-/** Unit contracts for Wave 2/3 Android bridge hardening (FrameRequestSlot & closeAll). */
+/** Unit contracts for Wave 2/3 Android bridge hardening (FrameRequestSlot, AndroidWindowFrameDriver & @JvmStatic). */
 class AndroidBridgeHardeningTest {
 
     private val ownerDispatcher = object : OwnerDispatcher {
@@ -29,36 +35,95 @@ class AndroidBridgeHardeningTest {
         override fun remove(callback: Runnable) = Unit
     }
 
-    @Test
-    fun closeAllPromotesFatalErrorAndPreventsSelfSuppression() {
-        val shared = IllegalStateException("same")
-        val sameThrown = assertThrows(IllegalStateException::class.java) {
-            closeAll(listOf({ throw shared }, { throw shared }))
+    private class FakeClock : OwnerDispatcher, FrameDriver {
+        private val owner = Thread.currentThread()
+        private var frame: FrameDriver.Callback? = null
+        private var nanos = 0L
+        var requests = 0
+        val errors = mutableListOf<Throwable>()
+        override fun isOwnerThread(): Boolean = Thread.currentThread() === owner
+        override fun post(callback: Runnable): Boolean = true
+        override fun remove(callback: Runnable) = Unit
+        override fun request(callback: FrameDriver.Callback): Boolean {
+            checkOwner()
+            requests++
+            frame = callback
+            return true
         }
-        assertSame(shared, sameThrown)
-        assertEquals(0, sameThrown.suppressed.size)
+        override fun remove(callback: FrameDriver.Callback) {
+            checkOwner()
+            if (frame === callback) frame = null
+        }
+        fun tick() {
+            checkOwner()
+            val cb = checkNotNull(frame)
+            frame = null
+            nanos += 16_666_667L
+            cb.onFrame(nanos)
+        }
+        fun hasFrame(): Boolean = frame != null
+    }
 
-        val nonFatal = IllegalStateException("non-fatal")
-        val fatal = LinkageError("fatal")
-        val promoted = assertThrows(LinkageError::class.java) {
-            closeAll(listOf({ throw nonFatal }, { throw fatal }))
+    private fun createJvmWindowSession(clock: FakeClock, scheduler: FrameScheduler): WindowSession {
+        val unsafeClass = Class.forName("sun.misc.Unsafe")
+        val unsafe = unsafeClass.getDeclaredField("theUnsafe").apply { isAccessible = true }.get(null)
+        val window = unsafeClass.getMethod("allocateInstance", Class::class.java)
+            .invoke(unsafe, WindowSession::class.java) as WindowSession
+        val sink = ErrorSink { clock.errors += it }
+        val lifecycle = LifecycleScope(clock, sink)
+        lifecycle.setAttached(true)
+        lifecycle.setStarted(true)
+        lifecycle.setVisible(true)
+        fun set(name: String, value: Any?) {
+            WindowSession::class.java.getDeclaredField(name).apply { isAccessible = true }.set(window, value)
         }
-        assertSame(fatal, promoted)
-        assertEquals(1, promoted.suppressed.size)
-        assertSame(nonFatal, promoted.suppressed[0])
+        set("owner", clock)
+        set("scheduler", scheduler)
+        set("ownsScheduler", false)
+        set("permission", WindowSession.Permission.APPLY_LOCAL)
+        set("errorSink", sink)
+        set("lifecycle", lifecycle)
+        set("views", ArrayList<Any>())
+        set("channels", ArrayList<Any>())
+        return window
     }
 
     @Test
-    fun frameRequestSlotGuardsGenerationsAndRollback() {
+    fun combineFailurePromotesFatalAndErrorAndPreventsSelfSuppression() {
+        val shared = IllegalStateException("same")
+        val sameCombined = FrameRequestSlot.combineFailure(shared, shared)
+        assertSame(shared, sameCombined)
+        assertEquals(0, sameCombined.suppressed.size)
+
+        val nonFatal = IllegalStateException("non-fatal")
+        val assertionError = AssertionError("non-fatal error")
+        val promotedError = FrameRequestSlot.combineFailure(nonFatal, assertionError)
+        assertSame(assertionError, promotedError)
+        assertEquals(1, promotedError.suppressed.size)
+        assertSame(nonFatal, promotedError.suppressed[0])
+
+        val fatal = LinkageError("fatal")
+        val promotedFatal = FrameRequestSlot.combineFailure(assertionError, fatal)
+        assertSame(fatal, promotedFatal)
+        assertEquals(1, promotedFatal.suppressed.size)
+        assertSame(assertionError, promotedFatal.suppressed[0])
+    }
+
+    @Test
+    fun frameRequestSlotGuardsGenerationsAndRollbackAndClearsPendingOnCancel() {
         val slot = FrameRequestSlot(ownerDispatcher, "meguviz-android.window")
+        val pendingOnCancelField = FrameRequestSlot::class.java.getDeclaredField("pendingOnCancel")
+            .apply { isAccessible = true }
         var cancels = 0
         val onCancel = Runnable { cancels++ }
 
         val g1 = slot.beginRequest { }
         val t1 = slot.createTicket(g1, onCancel)
         assertTrue(slot.hasPending())
+        assertSame(onCancel, pendingOnCancelField.get(slot))
         assertNotNull(slot.takePending())
         assertFalse(slot.hasPending())
+        assertNull("takePending must clear pendingOnCancel", pendingOnCancelField.get(slot))
 
         val g2 = slot.beginRequest { }
         val t2 = slot.createTicket(g2, onCancel)
@@ -70,11 +135,14 @@ class AndroidBridgeHardeningTest {
         t2.cancel()
         assertEquals(1, cancels)
         assertFalse(slot.hasPending())
+        assertNull(pendingOnCancelField.get(slot))
         assertNull(slot.takePending())
 
         val g3 = slot.beginRequest { }
+        slot.createTicket(g3, onCancel)
         slot.rollbackRequest(g3)
         assertFalse(slot.hasPending())
+        assertNull("rollbackRequest must clear pendingOnCancel", pendingOnCancelField.get(slot))
     }
 
     @Test
@@ -134,25 +202,99 @@ class AndroidBridgeHardeningTest {
     }
 
     @Test
-    fun windowFrameDriverAndOpenFrameDriverFactoriesArePubliclyAccessible() {
+    fun androidWindowFrameDriverCascadesWindowCloseCallbackFailureAndGuardsSetAttached() {
+        // 1. WindowSession.close() cascades via owned Registration to driver.close() and onClose.
+        run {
+            val clock = FakeClock()
+            val upstream = FrameScheduler(clock, clock, { clock.errors += it }, 64)
+            val window = createJvmWindowSession(clock, upstream)
+            val driver = AndroidWindowFrameDriver(window, Any(), initiallyAttached = true)
+            var closeCallbacks = 0
+            driver.onClose { closeCallbacks++ }
+            window.close()
+            assertTrue(driver.isClosed)
+            assertEquals(1, closeCallbacks)
+            upstream.close()
+        }
+
+        // 2. Callback failure in deliver(tick) immediately closes AndroidWindowFrameDriver and cascades onClose.
+        run {
+            val clock = FakeClock()
+            val upstream = FrameScheduler(clock, clock, { clock.errors += it }, 64)
+            val window = createJvmWindowSession(clock, upstream)
+            val driver = AndroidWindowFrameDriver(window, Any(), initiallyAttached = true)
+            var closeCallbacks = 0
+            driver.onClose { closeCallbacks++ }
+            driver.requestFrame { error("window consumer boom") }
+            clock.tick()
+            assertTrue("consumer failure must cascade driver close", driver.isClosed)
+            assertEquals(1, closeCallbacks)
+            assertEquals(1, clock.errors.size)
+            assertEquals("window consumer boom", clock.errors.single().message)
+            upstream.close()
+        }
+
+        // 3. Upstream FrameScheduler closed before WindowSession: setAttached(true) closes cleanly without throwing.
+        run {
+            val clock = FakeClock()
+            val upstream = FrameScheduler(clock, clock, { clock.errors += it }, 64)
+            val window = createJvmWindowSession(clock, upstream)
+            val driver = AndroidWindowFrameDriver(window, Any(), initiallyAttached = false)
+            var closeCallbacks = 0
+            driver.onClose { closeCallbacks++ }
+            driver.requestFrame { }
+            upstream.close()
+            driver.setAttached(true) // must not crash on closed upstream WindowFrameChannel
+            assertTrue("replaying against closed upstream channel must close driver", driver.isClosed)
+            assertEquals(1, closeCallbacks)
+        }
+
+        // 4. Parent lifecycle admissionClosed() blocks setAttached(true) from re-arming.
+        run {
+            val clock = FakeClock()
+            val upstream = FrameScheduler(clock, clock, { clock.errors += it }, 64)
+            val window = createJvmWindowSession(clock, upstream)
+            val driver = AndroidWindowFrameDriver(window, Any(), initiallyAttached = false)
+            driver.requestFrame { }
+            // Simulate off-thread requestClose() marking admissionClosed without running owner close() yet.
+            val bg = Thread { window.requestClose() }
+            bg.start()
+            bg.join(5_000)
+            assertTrue(window.lifecycle().admissionClosed())
+            driver.setAttached(true)
+            assertFalse("setAttached(true) must not request a frame once admissionClosed", clock.hasFrame())
+            driver.close()
+            upstream.close()
+        }
+    }
+
+    @Test
+    fun windowFrameDriverAndOpenFrameDriverFactoriesArePubliclyAccessibleAndJvmStatic() {
         val driverClass = AndroidWindowFrameDriver::class.java
-        assertTrue(java.lang.reflect.Modifier.isPublic(driverClass.modifiers))
+        assertTrue(Modifier.isPublic(driverClass.modifiers))
         assertNotNull(driverClass.getMethod("isClosed"))
         assertNotNull(driverClass.getMethod("onClose", Function0::class.java))
         assertNotNull(driverClass.getMethod("setAttached", Boolean::class.javaPrimitiveType))
 
-        val companionClass = AndroidUiBinding.Companion::class.java
-        assertNotNull(
-            companionClass.getMethod(
-                "openFrameDriver",
-                io.github.jichuo1.meguviz.android.window.WindowSession::class.java,
-                android.view.View::class.java,
-            ),
+        val bindingClass = AndroidUiBinding::class.java
+        val staticOpen = bindingClass.getMethod("open", WindowSession::class.java, android.view.View::class.java)
+        assertTrue(Modifier.isStatic(staticOpen.modifiers))
+        val staticFrameView = bindingClass.getMethod("openFrameDriver", WindowSession::class.java, android.view.View::class.java)
+        assertTrue(Modifier.isStatic(staticFrameView.modifiers))
+        val staticFrameId = bindingClass.getMethod(
+            "openFrameDriver",
+            WindowSession::class.java,
+            Any::class.java,
+            Boolean::class.javaPrimitiveType,
         )
+        assertTrue(Modifier.isStatic(staticFrameId.modifiers))
+
+        val companionClass = AndroidUiBinding.Companion::class.java
+        assertNotNull(companionClass.getMethod("openFrameDriver", WindowSession::class.java, android.view.View::class.java))
         assertNotNull(
             companionClass.getMethod(
                 "openFrameDriver",
-                io.github.jichuo1.meguviz.android.window.WindowSession::class.java,
+                WindowSession::class.java,
                 Any::class.java,
                 Boolean::class.javaPrimitiveType,
             ),

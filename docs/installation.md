@@ -74,6 +74,18 @@ dependencyResolutionManagement {
 
 将 `meguvizUiRepository` 配置为本地 `build/repo/` 目录路径，依赖写法与 Central 一致。
 
+## R8 Full-Mode 消费者规则（`1.2.3`）
+
+在 AGP 9 R8 Full-Mode 下，以下 5 个模块已自带 `consumer-rules.pro` 随 AAR 自动合并，消费工程通常无需手工补写混淆规则：
+
+- **`:ui-core`**：隔离 `ChoreographerFrameDriver` 的 API 27 `LegacySlot` 与 API 33 `VsyncDriver` / `VsyncDelivery`，防止 R8 横向合并或收窄 `vsyncDriver` 字段类型。
+- **`:ui-widgets`**：保留 API 29+ 隔离辅助类 `ActivityCallbacksApi29`，防止内联或合并入 API 27–28 字节码路径。
+- **`:ui-frame-shared`**：隔离 `ChoreographerFrameSource` 的 `LegacySource` / `VsyncSource` / `VsyncSourceDelivery` 与 `delegate` 字段。
+- **`:ui-recycler`**：按原名保留 `ExecutionSlot.flags`（不加 `allowobfuscation`），满足 `AtomicIntegerFieldUpdater` 运行期按字面名解析。
+- **`:ui-text`**：按原名保留 `TextExecutionSlot.flags`，并隔离 API 28 / 31 / 33 辅助类 `Platform28` / `Platform31` / `Platform33`（`PrecomputedText`、`fontWeightAdjustment`、`LineBreakConfig`）。
+
+若工程额外启用了 `meguviz-ui-ref-bridge` 并通过反射构造自定义 `View`，在 AGP 9 R8 Full-Mode 下须由宿主为反射目标类显式保留 `<init>(Context)`（以及被反射查询的方法），详见 [Ref 桥指南](guides/bridges-ref.md)。
+
 ## 示例与主题
 
 - [standalone](../samples/standalone) 展示 Framework 控件、输入模型与 `ViewRestoration` 状态恢复。

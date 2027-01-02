@@ -75,6 +75,15 @@ fun interface OwnerThreadDispatcher {
 }
 
 private object SchedulerSupport {
+    const val RESERVED_TAIL_NANOS = 1_000_000L // fixed traversal/draw tail (VETO-3); see docs/guides/scheduler.md
+    const val ADAPTIVE_FAST_STEP_NANOS = 16_000L
+    const val ADAPTIVE_NEAR_DEADLINE_NANOS = 256_000L
+    const val ADAPTIVE_MAX_STRIDE = 4
+    const val SHRINK_TRIGGER_CAPACITY = 64
+    const val IDLE_FRAMES_TO_SHRINK = 64
+    const val SHRINK_TARGET_TABLE = 16
+    const val SHRINK_TARGET_SCRATCH = 32
+
     val SYSTEM_NANO_TIME: () -> Long = System::nanoTime
     val REJECTED_RESULTS: Array<SubmitResult.Rejected> =
         Array(RejectionReason.entries.size) { SubmitResult.Rejected(RejectionReason.entries[it]) }
@@ -83,6 +92,17 @@ private object SchedulerSupport {
         REJECTED_RESULTS[reason.ordinal]
 
     fun mixHash(hash: Int): Int = hash xor (hash ushr 16)
+
+    /** Saturating non-negative difference `target - started` (`0L` if `target <= started`, `Long.MAX_VALUE` on signed overflow). */
+    fun saturatingRemainingNanos(target: Long, started: Long): Long {
+        if (target <= started) return 0L
+        val diff = target - started
+        return if (diff < 0L) Long.MAX_VALUE else diff
+    }
+
+    @Suppress("DEPRECATION")
+    fun isFatal(error: Throwable): Boolean =
+        error is VirtualMachineError || error is ThreadDeath || error is LinkageError
 }
 
 /**
@@ -617,6 +637,81 @@ class UiScheduler(
             abandonedBelow?.let { abandonedBelow = it.copyOf(newCap) }
         }
 
+        fun capacity(): Int = slots.size.coerceAtLeast(table.size)
+
+        fun shrinkToInitial(targetCap: Int = SchedulerSupport.SHRINK_TARGET_TABLE) {
+            if (size != 0 || capacity() <= targetCap) return
+            shrinkTo(targetCap)
+        }
+
+        fun shrinkIfOversized(targetCap: Int = SchedulerSupport.SHRINK_TARGET_TABLE): Boolean {
+            val cap = capacity()
+            if (cap <= SchedulerSupport.SHRINK_TRIGGER_CAPACITY) return false
+            val s = size
+            if (s == 0) {
+                shrinkTo(targetCap)
+                return true
+            }
+            if (s >= (cap ushr 3)) return false
+            var newCap = targetCap
+            val minForLoad = s + (s ushr 1) + 1
+            while (newCap < minForLoad) newCap = newCap shl 1
+            if (newCap >= cap) return false
+            shrinkTo(newCap)
+            return true
+        }
+
+        private fun shrinkTo(newCap: Int) {
+            if (size == 0) {
+                table = IntArray(newCap)
+                tableMask = newCap - 1
+                tableGrowThreshold = (newCap ushr 1) + (newCap ushr 2)
+                slots = arrayOfNulls(newCap)
+                valids = arrayOfNulls(newCap)
+                actions = arrayOfNulls(newCap)
+                if (valueActions != null) valueActions = arrayOfNulls(newCap)
+                // Never null out payloads once allocated; rebuild to the shrunk size instead.
+                if (payloads != null) payloads = arrayOfNulls(newCap)
+                hashes = IntArray(newCap)
+                entryIds = LongArray(newCap)
+                if (revisions != null) revisions = LongArray(newCap)
+                if (abandonedBelow != null) abandonedBelow = LongArray(newCap)
+                usedEntries = 0
+                hasDirtyTable = false
+                lastIdx = -1
+                return
+            }
+            if (hasDirtyTable || usedEntries != size) compact()
+            val count = size
+            val newSlots = slots.copyOf(newCap)
+            val newValids = valids.copyOf(newCap)
+            val newActions = actions.copyOf(newCap)
+            val newHashes = hashes.copyOf(newCap)
+            val newEntryIds = entryIds.copyOf(newCap)
+            val newTable = IntArray(newCap)
+            val newMask = newCap - 1
+            for (i in 0 until count) {
+                var bucket = newHashes[i] and newMask
+                while (newTable[bucket] != 0) bucket = (bucket + 1) and newMask
+                newTable[bucket] = i + 1
+            }
+            table = newTable
+            tableMask = newMask
+            tableGrowThreshold = (newCap ushr 1) + (newCap ushr 2)
+            slots = newSlots
+            valids = newValids
+            actions = newActions
+            valueActions?.let { valueActions = it.copyOf(newCap) }
+            payloads?.let { payloads = it.copyOf(newCap) }
+            hashes = newHashes
+            entryIds = newEntryIds
+            revisions?.let { revisions = it.copyOf(newCap) }
+            abandonedBelow?.let { abandonedBelow = it.copyOf(newCap) }
+            usedEntries = count
+            hasDirtyTable = false
+            lastIdx = -1
+        }
+
         private fun growTable() {
             val newCap = table.size shl 1
             check(newCap > 0) { "State table hash capacity overflow" }
@@ -856,6 +951,35 @@ class UiScheduler(
             resize(newCap)
         }
 
+        fun capacity(): Int = actions.size
+
+        fun shrinkToInitial(targetCap: Int = SchedulerSupport.SHRINK_TARGET_TABLE) {
+            if (size != 0 || actions.size <= targetCap) return
+            valids = arrayOfNulls(targetCap)
+            actions = arrayOfNulls(targetCap)
+            if (batches != null) batches = arrayOfNulls(targetCap)
+            tokens = LongArray(targetCap)
+            head = 0
+            mask = targetCap - 1
+            modCount++
+        }
+
+        fun shrinkIfOversized(targetCap: Int = SchedulerSupport.SHRINK_TARGET_TABLE): Boolean {
+            val cap = actions.size
+            if (cap <= SchedulerSupport.SHRINK_TRIGGER_CAPACITY) return false
+            val s = size
+            if (s == 0) {
+                shrinkToInitial(targetCap)
+                return true
+            }
+            if (s >= (cap ushr 3)) return false
+            var newCap = targetCap
+            while (newCap < s) newCap = newCap shl 1
+            if (newCap >= cap) return false
+            resize(newCap)
+            return true
+        }
+
         private fun resize(newCap: Int) {
             val newValids = arrayOfNulls<(() -> Boolean)>(newCap)
             val newActions = arrayOfNulls<(() -> Unit)>(newCap)
@@ -913,6 +1037,20 @@ class UiScheduler(
             groupKeys.fill(null, 0, s)
             mark.fill(false, 0, s)
             size = 0
+        }
+
+        fun shrinkIfOversized(targetCap: Int = SchedulerSupport.SHRINK_TARGET_TABLE) {
+            if (size != 0 || capacity <= SchedulerSupport.SHRINK_TRIGGER_CAPACITY || capacity <= targetCap) return
+            keys = arrayOfNulls(targetCap)
+            ids = IntArray(targetCap)
+            head = IntArray(targetCap)
+            tail = IntArray(targetCap)
+            groupKeys = arrayOfNulls(targetCap)
+            groupBuckets = IntArray(targetCap)
+            mark = BooleanArray(targetCap)
+            capacity = targetCap
+            mask = targetCap - 1
+            growThreshold = (targetCap ushr 1) + (targetCap ushr 2)
         }
 
         fun groupId(key: Any): Int {
@@ -1028,6 +1166,18 @@ class UiScheduler(
             ringSize = 0
         }
 
+        fun shrinkIfOversized(targetCap: Int = SchedulerSupport.SHRINK_TARGET_TABLE) {
+            if (ringSize != 0) return
+            groups.shrinkIfOversized(targetCap)
+            if (next.size > SchedulerSupport.SHRINK_TRIGGER_CAPACITY) next = IntArray(targetCap)
+            if (groupRing.size > SchedulerSupport.SHRINK_TRIGGER_CAPACITY) {
+                groupRing = IntArray(targetCap)
+                ringMask = targetCap - 1
+                ringHead = 0
+                ringTail = 0
+            }
+        }
+
         fun pushGroupId(id: Int) {
             groupRing[ringTail] = id
             ringTail = (ringTail + 1) and ringMask
@@ -1093,6 +1243,8 @@ class UiScheduler(
     private var spareIndex: StateIndex? = null
     private var spareStates: StateTable? = null
     private var spareCommands: CommandQueue? = null
+    private var stateLowLoadFrames: Int = 0
+    private var cmdLowLoadFrames: Int = 0
     private var spareGroupSet: MutableSet<Any>? = null
     private var spareGroupList: MutableList<Any>? = null
     // Reusable outermost discardInvalid snapshot buffers (cleared in finally).
@@ -1148,7 +1300,7 @@ class UiScheduler(
     private var requested = 0L
     private var drained = 0L
 
-    val driverOwner: String = checkNotNull(driver).owner
+    val driverOwner: String = checkNotNull(driver) { "UiScheduler driver must not be null" }.owner
 
     /** Volatile so the asynchronous entry points can read it from producer threads. */
     @Volatile
@@ -1162,8 +1314,12 @@ class UiScheduler(
     init {
         assertOwner()
         require(driverOwner.isNotBlank()) { "A frame driver must declare its owner" }
-        require(stateCapacity > 0 && commandCapacity > 0)
-        require(maxOperationsPerFrame > 0 && maxFrameWorkNanos > 0)
+        require(stateCapacity > 0 && commandCapacity > 0) {
+            "stateCapacity ($stateCapacity) and commandCapacity ($commandCapacity) must be > 0"
+        }
+        require(maxOperationsPerFrame > 0 && maxFrameWorkNanos > 0) {
+            "maxOperationsPerFrame ($maxOperationsPerFrame) and maxFrameWorkNanos ($maxFrameWorkNanos) must be > 0"
+        }
     }
 
     private fun currentNanos(): Long = if (useSystemClock) System.nanoTime() else nanoTime()
@@ -1300,19 +1456,41 @@ class UiScheduler(
         assertOwner()
         if (state !== SchedulerState.ACTIVE) return reject(rejectionForState()!!)
         if (updates.isEmpty()) return reject(RejectionReason.EMPTY_BATCH)
+        var queuedAny = false
         var queuedNewSlot = false
-        for (i in updates.indices) {
-            val update = updates[i]
-            val result = enqueueState(update.slot, update.isValid, update.action)
-            if (result == null) {
-                requestIfNeeded()
-                return reject(RejectionReason.STATE_CAPACITY)
+        var primary: Throwable? = null
+        try {
+            for (i in updates.indices) {
+                val update: StateUpdate? = updates[i]
+                if (update == null) throw NullPointerException("updates[$i] must not be null")
+                val result = enqueueState(update.slot, update.isValid, update.action)
+                    ?: return reject(RejectionReason.STATE_CAPACITY)
+                queuedAny = true
+                accepted++
+                if (result === SubmitResult.Accepted) queuedNewSlot = true
             }
-            accepted++
-            if (result === SubmitResult.Accepted) queuedNewSlot = true
+            return if (queuedNewSlot) SubmitResult.Accepted else SubmitResult.Coalesced
+        } catch (failure: Throwable) {
+            primary = failure
+            throw failure
+        } finally {
+            if (queuedAny) {
+                try {
+                    requestIfNeeded()
+                } catch (requestFailure: Throwable) {
+                    val p = primary
+                    if (p != null) {
+                        if (SchedulerSupport.isFatal(requestFailure) && !SchedulerSupport.isFatal(p)) {
+                            requestFailure.addSuppressed(p)
+                            throw requestFailure
+                        }
+                        if (requestFailure !== p) p.addSuppressed(requestFailure)
+                    } else {
+                        throw requestFailure
+                    }
+                }
+            }
         }
-        requestIfNeeded()
-        return if (queuedNewSlot) SubmitResult.Accepted else SubmitResult.Coalesced
     }
 
     /**
@@ -1371,11 +1549,24 @@ class UiScheduler(
         val posted = try {
             scheduleHandoffDispatch(dispatcher)
         } catch (failure: Throwable) {
-            unwindRefusedState(
-                slot, entryIdx, wasCoalesced, prevIsValid, prevAction, prevRevision, revision,
-                dispatcher, epoch, verdict, retryDispatch = false,
-            )
-            throw failure
+            var toThrow = failure
+            try {
+                // Retry dispatch if concurrent producers piggybacked on our failed post().
+                unwindRefusedState(
+                    slot, entryIdx, wasCoalesced, prevIsValid, prevAction, prevRevision, revision,
+                    dispatcher, epoch, verdict, retryDispatch = true,
+                )
+            } catch (retryFailure: Throwable) {
+                if (retryFailure !== toThrow) {
+                    if (SchedulerSupport.isFatal(retryFailure) && !SchedulerSupport.isFatal(toThrow)) {
+                        retryFailure.addSuppressed(toThrow)
+                        toThrow = retryFailure
+                    } else {
+                        toThrow.addSuppressed(retryFailure)
+                    }
+                }
+            }
+            throw toThrow
         }
         if (!posted) {
             return unwindRefusedState(
@@ -1410,8 +1601,21 @@ class UiScheduler(
         val posted = try {
             scheduleHandoffDispatch(dispatcher)
         } catch (failure: Throwable) {
-            unwindRefusedCommand(token, dispatcher, epoch, retryDispatch = false)
-            throw failure
+            var toThrow = failure
+            try {
+                // Retry dispatch if concurrent producers piggybacked on our failed post().
+                unwindRefusedCommand(token, dispatcher, epoch, retryDispatch = true)
+            } catch (retryFailure: Throwable) {
+                if (retryFailure !== toThrow) {
+                    if (SchedulerSupport.isFatal(retryFailure) && !SchedulerSupport.isFatal(toThrow)) {
+                        retryFailure.addSuppressed(toThrow)
+                        toThrow = retryFailure
+                    } else {
+                        toThrow.addSuppressed(retryFailure)
+                    }
+                }
+            }
+            throw toThrow
         }
         if (!posted) {
             return unwindRefusedCommand(token, dispatcher, epoch, retryDispatch = true)
@@ -1728,7 +1932,14 @@ class UiScheduler(
         if (state !== SchedulerState.ACTIVE) return reject(rejectionForState()!!)
         if (operations.isEmpty()) return reject(RejectionReason.EMPTY_BATCH)
         if (operations.size > commandCapacity - pendingCommands) return reject(RejectionReason.COMMAND_CAPACITY)
-        return enqueueBatch(Batch(operations.toTypedArray<ScheduledOperation?>()))
+        val count = operations.size
+        val snapshot = arrayOfNulls<ScheduledOperation>(count)
+        for (i in 0 until count) {
+            val op: ScheduledOperation? = operations[i]
+            if (op == null) throw NullPointerException("operations[$i] must not be null")
+            snapshot[i] = op
+        }
+        return enqueueBatch(Batch(snapshot))
     }
 
     /** Convenience overload with the same admission, snapshot and FIFO contract as the list form. */
@@ -1737,8 +1948,13 @@ class UiScheduler(
         if (state !== SchedulerState.ACTIVE) return reject(rejectionForState()!!)
         if (operations.isEmpty()) return reject(RejectionReason.EMPTY_BATCH)
         if (operations.size > commandCapacity - pendingCommands) return reject(RejectionReason.COMMAND_CAPACITY)
-        val snapshot = arrayOfNulls<ScheduledOperation>(operations.size)
-        operations.copyInto(snapshot)
+        val count = operations.size
+        val snapshot = arrayOfNulls<ScheduledOperation>(count)
+        for (i in 0 until count) {
+            val op: ScheduledOperation? = operations[i]
+            if (op == null) throw NullPointerException("operations[$i] must not be null")
+            snapshot[i] = op
+        }
         return enqueueBatch(Batch(snapshot))
     }
 
@@ -1756,13 +1972,18 @@ class UiScheduler(
         if (state === SchedulerState.CLOSED || state === SchedulerState.FAULTED) return
         state = SchedulerState.PAUSED
         // A driver cancel that raises an Error must not skip the queue cleanup.
-        try { cancelFrame() } finally { if (clearPending) clearQueues() }
+        try { cancelFrame() } finally {
+            if (clearPending) clearQueues()
+            trimIdleMemory()
+        }
     }
 
     /** Resumes a [SchedulerState.PAUSED] scheduler, merges staged handoff work, and requests a frame if pending. */
     fun resume() {
         assertOwner()
-        check(state === SchedulerState.PAUSED) { "Only a paused scheduler can resume" }
+        check(state === SchedulerState.PAUSED) {
+            "Only a paused scheduler can resume (state=$state, thread=${Thread.currentThread().name})"
+        }
         state = SchedulerState.ACTIVE
         // Work staged before the pause was deliberately left queued; bring it in now.
         mergeHandoff(fromDispatch = false, requestFrame = false)
@@ -1772,7 +1993,9 @@ class UiScheduler(
     /** Caller must reconcile or rebuild actual state first. Failed operations are never retried. */
     fun recover() {
         assertOwner()
-        check(state === SchedulerState.FAULTED) { "Only a faulted scheduler can recover" }
+        check(state === SchedulerState.FAULTED) {
+            "Only a faulted scheduler can recover (state=$state, thread=${Thread.currentThread().name})"
+        }
         failure = null
         state = SchedulerState.ACTIVE
         mergeHandoff(fromDispatch = false, requestFrame = true)
@@ -2055,6 +2278,14 @@ class UiScheduler(
         state = SchedulerState.CLOSED
         try { cancelFrame() } finally {
             clearQueues()
+            synchronized(handoffLock) {
+                clearHandoffLocked()
+                spareHandoffStates = null
+                spareHandoffCommands = null
+                handoffStates?.shrinkToInitial(SchedulerSupport.SHRINK_TARGET_TABLE)
+                handoffCommands?.shrinkToInitial(SchedulerSupport.SHRINK_TARGET_TABLE)
+            }
+            trimIdleMemory()
             driver = null
         }
     }
@@ -2093,7 +2324,9 @@ class UiScheduler(
         requestingFrame = true
         requested++
         try {
-            val ticket = checkNotNull(driver).requestFrame(frameCallback)
+            val ticket = checkNotNull(driver) {
+                "UiScheduler driver is null (state=$state, thread=${Thread.currentThread().name})"
+            }.requestFrame(frameCallback)
             if (frameIdentity == identity) {
                 pendingTicket = ticket
             } else {
@@ -2128,6 +2361,8 @@ class UiScheduler(
         if (commandSweeps > 0) commands.compact()
         val fStates = states
         val fCommands = commands
+        val frameStateCount = fStates.size
+        val frameCommandCount = fCommands.size
         frameStates = fStates
         frameCommands = fCommands
         val index = if (fStates.isEmpty()) {
@@ -2146,17 +2381,23 @@ class UiScheduler(
         states = incomingStates
         commands = incomingCommands
         val started = currentNanos()
-        // A real platform deadline caps the work budget by the time left before it, minus a tail
-        // reserved for traversal/draw. An estimated or unknown deadline keeps the fixed budget.
-        val reservedTailNanos = 1_000_000L // traversal/draw tail; see docs/guides/scheduler.md
+        // Fixed 1ms tail (VETO-3): a real platform deadline caps the work budget by saturating
+        // remaining time minus reservedTailNanos; estimated/unknown deadlines keep maxFrameWorkNanos.
+        val reservedTailNanos = SchedulerSupport.RESERVED_TAIL_NANOS
         val deadline = if (budget.estimated) null else budget.deadlineNanos
         val workBudgetNanos = if (deadline == null) {
             maxFrameWorkNanos
         } else {
-            val remaining = deadline - started
+            val remaining = SchedulerSupport.saturatingRemainingNanos(deadline, started)
             if (remaining <= reservedTailNanos) 0L
             else minOf(remaining - reservedTailNanos, maxFrameWorkNanos)
         }
+        // VETO-3 & REV-4: adaptive clock stride [1, 4] is enabled strictly for the real system clock
+        // with a real (non-estimated) deadline; injected test clocks always read step-by-step.
+        val adaptiveClock = useSystemClock && deadline != null
+        var lastSample = started
+        var stride = 1
+        var sampleCountdown = 0
         try {
             if (workBudgetNanos > 0L) {
                 val maxOps = maxOperationsPerFrame
@@ -2164,13 +2405,57 @@ class UiScheduler(
                 if (index == null) {
                     if (fCommands.batches == null) {
                         while (state === SchedulerState.ACTIVE && operationCount < maxOps && fCommands.isNotEmpty()) {
-                            if (currentNanos() - started >= workBudgetNanos) break
+                            if (!adaptiveClock) {
+                                if (SchedulerSupport.saturatingRemainingNanos(currentNanos(), started) >= workBudgetNanos) break
+                            } else if (operationCount > 0) {
+                                if (sampleCountdown > 0) {
+                                    sampleCountdown--
+                                } else {
+                                    val now = System.nanoTime()
+                                    val elapsed = SchedulerSupport.saturatingRemainingNanos(now, started)
+                                    if (elapsed >= workBudgetNanos) break
+                                    val prevStep = SchedulerSupport.saturatingRemainingNanos(now, lastSample)
+                                    val remaining = workBudgetNanos - elapsed
+                                    lastSample = now
+                                    if (prevStep < SchedulerSupport.ADAPTIVE_FAST_STEP_NANOS &&
+                                        remaining > SchedulerSupport.ADAPTIVE_NEAR_DEADLINE_NANOS
+                                    ) {
+                                        stride = if (stride < SchedulerSupport.ADAPTIVE_MAX_STRIDE) stride + 1 else SchedulerSupport.ADAPTIVE_MAX_STRIDE
+                                        sampleCountdown = stride - 1
+                                    } else {
+                                        stride = 1
+                                        sampleCountdown = 0
+                                    }
+                                }
+                            }
                             applySingleCommand(fCommands)
                             operationCount++
                         }
                     } else {
                         while (state === SchedulerState.ACTIVE && operationCount < maxOps && fCommands.isNotEmpty()) {
-                            if (currentNanos() - started >= workBudgetNanos) break
+                            if (!adaptiveClock) {
+                                if (SchedulerSupport.saturatingRemainingNanos(currentNanos(), started) >= workBudgetNanos) break
+                            } else if (operationCount > 0) {
+                                if (sampleCountdown > 0) {
+                                    sampleCountdown--
+                                } else {
+                                    val now = System.nanoTime()
+                                    val elapsed = SchedulerSupport.saturatingRemainingNanos(now, started)
+                                    if (elapsed >= workBudgetNanos) break
+                                    val prevStep = SchedulerSupport.saturatingRemainingNanos(now, lastSample)
+                                    val remaining = workBudgetNanos - elapsed
+                                    lastSample = now
+                                    if (prevStep < SchedulerSupport.ADAPTIVE_FAST_STEP_NANOS &&
+                                        remaining > SchedulerSupport.ADAPTIVE_NEAR_DEADLINE_NANOS
+                                    ) {
+                                        stride = if (stride < SchedulerSupport.ADAPTIVE_MAX_STRIDE) stride + 1 else SchedulerSupport.ADAPTIVE_MAX_STRIDE
+                                        sampleCountdown = stride - 1
+                                    } else {
+                                        stride = 1
+                                        sampleCountdown = 0
+                                    }
+                                }
+                            }
                             applyCommand(fCommands)
                             operationCount++
                         }
@@ -2178,7 +2463,29 @@ class UiScheduler(
                     if (operationCount > 0) preferState = true
                 } else if (fCommands.isEmpty()) {
                     while (state === SchedulerState.ACTIVE && operationCount < maxOps && fStates.isNotEmpty()) {
-                        if (currentNanos() - started >= workBudgetNanos) break
+                        if (!adaptiveClock) {
+                            if (SchedulerSupport.saturatingRemainingNanos(currentNanos(), started) >= workBudgetNanos) break
+                        } else if (operationCount > 0) {
+                            if (sampleCountdown > 0) {
+                                sampleCountdown--
+                            } else {
+                                val now = System.nanoTime()
+                                val elapsed = SchedulerSupport.saturatingRemainingNanos(now, started)
+                                if (elapsed >= workBudgetNanos) break
+                                val prevStep = SchedulerSupport.saturatingRemainingNanos(now, lastSample)
+                                val remaining = workBudgetNanos - elapsed
+                                lastSample = now
+                                if (prevStep < SchedulerSupport.ADAPTIVE_FAST_STEP_NANOS &&
+                                    remaining > SchedulerSupport.ADAPTIVE_NEAR_DEADLINE_NANOS
+                                ) {
+                                    stride = if (stride < SchedulerSupport.ADAPTIVE_MAX_STRIDE) stride + 1 else SchedulerSupport.ADAPTIVE_MAX_STRIDE
+                                    sampleCountdown = stride - 1
+                                } else {
+                                    stride = 1
+                                    sampleCountdown = 0
+                                }
+                            }
+                        }
                         applyState(fStates, index)
                         operationCount++
                     }
@@ -2188,7 +2495,29 @@ class UiScheduler(
                         val stateWork = fStates.isNotEmpty()
                         val commandWork = fCommands.isNotEmpty()
                         if (!stateWork && !commandWork) break
-                        if (currentNanos() - started >= workBudgetNanos) break
+                        if (!adaptiveClock) {
+                            if (SchedulerSupport.saturatingRemainingNanos(currentNanos(), started) >= workBudgetNanos) break
+                        } else if (operationCount > 0) {
+                            if (sampleCountdown > 0) {
+                                sampleCountdown--
+                            } else {
+                                val now = System.nanoTime()
+                                val elapsed = SchedulerSupport.saturatingRemainingNanos(now, started)
+                                if (elapsed >= workBudgetNanos) break
+                                val prevStep = SchedulerSupport.saturatingRemainingNanos(now, lastSample)
+                                val remaining = workBudgetNanos - elapsed
+                                lastSample = now
+                                if (prevStep < SchedulerSupport.ADAPTIVE_FAST_STEP_NANOS &&
+                                    remaining > SchedulerSupport.ADAPTIVE_NEAR_DEADLINE_NANOS
+                                ) {
+                                    stride = if (stride < SchedulerSupport.ADAPTIVE_MAX_STRIDE) stride + 1 else SchedulerSupport.ADAPTIVE_MAX_STRIDE
+                                    sampleCountdown = stride - 1
+                                } else {
+                                    stride = 1
+                                    sampleCountdown = 0
+                                }
+                            }
+                        }
                         val takeState = stateWork && (!commandWork || preferState)
                         preferState = !takeState
                         if (takeState) applyState(fStates, index) else applyCommand(fCommands)
@@ -2223,6 +2552,9 @@ class UiScheduler(
             frameIndex = null
             overlappingStates = 0
             draining = false
+            if (state === SchedulerState.ACTIVE || state === SchedulerState.PAUSED) {
+                updateLowLoadHysteresis(frameStateCount, frameCommandCount)
+            }
             // If handoff leftovers stayed behind a previously full owner queue, pull them in now
             // that this drain freed capacity, before deciding whether another frame is needed.
             if (state === SchedulerState.ACTIVE && handoffHadLeftover) {
@@ -2581,5 +2913,89 @@ class UiScheduler(
         scratchCmdBatches = null
         scratchCmdTokens = LongArray(0)
         scratchCmdPositions = IntArray(0)
+        stateLowLoadFrames = 0
+        cmdLowLoadFrames = 0
+    }
+
+    /** Shrinks oversized idle tables and scratch arrays back to baseline (rebuilding payloads non-null). */
+    private fun trimIdleMemory() {
+        if (stateSweeps == 0 && !draining) {
+            states.shrinkIfOversized(SchedulerSupport.SHRINK_TARGET_TABLE)
+            spareStates?.shrinkIfOversized(SchedulerSupport.SHRINK_TARGET_TABLE)
+            spareIndex?.shrinkIfOversized(SchedulerSupport.SHRINK_TARGET_TABLE)
+            if (scratchStateSlots.size > SchedulerSupport.SHRINK_TRIGGER_CAPACITY) {
+                scratchStateSlots = arrayOfNulls(SchedulerSupport.SHRINK_TARGET_SCRATCH)
+            }
+            stateLowLoadFrames = 0
+        }
+        if (commandSweeps == 0 && !draining) {
+            commands.shrinkIfOversized(SchedulerSupport.SHRINK_TARGET_TABLE)
+            spareCommands?.shrinkIfOversized(SchedulerSupport.SHRINK_TARGET_TABLE)
+            if (scratchCmdValids.size > SchedulerSupport.SHRINK_TRIGGER_CAPACITY) {
+                scratchCmdValids = arrayOfNulls(SchedulerSupport.SHRINK_TARGET_SCRATCH)
+                scratchCmdTokens = LongArray(SchedulerSupport.SHRINK_TARGET_SCRATCH)
+                scratchCmdPositions = IntArray(SchedulerSupport.SHRINK_TARGET_SCRATCH)
+                if (scratchCmdBatches != null) {
+                    scratchCmdBatches = arrayOfNulls(SchedulerSupport.SHRINK_TARGET_SCRATCH)
+                }
+            }
+            cmdLowLoadFrames = 0
+        }
+    }
+
+    /** Hysteresis shrinking after 64 consecutive low-load/empty frames when capacity exceeds 64. */
+    private fun updateLowLoadHysteresis(frameStateCount: Int, frameCommandCount: Int) {
+        if (stateSweeps == 0) {
+            val stateCap = maxOf(
+                states.capacity(),
+                spareStates?.capacity() ?: 0,
+                scratchStateSlots.size,
+            )
+            val stateLoad = maxOf(frameStateCount, states.size)
+            if (stateCap > SchedulerSupport.SHRINK_TRIGGER_CAPACITY &&
+                (stateLoad == 0 || stateLoad < (stateCap ushr 3))
+            ) {
+                stateLowLoadFrames++
+                if (stateLowLoadFrames >= SchedulerSupport.IDLE_FRAMES_TO_SHRINK) {
+                    states.shrinkIfOversized(SchedulerSupport.SHRINK_TARGET_TABLE)
+                    spareStates?.shrinkIfOversized(SchedulerSupport.SHRINK_TARGET_TABLE)
+                    spareIndex?.shrinkIfOversized(SchedulerSupport.SHRINK_TARGET_TABLE)
+                    if (scratchStateSlots.size > SchedulerSupport.SHRINK_TRIGGER_CAPACITY) {
+                        scratchStateSlots = arrayOfNulls(SchedulerSupport.SHRINK_TARGET_SCRATCH)
+                    }
+                    stateLowLoadFrames = 0
+                }
+            } else {
+                stateLowLoadFrames = 0
+            }
+        }
+        if (commandSweeps == 0) {
+            val cmdCap = maxOf(
+                commands.capacity(),
+                spareCommands?.capacity() ?: 0,
+                scratchCmdValids.size,
+            )
+            val cmdLoad = maxOf(frameCommandCount, commands.size)
+            if (cmdCap > SchedulerSupport.SHRINK_TRIGGER_CAPACITY &&
+                (cmdLoad == 0 || cmdLoad < (cmdCap ushr 3))
+            ) {
+                cmdLowLoadFrames++
+                if (cmdLowLoadFrames >= SchedulerSupport.IDLE_FRAMES_TO_SHRINK) {
+                    commands.shrinkIfOversized(SchedulerSupport.SHRINK_TARGET_TABLE)
+                    spareCommands?.shrinkIfOversized(SchedulerSupport.SHRINK_TARGET_TABLE)
+                    if (scratchCmdValids.size > SchedulerSupport.SHRINK_TRIGGER_CAPACITY) {
+                        scratchCmdValids = arrayOfNulls(SchedulerSupport.SHRINK_TARGET_SCRATCH)
+                        scratchCmdTokens = LongArray(SchedulerSupport.SHRINK_TARGET_SCRATCH)
+                        scratchCmdPositions = IntArray(SchedulerSupport.SHRINK_TARGET_SCRATCH)
+                        if (scratchCmdBatches != null) {
+                            scratchCmdBatches = arrayOfNulls(SchedulerSupport.SHRINK_TARGET_SCRATCH)
+                        }
+                    }
+                    cmdLowLoadFrames = 0
+                }
+            } else {
+                cmdLowLoadFrames = 0
+            }
+        }
     }
 }
