@@ -394,6 +394,9 @@ class LumenUiBridgeContractTest {
         val detachListenersField = UiSession::class.java
             .getDeclaredField("detachListeners")
             .apply { isAccessible = true }
+        val reattachListenersField = UiSession::class.java
+            .getDeclaredField("reattachListeners")
+            .apply { isAccessible = true }
 
         // 1. Borrowed session (ownsSession = false): does NOT register onDetach and never calls pause().
         run {
@@ -404,6 +407,7 @@ class LumenUiBridgeContractTest {
             val bridge = LumenUiBridge(session, borrowedLumen, ownsSession = false)
             try {
                 assertNull("ownsSession=false must not subscribe to ui.onDetach", detachListenersField.get(session))
+                assertNull("ownsSession=false must not subscribe to ui.onReattach", reattachListenersField.get(session))
                 // If pause() were called on unpaused borrowedLumen on pure JVM it would hit Looper stub and throw.
                 session.detach()
                 bridge.close()
@@ -421,13 +425,33 @@ class LumenUiBridgeContractTest {
             val bridge = LumenUiBridge(session, ownedLumen, ownsSession = true)
             try {
                 val listeners = detachListenersField.get(session) as List<*>
+                val reattachListeners = reattachListenersField.get(session) as List<*>
                 assertEquals(1, listeners.size)
+                assertEquals(1, reattachListeners.size)
                 // Invoking session.detach() calls ownedLumen.pause(), which reaches checkMain() -> JVM Looper stub.
                 org.junit.Assert.assertThrows(RuntimeException::class.java) { session.detach() }
+                // Because pause() threw, pausedByDetach remains false so reattach() does not call resume().
+                val pausedByDetachField = LumenUiBridge::class.java.getDeclaredField("pausedByDetach")
+                    .apply { isAccessible = true }
+                assertTrue(!pausedByDetachField.getBoolean(bridge))
+                session.reattach()
+                // Simulate a successful detach pause: reattach() clears pausedByDetach and invokes ownedLumen.resume() (hits JVM Looper stub).
+                org.junit.Assert.assertThrows(RuntimeException::class.java) { session.detach() }
+                pausedByDetachField.setBoolean(bridge, true)
+                org.junit.Assert.assertThrows(RuntimeException::class.java) { session.reattach() }
+                assertTrue(!pausedByDetachField.getBoolean(bridge))
+                // Mark hostPaused=true: detach must skip calling ownedLumen.pause() and leave pausedByDetach false.
+                val hostPausedField = LumenUiBridge::class.java.getDeclaredField("hostPaused")
+                    .apply { isAccessible = true }
+                hostPausedField.setBoolean(bridge, true)
+                session.detach()
+                assertTrue(!pausedByDetachField.getBoolean(bridge))
+                session.reattach()
                 // Mark closed before bridge.close() so ownedLumen.close() returns cleanly on JVM stub.
                 lumenClosedField.setBoolean(ownedLumen, true)
                 bridge.close()
                 assertTrue("bridge.close() must unsubscribe detach listener", listeners.isEmpty())
+                assertTrue("bridge.close() must unsubscribe reattach listener", reattachListeners.isEmpty())
             } finally {
                 session.close()
             }

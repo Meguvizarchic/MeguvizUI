@@ -528,4 +528,44 @@ class UiPrewarmerTest {
         assertEquals(0, queue.pendingCount)
         assertEquals(0, driver.pendingCount)
     }
+
+    @Test fun checkSchedulerIgnoresAsyncHandoffDropButReschedulesAfterOwnerClearQueues() {
+        val asyncDriver = VirtualFrameDriver()
+        val asyncScheduler = UiScheduler(
+            driver = asyncDriver,
+            assertOwner = {},
+            dispatcher = io.github.jichuo1.meguviz.ui.scheduler.OwnerThreadDispatcher { true },
+        )
+        try {
+            val queue = UiPrewarmer(asyncScheduler, {}, maxUnitNanos = Long.MAX_VALUE)
+            assertEquals(PrewarmSubmission.Accepted, queue.submit(work()))
+            assertEquals(1, asyncScheduler.pendingCommandCount)
+            val epochBefore = asyncScheduler.ownerQueueClearEpoch
+
+            // Stage async work and simulate clearHandoffLocked() advancing releasedOperations without clearing owner queues.
+            assertEquals(
+                io.github.jichuo1.meguviz.ui.scheduler.SubmitResult.Accepted,
+                asyncScheduler.submitStateAsync("bg-slot") {},
+            )
+            val clearHandoff = UiScheduler::class.java.getDeclaredMethod("dropHandoff").apply { isAccessible = true }
+            val releasedBefore = asyncScheduler.counters.releasedOperations
+            clearHandoff.invoke(asyncScheduler)
+            assertTrue("handoff drop advances releasedOperations", asyncScheduler.counters.releasedOperations > releasedBefore)
+            assertEquals("handoff drop must not advance ownerQueueClearEpoch", epochBefore, asyncScheduler.ownerQueueClearEpoch)
+            assertTrue(queue.checkScheduler())
+            assertEquals("checkScheduler must not duplicate the live prewarm command", 1, asyncScheduler.pendingCommandCount)
+
+            // Owner queue clear (pause(clearPending = true)) MUST advance ownerQueueClearEpoch and trigger reschedule.
+            asyncScheduler.pause(clearPending = true)
+            assertTrue(asyncScheduler.ownerQueueClearEpoch > epochBefore)
+            assertEquals(0, asyncScheduler.pendingCommandCount)
+            asyncScheduler.resume()
+            assertTrue(queue.checkScheduler())
+            assertEquals(1, asyncScheduler.pendingCommandCount)
+            asyncDriver.tick()
+            assertEquals(listOf("ready"), events)
+        } finally {
+            asyncScheduler.close()
+        }
+    }
 }

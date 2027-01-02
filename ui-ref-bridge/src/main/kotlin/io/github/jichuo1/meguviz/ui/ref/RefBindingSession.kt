@@ -24,8 +24,31 @@ import io.github.jichuo1.meguviz.ui.ViewRef
 import io.github.jichuo1.meguviz.ui.scheduler.ScheduledOperation
 
 private object RefBridgeSupport {
+    const val MAX_METHOD_PLAN_CACHE = 64
     val ALWAYS_VALID: () -> Boolean = { true }
     val EMPTY_ARGUMENTS: Array<Any?> = emptyArray()
+    private val methodPlanCaches = java.util.WeakHashMap<RefBindingSession, LinkedHashMap<QuerySpec, MethodPlan>>()
+
+    fun cachedMethodPlan(session: RefBindingSession, query: QuerySpec): MethodPlan? =
+        synchronized(methodPlanCaches) { methodPlanCaches[session]?.get(query) }
+
+    fun cacheMethodPlan(session: RefBindingSession, query: QuerySpec, plan: MethodPlan) {
+        synchronized(methodPlanCaches) {
+            val cache = methodPlanCaches.getOrPut(session) { LinkedHashMap(16, 0.75f, true) }
+            cache[query] = plan
+            if (cache.size > MAX_METHOD_PLAN_CACHE) {
+                val eldest = cache.entries.iterator()
+                if (eldest.hasNext()) {
+                    eldest.next()
+                    eldest.remove()
+                }
+            }
+        }
+    }
+
+    fun clearMethodPlans(session: RefBindingSession) {
+        synchronized(methodPlanCaches) { methodPlanCaches.remove(session)?.clear() }
+    }
 
     @Suppress("DEPRECATION")
     fun isFatal(error: Throwable): Boolean =
@@ -123,9 +146,7 @@ class RefBindingSession internal constructor(
             // avoid O(K * Q) queue rescans on subtree teardown while keeping explicit lease.close()
             // invalidation immediate.
             checkNotNull(ui) { "Use attach for View bindings" }.onRelease(ref) {
-                val previous = suppressInvalidation
-                suppressInvalidation = true
-                try { lease.close() } finally { suppressInvalidation = previous }
+                withSuppressedInvalidation { lease.close() }
             }
         } catch (failure: Throwable) {
             var combined: Throwable = failure
@@ -138,6 +159,12 @@ class RefBindingSession internal constructor(
     internal fun <T : Any> receiver(value: T, valid: () -> Boolean = RefBridgeSupport.ALWAYS_VALID): ReceiverLease<T> {
         activeScope()
         return ReceiverLease(this, value, valid).also(owned::add)
+    }
+
+    private fun withSuppressedInvalidation(block: () -> Unit) {
+        val previous = suppressInvalidation
+        suppressInvalidation = true
+        try { block() } finally { suppressInvalidation = previous }
     }
 
     internal fun released(value: AutoCloseable) {
@@ -154,6 +181,7 @@ class RefBindingSession internal constructor(
         if (isClosed) return
         checkOwner?.invoke()
         codeScope = null
+        RefBridgeSupport.clearMethodPlans(this)
         val callbacks = owned.toList(); owned.clear()
         val invalidate = onInvalidated
         onInvalidated = null
@@ -247,8 +275,16 @@ internal class ReceiverLease<T : Any>(
 
     fun method(query: QuerySpec): RefMethodHandle {
         val scope = validateAndScope()
-        val plan = scope.bindMethod(scope.resolve(query).requireSingle())
-        validateAndScope()
+        val currentOwner = checkNotNull(owner) { "Receiver lease is closed: the lease (or its Ref binding session) was released before use. Take a new lease." }
+        val cached = RefBridgeSupport.cachedMethodPlan(currentOwner, query)
+        val plan = if (cached != null) {
+            cached
+        } else {
+            val resolved = scope.bindMethod(scope.resolve(query).requireSingle())
+            validateAndScope()
+            RefBridgeSupport.cacheMethodPlan(currentOwner, query, resolved)
+            resolved
+        }
         return RefMethodHandle(this, plan).also(methods::add)
     }
 

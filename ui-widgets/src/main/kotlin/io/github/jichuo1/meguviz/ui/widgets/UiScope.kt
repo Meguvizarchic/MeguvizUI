@@ -77,12 +77,16 @@ private object ActivityCallbacksApi29 {
 }
 
 /**
- * Weakly-referenced destroy observer registered on the Activity (API 29+) or Application (API 27-28)
- * and actively unregistered on either `onActivityDestroyed` or explicit `UiScope`/`UiSession.close()`,
- * preventing strong Activity/FrameLayout retention when callers close a scope before destruction.
- * Holds weak references to [activity], [scope], and [session] so [onActivityDestroyed] closes the
- * session directly even if [scope] were no longer strongly referenced, without forming a strong
- * Activity reference cycle.
+ * Destroy/lifecycle observer registered on the Activity (API 29+) or Application (API 27-28)
+ * and actively unregistered on either `onActivityDestroyed` or explicit `UiScope`/`UiSession.close()`.
+ *
+ * - On API 29+, registration lives on the `Activity` itself, so [retainedScope] strongly anchors
+ *   [UiScope] for as long as the Activity stays alive and open—eliminating the isolated GC cycle
+ *   when callers drop the local [UiScope] reference. Both `onActivityDestroyed` and `close()` clear
+ *   [retainedScope] and unregister immediately (zero leak).
+ * - On API 27–28, registration lives on the `Application`, so all references on this hook stay weak
+ *   (never leaking an Activity from the Application) and [UiScope] is anchored instead via a
+ *   private view tag (`R.id.meguviz_ui_scope_anchor`) on [UiScope.root], cleared on cleanup.
  */
 private class ActivityDestroyHook(
     activity: Activity,
@@ -91,21 +95,49 @@ private class ActivityDestroyHook(
     private val activityRef = WeakReference(activity)
     private val scopeRef = WeakReference(scope)
     private val sessionRef = WeakReference(scope.session)
+    private var rootRef: WeakReference<FrameLayout>? = null
+    private var retainedScope: UiScope? = null
+    private var hasRootAnchor = false
     private var registeredApplication: Application? = null
     private var registeredOnActivity = false
     private var unregistered = false
     private var autoPausedByLifecycle = false
 
-    fun register(activity: Activity) {
+    fun register(activity: Activity, scope: UiScope) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             ActivityCallbacksApi29.register(activity, this)
             registeredOnActivity = true
+            retainForActivity(scope)
         } else {
             val app = activity.application
             if (app != null) {
                 app.registerActivityLifecycleCallbacks(this)
                 registeredApplication = app
             }
+            retainOnRoot(scope)
+        }
+    }
+
+    fun retainForActivity(scope: UiScope) {
+        retainedScope = scope
+    }
+
+    fun retainOnRoot(scope: UiScope) {
+        val root = scope.root
+        root.setTag(R.id.meguviz_ui_scope_anchor, scope)
+        rootRef = WeakReference(root)
+        hasRootAnchor = true
+    }
+
+    private fun releaseRetention() {
+        val retained = retainedScope
+        retainedScope = null
+        if (hasRootAnchor) {
+            hasRootAnchor = false
+            val root = rootRef?.get() ?: retained?.root ?: scopeRef.get()?.root
+            rootRef?.clear()
+            rootRef = null
+            root?.setTag(R.id.meguviz_ui_scope_anchor, null)
         }
     }
 
@@ -113,10 +145,11 @@ private class ActivityDestroyHook(
         if (unregistered) return
         unregistered = true
         autoPausedByLifecycle = false
+        val expectedScope = retainedScope ?: scopeRef.get()
+        releaseRetention()
         val activity = activityRef.get()
         if (activity != null) {
             val existing = OpenedScopes.map[activity]?.get()
-            val expectedScope = scopeRef.get()
             val expectedSession = sessionRef.get()
             if (existing != null && (existing === expectedScope || (expectedSession != null && existing.session === expectedSession))) {
                 OpenedScopes.map.remove(activity)
@@ -144,8 +177,8 @@ private class ActivityDestroyHook(
             sessionRef.clear()
             return
         }
-        val scope = scopeRef.get()
-        val session = sessionRef.get()
+        val scope = retainedScope ?: scopeRef.get()
+        val session = scope?.session ?: sessionRef.get()
         try {
             unregister()
             if (scope != null) {
@@ -192,8 +225,10 @@ private class ActivityDestroyHook(
  * over that root, and closes the session when the Activity is destroyed. No `onDestroy` needed.
  *
  * - **Idempotent**: calling this again on the same Activity returns the same open scope while the
- *   session stays live (the session's `onClose` hook keeps [UiScope] reachable without forming a
- *   strong Activity cycle).
+ *   session stays live. On API 29+, the `Activity`-scoped lifecycle hook strongly anchors [UiScope]
+ *   while open (cleared and unregistered on `onActivityDestroyed` or `close()`); on API 27–28, the
+ *   `Application`-scoped hook stays weak (no Activity leak) and [UiScope] is anchored instead via a
+ *   private view tag (`R.id.meguviz_ui_scope_anchor`) on [UiScope.root], cleared on cleanup.
  * - **Misuse throws**: a non-main thread or an already destroyed Activity raises instead of returning
  *   a session nobody closes.
  * - **No AndroidX**: this is the framework `Activity` extension, so a plain `android.app.Activity`
@@ -217,19 +252,12 @@ fun Activity.openMeguvizUi(): UiScope {
     }
     val scope = UiScope(UiSession(CreationEnvironment(this)), FrameLayout(this))
     val hook = ActivityDestroyHook(this, scope)
-    // Keep UiScope reachable for as long as the session remains open without creating a strong
-    // Activity -> Hook -> Scope cycle; cleared as soon as the session closes.
-    var retainedScope: UiScope? = scope
     try {
-        hook.register(this)
+        hook.register(this, scope)
         scope.session.onClose {
-            if (retainedScope != null) {
-                retainedScope = null
-            }
             hook.unregister()
         }
     } catch (failure: Throwable) {
-        retainedScope = null
         try { hook.unregister() } catch (cleanup: Throwable) { if (cleanup !== failure) failure.addSuppressed(cleanup) }
         try { scope.close() } catch (cleanup: Throwable) { if (cleanup !== failure) failure.addSuppressed(cleanup) }
         throw failure

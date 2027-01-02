@@ -9,7 +9,6 @@
 package io.github.jichuo1.meguviz.ui.prewarm
 
 import io.github.jichuo1.meguviz.ui.UiSession
-import io.github.jichuo1.meguviz.ui.scheduler.SchedulerCounters
 import io.github.jichuo1.meguviz.ui.scheduler.SchedulerState
 import io.github.jichuo1.meguviz.ui.scheduler.SubmitResult
 import io.github.jichuo1.meguviz.ui.scheduler.UiScheduler
@@ -189,11 +188,11 @@ class UiPrewarmer(
         assertOwner()
         if (scheduler.state == SchedulerState.ACTIVE) {
             if (scheduled && running == null) {
-                // Coalesces, applies, and stale sweeps all preserve clearedOperations(); only
-                // clearQueues() (pause(clearPending=true) or fault) advances it while our command
-                // is queued, so checking it detects loss in O(1) without sweeping the scheduler.
+                // Only clearQueues() (pause(clearPending=true), fault, or close) advances
+                // ownerQueueClearEpoch; async handoff drops, coalesces, applies, and stale sweeps
+                // never trigger a false positive in O(1).
                 val commandStillQueued = scheduler.pendingCommandCount > 0 &&
-                    clearedOperations(scheduler.counters) == scheduledClearedBaseline
+                    scheduler.ownerQueueClearEpoch == scheduledClearedBaseline
                 if (!commandStillQueued) {
                     scheduled = false
                     advanceGeneration()
@@ -230,9 +229,6 @@ class UiPrewarmer(
         failure?.let { throw it }
     }
 
-    private fun clearedOperations(counters: SchedulerCounters): Long =
-        counters.releasedOperations - counters.coalescedStates - counters.appliedOperations - counters.staleOperations
-
     private fun advanceGeneration(): Long {
         var next = ++scheduledGeneration
         if (next == 0L) next = ++scheduledGeneration
@@ -257,7 +253,7 @@ class UiPrewarmer(
             advanceGeneration()
             return false
         }
-        scheduledClearedBaseline = clearedOperations(scheduler.counters)
+        scheduledClearedBaseline = scheduler.ownerQueueClearEpoch
         return true
     }
 

@@ -228,7 +228,9 @@ class ChoreographerFrameDriver : UiFrameDriver {
  */
 private object MainVsyncHub {
     private const val MAX_RETAINED_EXTRAS = 16
+    private const val MAX_SUPPRESSED = 8
     private val hubs = HashMap<Looper, LooperHub>()
+    @Volatile
     private var mainLooperRef: Looper? = null
     private var activeMainHub: LooperHub? = null
     private var spareMainHub: LooperHub? = null
@@ -236,7 +238,7 @@ private object MainVsyncHub {
     private fun resolveMainLooper(): Looper? =
         mainLooperRef ?: try {
             Looper.getMainLooper()?.also { mainLooperRef = it }
-        } catch (_: Throwable) {
+        } catch (_: RuntimeException) {
             null
         }
 
@@ -325,10 +327,10 @@ private object MainVsyncHub {
         if (current === next) return current
         val promote = (isFatal(next) && !isFatal(current)) || (next is Error && current !is Error)
         return if (promote) {
-            next.addSuppressed(current)
+            if (next.suppressed.size < MAX_SUPPRESSED) next.addSuppressed(current)
             next
         } else {
-            current.addSuppressed(next)
+            if (current.suppressed.size < MAX_SUPPRESSED) current.addSuppressed(next)
             current
         }
     }
@@ -482,15 +484,17 @@ private object MainVsyncHub {
                 }
 
                 var failure: Throwable? = null
+                var fatalAborted = false
                 if (firstCb != null && firstT != null && !firstT.canceled) {
                     firstT.canceled = true
                     try {
                         firstCb(budget)
                     } catch (error: Throwable) {
                         failure = combineFailure(failure, error)
+                        if (isFatal(error)) fatalAborted = true
                     }
                 }
-                if (extras != null && extraTs != null) {
+                if (!fatalAborted && extras != null && extraTs != null) {
                     for (i in 0 until count) {
                         val ticket = extraTs[i]
                         val cb = extras[i]
@@ -502,6 +506,7 @@ private object MainVsyncHub {
                                 cb(budget)
                             } catch (error: Throwable) {
                                 failure = combineFailure(failure, error)
+                                if (isFatal(error)) break
                             }
                         }
                     }

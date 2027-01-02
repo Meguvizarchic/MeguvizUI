@@ -68,4 +68,44 @@ class RefBindingHardeningTest {
             assertEquals(0, binding.retainedHandleCount)
         }
     }
+
+    @Test
+    fun methodPlanCacheReusesResolvedPlanClearsOnCloseAndLeaseCloseBatchesInvalidationOnce() {
+        CodeScope.open(Target::class.java.classLoader).use { code ->
+            var invalidations = 0
+            val binding = RefBindingSession(code, {}, invalidated = { invalidations++ })
+            val target = Target()
+            val lease = binding.receiver(target)
+            val pingQuery = QuerySpec.builder(Target::class.java, MemberKind.METHOD).name("ping").build()
+            val sumQuery = QuerySpec.builder(Target::class.java, MemberKind.METHOD)
+                .name("sum").parameters(Integer.TYPE, Integer.TYPE).build()
+
+            val ping1 = lease.method(pingQuery)
+            val diagAfterFirst = code.diagnostics()
+            val ping2 = lease.method(pingQuery)
+            val diagAfterSecond = code.diagnostics()
+            assertEquals(diagAfterFirst["lookups"], diagAfterSecond["lookups"])
+            assertEquals(diagAfterFirst["candidateChecks"], diagAfterSecond["candidateChecks"])
+
+            val supportClass = Class.forName("io.github.jichuo1.meguviz.ui.ref.RefBridgeSupport")
+            val supportInstance = supportClass.getDeclaredField("INSTANCE").apply { isAccessible = true }.get(null)
+            val cachesField = supportClass.getDeclaredField("methodPlanCaches").apply { isAccessible = true }
+            val caches = cachesField.get(supportInstance) as Map<*, *>
+            assertEquals(1, (caches[binding] as Map<*, *>).size)
+
+            val sum = lease.method(sumQuery)
+            assertEquals(2, (caches[binding] as Map<*, *>).size)
+            ping1.invoke()
+            ping2.invoke()
+            assertEquals(2, target.pings)
+            assertEquals(5, sum.invoke(2, 3))
+
+            invalidations = 0
+            lease.close()
+            assertEquals("closing a lease with multiple methods must invalidate at most once", 1, invalidations)
+
+            binding.close()
+            assertEquals(null, caches[binding])
+        }
+    }
 }

@@ -42,6 +42,9 @@ class LumenUiBridge(private val ui: UiSession, lumen: LumenSurfaceSession, priva
     private val registrations = LinkedHashSet<AutoCloseable>()
     private val releaseHandles = IdentityHashMap<AutoCloseable, AutoCloseable>()
     private var detachSubscription: AutoCloseable? = null
+    private var reattachSubscription: AutoCloseable? = null
+    private var hostPaused = false
+    private var pausedByDetach = false
     private val removeRegistration: (AutoCloseable) -> Unit = { reg ->
         registrations.remove(reg)
         releaseHandles.remove(reg)?.close()
@@ -49,15 +52,32 @@ class LumenUiBridge(private val ui: UiSession, lumen: LumenSurfaceSession, priva
 
     init {
         var detachHandle: AutoCloseable? = null
+        var reattachHandle: AutoCloseable? = null
         try {
             if (ownsSession) {
-                detachHandle = ui.onDetach { this.lumen?.pause() }
+                detachHandle = ui.onDetach {
+                    val engine = this.lumen ?: return@onDetach
+                    if (!engine.isClosed && !hostPaused && !pausedByDetach && !engine.diagnostics().paused) {
+                        engine.pause()
+                        pausedByDetach = true
+                    }
+                }
+                reattachHandle = ui.onReattach {
+                    if (pausedByDetach) {
+                        pausedByDetach = false
+                        val engine = this.lumen ?: return@onReattach
+                        if (!engine.isClosed) engine.resume()
+                    }
+                }
             }
             ui.onClose { close() }
             detachSubscription = detachHandle
+            reattachSubscription = reattachHandle
         } catch (failure: Throwable) {
             this.lumen = null
-            var combined = LumenBridgeSupport.rollbackCloseable(failure, detachHandle)
+            pausedByDetach = false
+            var combined = LumenBridgeSupport.rollbackCloseable(failure, reattachHandle)
+            combined = LumenBridgeSupport.rollbackCloseable(combined, detachHandle)
             if (ownsSession) {
                 combined = LumenBridgeSupport.rollbackCloseable(combined, lumen)
             }
@@ -190,6 +210,8 @@ class LumenUiBridge(private val ui: UiSession, lumen: LumenSurfaceSession, priva
         ui.assertOwner()
         check(ownsSession) { "Cannot pause a borrowed LumenSurfaceSession (ownsSession=false)" }
         checkNotNull(lumen) { "Lumen bridge closed: cannot pause() after close()" }.pause()
+        hostPaused = true
+        pausedByDetach = false
     }
 
     /** Resumes the owned [LumenSurfaceSession]. Refused when [ownsSession] is `false`. */
@@ -197,6 +219,8 @@ class LumenUiBridge(private val ui: UiSession, lumen: LumenSurfaceSession, priva
         ui.assertOwner()
         check(ownsSession) { "Cannot resume a borrowed LumenSurfaceSession (ownsSession=false)" }
         checkNotNull(lumen) { "Lumen bridge closed: cannot resume() after close()" }.resume()
+        hostPaused = false
+        pausedByDetach = false
     }
 
     /**
@@ -207,10 +231,15 @@ class LumenUiBridge(private val ui: UiSession, lumen: LumenSurfaceSession, priva
         ui.assertOwner()
         val engine = lumen ?: return
         lumen = null
+        hostPaused = false
+        pausedByDetach = false
         val detachSub = detachSubscription
         detachSubscription = null
+        val reattachSub = reattachSubscription
+        reattachSubscription = null
         val active = if (registrations.isEmpty()) emptyList() else registrations.toList().also { registrations.clear() }
-        var failure = LumenBridgeSupport.rollbackCloseable(null, detachSub)
+        var failure = LumenBridgeSupport.rollbackCloseable(null, reattachSub)
+        failure = LumenBridgeSupport.rollbackCloseable(failure, detachSub)
         val closeFailure = LumenBridgeSupport.closeAllReversed(active, if (ownsSession) engine else null)
         if (closeFailure != null) {
             failure = LumenBridgeSupport.combineFailure(failure, closeFailure)

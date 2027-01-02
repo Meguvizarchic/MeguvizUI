@@ -574,4 +574,177 @@ class SessionRestorationRegistryWave2Test {
             session.close()
         }
     }
+
+    @Test
+    @Suppress("UNCHECKED_CAST")
+    fun viewRestorationPreservesUnappliedEntriesAndRemovesAlreadyAppliedOnesOnMidLoopInterrupt() {
+        val session = newSession()
+        try {
+            val vto = newStubVto()
+            val root = newFakeView(vto)
+            val component = ComponentType("test.view", View::class.java)
+            val firstView = newFakeView(vto)
+            val secondView = newFakeView(vto)
+            val firstRef = registerFake(session, firstView, "first", component)
+            val secondRef = registerFake(session, secondView, "second", component)
+            val firstId = NodeIdentity("first", component.id, component.schema)
+            val secondId = NodeIdentity("second", component.id, component.schema)
+            val deferredId = NodeIdentity("deferred", component.id, component.schema)
+            val snapshot = RestorationSnapshot(
+                ids = mapOf(firstId to 101, secondId to 102, deferredId to 103),
+                presentation = mapOf(
+                    firstId to ViewPresentation(focused = false, scrollX = 12, scrollY = 34, selectionStart = null, selectionEnd = null),
+                    secondId to ViewPresentation(focused = false, scrollX = 56, scrollY = 78, selectionStart = null, selectionEnd = null),
+                    deferredId to ViewPresentation(focused = false, scrollX = 90, scrollY = 91, selectionStart = null, selectionEnd = null),
+                ),
+            )
+            val restoration = ViewRestoration(session, snapshot)
+            restoration.register("first", firstRef, root)
+            restoration.register("second", secondRef, root)
+
+            val savedField = ViewRestoration::class.java.getDeclaredField("saved").apply { isAccessible = true }
+            val attachObserverClass = Class.forName("io.github.jichuo1.meguviz.ui.state.ViewRestoration\$AttachObserver")
+            val listenerField = attachObserverClass.getDeclaredField("listener").apply { isAccessible = true }
+
+            fun captureListenerFromRestore(): ViewTreeObserver.OnGlobalLayoutListener {
+                var captured: ViewTreeObserver.OnGlobalLayoutListener? = null
+                root.onAddAttach = { listener ->
+                    captured = listenerField.get(listener) as ViewTreeObserver.OnGlobalLayoutListener
+                }
+                try {
+                    assertThrows(RuntimeException::class.java) { restoration.restoreAfterLayout(root) }
+                } finally {
+                    root.onAddAttach = null
+                }
+                assertTrue("attach listener must be rolled back on VTO failure", root.attachListeners.isEmpty())
+                return captured!!
+            }
+
+            val firstListener = captureListenerFromRestore()
+            root.fakeLaidOut = true
+            firstListener.onGlobalLayout()
+            assertEquals(12, firstView.fakeScrollX)
+            assertEquals(34, firstView.fakeScrollY)
+            assertEquals(56, secondView.fakeScrollX)
+            assertEquals(78, secondView.fakeScrollY)
+            val remainingAfterFull = savedField.get(restoration) as Map<NodeIdentity, ViewPresentation>
+            assertEquals(setOf(deferredId), remainingAfterFull.keys)
+            restoration.close()
+        } finally {
+            session.close()
+        }
+    }
+
+    @Test
+    @Suppress("UNCHECKED_CAST")
+    fun viewRestorationMidLoopUserInteractedStillRemovesAppliedIdentityFromSaved() {
+        val session = newSession()
+        try {
+            val vto = newStubVto()
+            val root = newFakeView(vto)
+            val component = ComponentType("test.view", View::class.java)
+            lateinit var restoration: ViewRestoration
+            val firstView = newFakeView(vto)
+            val secondView = object : FakeView() {
+                override fun scrollTo(x: Int, y: Int) {
+                    super.scrollTo(x, y)
+                    restoration.userInteracted()
+                }
+            }.apply { fakeId = View.NO_ID; fakeAttached = true; fakeVto = vto }
+            val thirdView = newFakeView(vto)
+            val firstRef = registerFake(session, firstView, "first", component)
+            val secondRef = registerFake(session, secondView, "second", component)
+            val thirdRef = registerFake(session, thirdView, "third", component)
+            val firstId = NodeIdentity("first", component.id, component.schema)
+            val secondId = NodeIdentity("second", component.id, component.schema)
+            val thirdId = NodeIdentity("third", component.id, component.schema)
+            val deferredId = NodeIdentity("deferred", component.id, component.schema)
+            val snapshot = RestorationSnapshot(
+                ids = mapOf(firstId to 201, secondId to 202, thirdId to 203, deferredId to 204),
+                presentation = mapOf(
+                    firstId to ViewPresentation(focused = false, scrollX = 11, scrollY = 22, selectionStart = null, selectionEnd = null),
+                    secondId to ViewPresentation(focused = false, scrollX = 33, scrollY = 44, selectionStart = null, selectionEnd = null),
+                    thirdId to ViewPresentation(focused = false, scrollX = 55, scrollY = 66, selectionStart = null, selectionEnd = null),
+                    deferredId to ViewPresentation(focused = false, scrollX = 77, scrollY = 88, selectionStart = null, selectionEnd = null),
+                ),
+            )
+            restoration = ViewRestoration(session, snapshot)
+            restoration.register("first", firstRef, root)
+            restoration.register("second", secondRef, root)
+            restoration.register("third", thirdRef, root)
+
+            val attachObserverClass = Class.forName("io.github.jichuo1.meguviz.ui.state.ViewRestoration\$AttachObserver")
+            val listenerField = attachObserverClass.getDeclaredField("listener").apply { isAccessible = true }
+            var captured: ViewTreeObserver.OnGlobalLayoutListener? = null
+            root.onAddAttach = { listener ->
+                captured = listenerField.get(listener) as ViewTreeObserver.OnGlobalLayoutListener
+            }
+            try {
+                assertThrows(RuntimeException::class.java) { restoration.restoreAfterLayout(root) }
+            } finally {
+                root.onAddAttach = null
+            }
+            root.fakeLaidOut = true
+            captured!!.onGlobalLayout()
+
+            assertEquals(11, firstView.fakeScrollX)
+            assertEquals(22, firstView.fakeScrollY)
+            assertEquals(33, secondView.fakeScrollX)
+            assertEquals("third view must not be restored after userInteracted()", 0, thirdView.fakeScrollX)
+            val savedField = ViewRestoration::class.java.getDeclaredField("saved").apply { isAccessible = true }
+            val remaining = savedField.get(restoration) as Map<NodeIdentity, ViewPresentation>
+            assertEquals(setOf(secondId, thirdId, deferredId), remaining.keys)
+            restoration.close()
+        } finally {
+            session.close()
+        }
+    }
+
+    @Test
+    @Suppress("UNCHECKED_CAST")
+    fun sessionOnReattachFiresAfterActiveTransitionStopsOnInactiveAndClearsEntriesOnClose() {
+        val session = newSession()
+        val events = mutableListOf<String>()
+        try {
+            val reattachKeep = session.onReattach {
+                events += "reattach:${session.state}:${session.scheduler.state}"
+            }
+            val reattachRemoved = session.onReattach {
+                events += "removed"
+            }
+            session.onDetach {
+                events += "detach:${session.state}"
+            }
+            reattachRemoved.close()
+            reattachRemoved.close() // idempotent
+
+            session.detach()
+            assertEquals(listOf("detach:DETACHED"), events)
+            session.reattach()
+            assertEquals(listOf("detach:DETACHED", "reattach:ACTIVE:ACTIVE"), events)
+
+            reattachKeep.close()
+            // Detaching inside the first onReattach listener must stop subsequent listeners.
+            session.onReattach {
+                events += "first-detaches"
+                session.detach()
+            }
+            session.onReattach { events += "must-not-run" }
+            events.clear()
+            session.detach()
+            session.reattach()
+            assertEquals(listOf("detach:DETACHED", "first-detaches", "detach:DETACHED"), events)
+
+            val reattachListenersField = UiSession::class.java.getDeclaredField("reattachListeners")
+                .apply { isAccessible = true }
+            val listBeforeClose = reattachListenersField.get(session) as List<Any>
+            val activeField = listBeforeClose.first().javaClass.getDeclaredField("active").apply { isAccessible = true }
+            val savedEntry = listBeforeClose.first()
+            session.close()
+            org.junit.Assert.assertNull(reattachListenersField.get(session))
+            org.junit.Assert.assertFalse(activeField.getBoolean(savedEntry))
+        } finally {
+            session.close()
+        }
+    }
 }

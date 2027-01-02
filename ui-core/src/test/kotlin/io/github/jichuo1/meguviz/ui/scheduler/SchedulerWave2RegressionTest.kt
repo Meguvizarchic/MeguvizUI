@@ -11,6 +11,7 @@ package io.github.jichuo1.meguviz.ui.scheduler
 import android.os.Looper
 import io.github.jichuo1.meguviz.ui.testkit.VirtualFrameDriver
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertSame
@@ -358,28 +359,31 @@ class SchedulerWave2RegressionTest {
         assertEquals(1, posterCancels)
         assertTrue("hubs map must be empty when client count drops to zero", hubMap().isEmpty())
 
-        // 2. Delivery removes hub BEFORE invoking callbacks and promotes fatal Error while still delivering all clients.
+        // 2. Delivery removes hub BEFORE invoking callbacks, promotes fatal Error and stops fan-out immediately on fatal.
         val delivered = mutableListOf<String>()
         var reentrantTicket: FrameTicket? = null
-        request {
-            delivered += "c1"
-            assertTrue("hubs must already be cleared before callback runs", hubMap().isEmpty())
-            reentrantTicket = request { delivered += "next-frame" }
-            throw IllegalStateException("client-1 non-fatal")
+        try {
+            request {
+                delivered += "c1"
+                assertTrue("hubs must already be cleared before callback runs", hubMap().isEmpty())
+                reentrantTicket = request { delivered += "next-frame" }
+                throw IllegalStateException("client-1 non-fatal")
+            }
+            request {
+                delivered += "c2"
+                throw LinkageError("client-2 fatal")
+            }
+            request { delivered += "c3" }
+            val fatal = assertThrows(LinkageError::class.java) {
+                pendingPosterCb!!.invoke(FrameBudget(100L, source = "test"))
+            }
+            assertEquals(listOf("c1", "c2"), delivered)
+            assertEquals(1, fatal.suppressed.size)
+            assertTrue(fatal.suppressed[0] is IllegalStateException)
+            assertEquals("reentrant request opened a fresh hub", 1, hubMap().size)
+        } finally {
+            reentrantTicket?.cancel()
         }
-        request {
-            delivered += "c2"
-            throw LinkageError("client-2 fatal")
-        }
-        request { delivered += "c3" }
-        val fatal = assertThrows(LinkageError::class.java) {
-            pendingPosterCb!!.invoke(FrameBudget(100L, source = "test"))
-        }
-        assertEquals(listOf("c1", "c2", "c3"), delivered)
-        assertEquals(1, fatal.suppressed.size)
-        assertTrue(fatal.suppressed[0] is IllegalStateException)
-        assertEquals("reentrant request opened a fresh hub", 1, hubMap().size)
-        reentrantTicket!!.cancel()
         assertTrue("cancelling reentrant request must empty hubs again", hubMap().isEmpty())
 
         // 3. Failed poster.requestFrame rolls back and leaves hubs empty.
@@ -615,6 +619,108 @@ class SchedulerWave2RegressionTest {
             mainLooperField.set(hubInstance, prevMain)
             activeMainField.set(hubInstance, prevActive)
             spareMainField.set(hubInstance, prevSpare)
+        }
+    }
+
+    @Test
+    fun adaptiveClockHeavyOpTriggersStrideCooldownAndTightRemainingCapsStrideToOne() {
+        val driver = object : UiFrameDriver {
+            override val owner = "test.adaptive"
+            override fun requestFrame(callback: (FrameBudget) -> Unit) = FrameTicket {}
+        }
+        val scheduler = UiScheduler(driver, {}, maxFrameWorkNanos = 2_000_000L)
+        try {
+            val stepMethod = UiScheduler::class.java.getDeclaredMethod(
+                "stepAdaptiveClock",
+                Long::class.javaPrimitiveType,
+                Long::class.javaPrimitiveType,
+                Long::class.javaPrimitiveType,
+            ).apply { isAccessible = true }
+            val lastSampleField = UiScheduler::class.java.getDeclaredField("adaptiveLastSample").apply { isAccessible = true }
+            val strideField = UiScheduler::class.java.getDeclaredField("adaptiveStride").apply { isAccessible = true }
+            val countdownField = UiScheduler::class.java.getDeclaredField("adaptiveSampleCountdown").apply { isAccessible = true }
+            val cooldownField = UiScheduler::class.java.getDeclaredField("adaptiveCooldownFrames").apply { isAccessible = true }
+            val heavyHitField = UiScheduler::class.java.getDeclaredField("adaptiveHeavyHitThisFrame").apply { isAccessible = true }
+
+            val budget = 2_000_000L
+            // Frame 1: fast ops widen stride up to 4 while remaining >= 1ms.
+            val start = 10_000_000L
+            lastSampleField.setLong(scheduler, start)
+            strideField.setInt(scheduler, 1)
+            countdownField.setInt(scheduler, 0)
+            cooldownField.setInt(scheduler, 0)
+            heavyHitField.setBoolean(scheduler, false)
+
+            assertFalse(stepMethod.invoke(scheduler, start + 10_000L, start, budget) as Boolean)
+            assertEquals(2, strideField.getInt(scheduler))
+            // Scaled threshold: at stride=2, a 24us total step (< 16us * 2 = 32us) widens to 3.
+            assertFalse(stepMethod.invoke(scheduler, start + 34_000L, start, budget) as Boolean)
+            assertEquals(3, strideField.getInt(scheduler))
+            assertFalse(stepMethod.invoke(scheduler, start + 50_000L, start, budget) as Boolean)
+            assertEquals(4, strideField.getInt(scheduler))
+
+            // shouldBreakForBudget end-to-end countdown check before next sample.
+            val shouldBreakMethod = UiScheduler::class.java.getDeclaredMethod(
+                "shouldBreakForBudget",
+                Boolean::class.javaPrimitiveType,
+                Int::class.javaPrimitiveType,
+                Long::class.javaPrimitiveType,
+                Long::class.javaPrimitiveType,
+            ).apply { isAccessible = true }
+            assertEquals(3, countdownField.getInt(scheduler))
+            assertFalse(shouldBreakMethod.invoke(scheduler, true, 1, start, budget) as Boolean)
+            assertEquals(2, countdownField.getInt(scheduler))
+            assertFalse(shouldBreakMethod.invoke(scheduler, true, 0, start, budget) as Boolean)
+            assertEquals(2, countdownField.getInt(scheduler))
+
+            // Heavy op (> 64us) immediately drops stride to 1 and sets 2 cooldown frames.
+            assertFalse(stepMethod.invoke(scheduler, start + 130_000L, start, budget) as Boolean)
+            assertEquals(1, strideField.getInt(scheduler))
+            assertEquals(0, countdownField.getInt(scheduler))
+            assertEquals(2, cooldownField.getInt(scheduler))
+            assertTrue(heavyHitField.getBoolean(scheduler))
+
+            // During cooldown frames, fast ops must keep stride at 1.
+            assertFalse(stepMethod.invoke(scheduler, start + 140_000L, start, budget) as Boolean)
+            assertEquals(1, strideField.getInt(scheduler))
+
+            // Once cooldown clears, fast ops widen stride when remaining >= 1ms, and cap to 1 when < 1ms.
+            cooldownField.setInt(scheduler, 0)
+            lastSampleField.setLong(scheduler, start + 500_000L)
+            assertFalse(stepMethod.invoke(scheduler, start + 510_000L, start, budget) as Boolean)
+            assertEquals(2, strideField.getInt(scheduler))
+            lastSampleField.setLong(scheduler, start + 1_100_000L)
+            assertFalse(stepMethod.invoke(scheduler, start + 1_110_000L, start, budget) as Boolean)
+            assertEquals("remaining < 1ms must cap stride at 1 for 120Hz tail safety", 1, strideField.getInt(scheduler))
+            assertEquals(0, countdownField.getInt(scheduler))
+        } finally {
+            scheduler.close()
+        }
+    }
+
+    @Test
+    fun updateLowLoadHysteresisResetsOversizedNextStateGroupsFlag() {
+        val driver = object : UiFrameDriver {
+            override val owner = "test.hysteresis"
+            override fun requestFrame(callback: (FrameBudget) -> Unit) = FrameTicket {}
+        }
+        val scheduler = UiScheduler(driver, {})
+        try {
+            val oversizedField = UiScheduler::class.java.getDeclaredField("nextStateGroupsOversized").apply { isAccessible = true }
+            val nextGroupsField = UiScheduler::class.java.getDeclaredField("nextStateGroups").apply { isAccessible = true }
+            val updateHysteresis = UiScheduler::class.java.getDeclaredMethod(
+                "updateLowLoadHysteresis",
+                Int::class.javaPrimitiveType,
+                Int::class.javaPrimitiveType,
+            ).apply { isAccessible = true }
+
+            val originalDeque = nextGroupsField.get(scheduler)
+            oversizedField.setBoolean(scheduler, true)
+            repeat(64) { updateHysteresis.invoke(scheduler, 0, 0) }
+            assertFalse("oversized nextStateGroups flag must reset after idle hysteresis", oversizedField.getBoolean(scheduler))
+            org.junit.Assert.assertNotSame(originalDeque, nextGroupsField.get(scheduler))
+        } finally {
+            scheduler.close()
         }
     }
 }

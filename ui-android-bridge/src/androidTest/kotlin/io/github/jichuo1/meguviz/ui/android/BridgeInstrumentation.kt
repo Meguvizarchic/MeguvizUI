@@ -192,7 +192,7 @@ class BridgeInstrumentation : Instrumentation() {
                     check(reattached.isCurrent() && second.token().isCurrent())
                     fixture.session.release(first)
                     check(!reattached.isCurrent() && second.token().isCurrent())
-                    check(refused { first.token() } == "View reference released")
+                    check(refused { first.token() }?.startsWith("View reference released") == true)
                     val last = second.token()
                     fixture.session.close()
                     check(!last.isCurrent())
@@ -229,7 +229,7 @@ class BridgeInstrumentation : Instrumentation() {
                     for (index in refs.indices step 3) fixture.session.release(refs[index])
                     check(released == (refs.indices step 3).toList())
                     refs.forEachIndexed { index, ref ->
-                        if (index % 3 == 0) check(refused { ref.get() } == "View reference released")
+                        if (index % 3 == 0) check(refused { ref.get() }?.startsWith("View reference released") == true)
                         else check(ref.get() === views[index])
                     }
                     check(refused { fixture.session.borrow(View(targetContext), ViewKey("node-1"), component) } == "Duplicate root key: ${ViewKey("node-1")}")

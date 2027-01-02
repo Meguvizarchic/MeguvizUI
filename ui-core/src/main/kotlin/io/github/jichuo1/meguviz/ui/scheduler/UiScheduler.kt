@@ -77,8 +77,11 @@ fun interface OwnerThreadDispatcher {
 private object SchedulerSupport {
     const val RESERVED_TAIL_NANOS = 1_000_000L // fixed traversal/draw tail (VETO-3); see docs/guides/scheduler.md
     const val ADAPTIVE_FAST_STEP_NANOS = 16_000L
-    const val ADAPTIVE_NEAR_DEADLINE_NANOS = 256_000L
+    const val ADAPTIVE_HEAVY_STEP_NANOS = 64_000L
+    const val ADAPTIVE_HEAVY_COOLDOWN_FRAMES = 2
+    const val ADAPTIVE_TIGHT_REMAINING_NANOS = 1_000_000L
     const val ADAPTIVE_MAX_STRIDE = 4
+    const val MAX_SUPPRESSED = 8
     const val SHRINK_TRIGGER_CAPACITY = 64
     const val IDLE_FRAMES_TO_SHRINK = 64
     const val SHRINK_TARGET_TABLE = 16
@@ -104,6 +107,19 @@ private object SchedulerSupport {
     @Suppress("DEPRECATION")
     fun isFatal(error: Throwable): Boolean =
         error is VirtualMachineError || error is ThreadDeath || error is LinkageError
+
+    fun combineFailure(current: Throwable?, next: Throwable): Throwable {
+        if (current == null) return next
+        if (current === next) return current
+        val promote = (isFatal(next) && !isFatal(current)) || (next is Error && current !is Error)
+        return if (promote) {
+            if (next.suppressed.size < MAX_SUPPRESSED) next.addSuppressed(current)
+            next
+        } else {
+            if (current.suppressed.size < MAX_SUPPRESSED) current.addSuppressed(next)
+            current
+        }
+    }
 }
 
 /**
@@ -1372,6 +1388,12 @@ class UiScheduler(
     private var requestingFrame = false
     private var consecutiveZeroBudgetFrames = 0
     private var lastFrameWorkCount = 0
+    private var adaptiveLastSample = 0L
+    private var adaptiveStride = 1
+    private var adaptiveSampleCountdown = 0
+    private var adaptiveCooldownFrames = 0
+    private var adaptiveHeavyHitThisFrame = false
+    private var ownerQueueClearEpochCounter = 0L
 
     // Reused frame callback implementing FrameWorkReporter so bridge drivers can read
     // per-frame work progress with zero allocation.
@@ -1434,6 +1456,18 @@ class UiScheduler(
         get() {
             assertOwner()
             return pendingCommands
+        }
+
+    /**
+     * Monotonic counter incremented whenever owner queues are cleared (for example
+     * `pause(clearPending = true)`, `fault`, or `close`). Async handoff drops do not advance it,
+     * allowing observers such as `UiPrewarmer` to detect queued owner-command loss in O(1) without
+     * false positives.
+     */
+    val ownerQueueClearEpoch: Long
+        get() {
+            assertOwner()
+            return ownerQueueClearEpochCounter
         }
 
     val counters: SchedulerCounters
@@ -1580,11 +1614,8 @@ class UiScheduler(
                 } catch (requestFailure: Throwable) {
                     val p = primary
                     if (p != null) {
-                        if (SchedulerSupport.isFatal(requestFailure) && !SchedulerSupport.isFatal(p)) {
-                            requestFailure.addSuppressed(p)
-                            throw requestFailure
-                        }
-                        if (requestFailure !== p) p.addSuppressed(requestFailure)
+                        val combined = SchedulerSupport.combineFailure(p, requestFailure)
+                        if (combined !== p) throw combined
                     } else {
                         throw requestFailure
                     }
@@ -1657,14 +1688,7 @@ class UiScheduler(
                     dispatcher, epoch, verdict, retryDispatch = true,
                 )
             } catch (retryFailure: Throwable) {
-                if (retryFailure !== toThrow) {
-                    if (SchedulerSupport.isFatal(retryFailure) && !SchedulerSupport.isFatal(toThrow)) {
-                        retryFailure.addSuppressed(toThrow)
-                        toThrow = retryFailure
-                    } else {
-                        toThrow.addSuppressed(retryFailure)
-                    }
-                }
+                toThrow = SchedulerSupport.combineFailure(toThrow, retryFailure)
             }
             throw toThrow
         }
@@ -1706,14 +1730,7 @@ class UiScheduler(
                 // Retry dispatch if concurrent producers piggybacked on our failed post().
                 unwindRefusedCommand(token, dispatcher, epoch, retryDispatch = true)
             } catch (retryFailure: Throwable) {
-                if (retryFailure !== toThrow) {
-                    if (SchedulerSupport.isFatal(retryFailure) && !SchedulerSupport.isFatal(toThrow)) {
-                        retryFailure.addSuppressed(toThrow)
-                        toThrow = retryFailure
-                    } else {
-                        toThrow.addSuppressed(retryFailure)
-                    }
-                }
+                toThrow = SchedulerSupport.combineFailure(toThrow, retryFailure)
             }
             throw toThrow
         }
@@ -2501,9 +2518,11 @@ class UiScheduler(
         // Adaptive clock stride [1, 4] applies to all real System.nanoTime frames (skipping the
         // redundant read when operationCount == 0); injected test clocks always read step-by-step.
         val adaptiveClock = useSystemClock
-        var lastSample = started
-        var stride = 1
-        var sampleCountdown = 0
+        adaptiveLastSample = started
+        adaptiveStride = 1
+        adaptiveSampleCountdown = 0
+        val cooldownActiveAtStart = adaptiveCooldownFrames > 0
+        adaptiveHeavyHitThisFrame = false
         var operationCount = 0
         try {
             if (forceOneOp) {
@@ -2526,57 +2545,13 @@ class UiScheduler(
                 if (index == null) {
                     if (fCommands.batches == null) {
                         while (state === SchedulerState.ACTIVE && operationCount < maxOps && fCommands.isNotEmpty()) {
-                            if (!adaptiveClock) {
-                                if (SchedulerSupport.saturatingRemainingNanos(currentNanos(), started) >= workBudgetNanos) break
-                            } else if (operationCount > 0) {
-                                if (sampleCountdown > 0) {
-                                    sampleCountdown--
-                                } else {
-                                    val now = System.nanoTime()
-                                    val elapsed = SchedulerSupport.saturatingRemainingNanos(now, started)
-                                    if (elapsed >= workBudgetNanos) break
-                                    val prevStep = SchedulerSupport.saturatingRemainingNanos(now, lastSample)
-                                    val remaining = workBudgetNanos - elapsed
-                                    lastSample = now
-                                    if (prevStep < SchedulerSupport.ADAPTIVE_FAST_STEP_NANOS &&
-                                        remaining > SchedulerSupport.ADAPTIVE_NEAR_DEADLINE_NANOS
-                                    ) {
-                                        stride = if (stride < SchedulerSupport.ADAPTIVE_MAX_STRIDE) stride + 1 else SchedulerSupport.ADAPTIVE_MAX_STRIDE
-                                        sampleCountdown = stride - 1
-                                    } else {
-                                        stride = 1
-                                        sampleCountdown = 0
-                                    }
-                                }
-                            }
+                            if (shouldBreakForBudget(adaptiveClock, operationCount, started, workBudgetNanos)) break
                             applySingleCommand(fCommands)
                             operationCount++
                         }
                     } else {
                         while (state === SchedulerState.ACTIVE && operationCount < maxOps && fCommands.isNotEmpty()) {
-                            if (!adaptiveClock) {
-                                if (SchedulerSupport.saturatingRemainingNanos(currentNanos(), started) >= workBudgetNanos) break
-                            } else if (operationCount > 0) {
-                                if (sampleCountdown > 0) {
-                                    sampleCountdown--
-                                } else {
-                                    val now = System.nanoTime()
-                                    val elapsed = SchedulerSupport.saturatingRemainingNanos(now, started)
-                                    if (elapsed >= workBudgetNanos) break
-                                    val prevStep = SchedulerSupport.saturatingRemainingNanos(now, lastSample)
-                                    val remaining = workBudgetNanos - elapsed
-                                    lastSample = now
-                                    if (prevStep < SchedulerSupport.ADAPTIVE_FAST_STEP_NANOS &&
-                                        remaining > SchedulerSupport.ADAPTIVE_NEAR_DEADLINE_NANOS
-                                    ) {
-                                        stride = if (stride < SchedulerSupport.ADAPTIVE_MAX_STRIDE) stride + 1 else SchedulerSupport.ADAPTIVE_MAX_STRIDE
-                                        sampleCountdown = stride - 1
-                                    } else {
-                                        stride = 1
-                                        sampleCountdown = 0
-                                    }
-                                }
-                            }
+                            if (shouldBreakForBudget(adaptiveClock, operationCount, started, workBudgetNanos)) break
                             applyCommand(fCommands)
                             operationCount++
                         }
@@ -2584,29 +2559,7 @@ class UiScheduler(
                     if (operationCount > 0) preferState = true
                 } else if (fCommands.isEmpty()) {
                     while (state === SchedulerState.ACTIVE && operationCount < maxOps && fStates.isNotEmpty()) {
-                        if (!adaptiveClock) {
-                            if (SchedulerSupport.saturatingRemainingNanos(currentNanos(), started) >= workBudgetNanos) break
-                        } else if (operationCount > 0) {
-                            if (sampleCountdown > 0) {
-                                sampleCountdown--
-                            } else {
-                                val now = System.nanoTime()
-                                val elapsed = SchedulerSupport.saturatingRemainingNanos(now, started)
-                                if (elapsed >= workBudgetNanos) break
-                                val prevStep = SchedulerSupport.saturatingRemainingNanos(now, lastSample)
-                                val remaining = workBudgetNanos - elapsed
-                                lastSample = now
-                                if (prevStep < SchedulerSupport.ADAPTIVE_FAST_STEP_NANOS &&
-                                    remaining > SchedulerSupport.ADAPTIVE_NEAR_DEADLINE_NANOS
-                                ) {
-                                    stride = if (stride < SchedulerSupport.ADAPTIVE_MAX_STRIDE) stride + 1 else SchedulerSupport.ADAPTIVE_MAX_STRIDE
-                                    sampleCountdown = stride - 1
-                                } else {
-                                    stride = 1
-                                    sampleCountdown = 0
-                                }
-                            }
-                        }
+                        if (shouldBreakForBudget(adaptiveClock, operationCount, started, workBudgetNanos)) break
                         applyState(fStates, index)
                         operationCount++
                     }
@@ -2616,29 +2569,7 @@ class UiScheduler(
                         val stateWork = fStates.isNotEmpty()
                         val commandWork = fCommands.isNotEmpty()
                         if (!stateWork && !commandWork) break
-                        if (!adaptiveClock) {
-                            if (SchedulerSupport.saturatingRemainingNanos(currentNanos(), started) >= workBudgetNanos) break
-                        } else if (operationCount > 0) {
-                            if (sampleCountdown > 0) {
-                                sampleCountdown--
-                            } else {
-                                val now = System.nanoTime()
-                                val elapsed = SchedulerSupport.saturatingRemainingNanos(now, started)
-                                if (elapsed >= workBudgetNanos) break
-                                val prevStep = SchedulerSupport.saturatingRemainingNanos(now, lastSample)
-                                val remaining = workBudgetNanos - elapsed
-                                lastSample = now
-                                if (prevStep < SchedulerSupport.ADAPTIVE_FAST_STEP_NANOS &&
-                                    remaining > SchedulerSupport.ADAPTIVE_NEAR_DEADLINE_NANOS
-                                ) {
-                                    stride = if (stride < SchedulerSupport.ADAPTIVE_MAX_STRIDE) stride + 1 else SchedulerSupport.ADAPTIVE_MAX_STRIDE
-                                    sampleCountdown = stride - 1
-                                } else {
-                                    stride = 1
-                                    sampleCountdown = 0
-                                }
-                            }
-                        }
+                        if (shouldBreakForBudget(adaptiveClock, operationCount, started, workBudgetNanos)) break
                         val takeState = stateWork && (!commandWork || preferState)
                         preferState = !takeState
                         if (takeState) applyState(fStates, index) else applyCommand(fCommands)
@@ -2647,6 +2578,9 @@ class UiScheduler(
                 }
             }
         } finally {
+            if (adaptiveClock && !adaptiveHeavyHitThisFrame && cooldownActiveAtStart && adaptiveCooldownFrames > 0) {
+                adaptiveCooldownFrames--
+            }
             lastFrameWorkCount = operationCount
             if ((state === SchedulerState.ACTIVE || state === SchedulerState.PAUSED) &&
                 fStates.isEmpty() && stateSweeps == 0 &&
@@ -3019,6 +2953,7 @@ class UiScheduler(
     }
 
     private fun clearQueues() {
+        ownerQueueClearEpochCounter++
         released += states.size + (frameStates?.size ?: 0) + pendingCommands
         dropHandoff()
         states.clear()
@@ -3047,6 +2982,54 @@ class UiScheduler(
         stateLowLoadFrames = 0
         cmdLowLoadFrames = 0
         consecutiveZeroBudgetFrames = 0
+        adaptiveCooldownFrames = 0
+        adaptiveHeavyHitThisFrame = false
+    }
+
+    private fun shouldBreakForBudget(
+        adaptiveClock: Boolean,
+        operationCount: Int,
+        started: Long,
+        workBudgetNanos: Long,
+    ): Boolean {
+        if (!adaptiveClock) {
+            return SchedulerSupport.saturatingRemainingNanos(currentNanos(), started) >= workBudgetNanos
+        }
+        if (operationCount == 0) return false
+        if (adaptiveSampleCountdown > 0) {
+            adaptiveSampleCountdown--
+            return false
+        }
+        return stepAdaptiveClock(System.nanoTime(), started, workBudgetNanos)
+    }
+
+    private fun stepAdaptiveClock(now: Long, started: Long, workBudgetNanos: Long): Boolean {
+        val elapsed = SchedulerSupport.saturatingRemainingNanos(now, started)
+        if (elapsed >= workBudgetNanos) return true
+        val prevStep = SchedulerSupport.saturatingRemainingNanos(now, adaptiveLastSample)
+        val remaining = workBudgetNanos - elapsed
+        adaptiveLastSample = now
+        if (prevStep > SchedulerSupport.ADAPTIVE_HEAVY_STEP_NANOS) {
+            adaptiveHeavyHitThisFrame = true
+            adaptiveCooldownFrames = SchedulerSupport.ADAPTIVE_HEAVY_COOLDOWN_FRAMES
+            adaptiveStride = 1
+            adaptiveSampleCountdown = 0
+            return false
+        }
+        if (adaptiveCooldownFrames > 0 || remaining < SchedulerSupport.ADAPTIVE_TIGHT_REMAINING_NANOS) {
+            adaptiveStride = 1
+            adaptiveSampleCountdown = 0
+            return false
+        }
+        if (prevStep < SchedulerSupport.ADAPTIVE_FAST_STEP_NANOS * adaptiveStride) {
+            val nextStride = adaptiveStride + 1
+            adaptiveStride = if (nextStride <= SchedulerSupport.ADAPTIVE_MAX_STRIDE) nextStride else SchedulerSupport.ADAPTIVE_MAX_STRIDE
+            adaptiveSampleCountdown = adaptiveStride - 1
+        } else {
+            adaptiveStride = 1
+            adaptiveSampleCountdown = 0
+        }
+        return false
     }
 
     /** Shrinks oversized idle tables and scratch arrays back to baseline (rebuilding payloads non-null). */
@@ -3096,7 +3079,7 @@ class UiScheduler(
                 scratchStateSlots.size,
             )
             val stateLoad = maxOf(frameStateCount, states.size)
-            if (stateCap > SchedulerSupport.SHRINK_TRIGGER_CAPACITY &&
+            if ((stateCap > SchedulerSupport.SHRINK_TRIGGER_CAPACITY || nextStateGroupsOversized) &&
                 (stateLoad == 0 || stateLoad < (stateCap ushr 3))
             ) {
                 stateLowLoadFrames++
@@ -3104,6 +3087,10 @@ class UiScheduler(
                     states.shrinkIfOversized(SchedulerSupport.SHRINK_TARGET_TABLE)
                     spareStates?.shrinkIfOversized(SchedulerSupport.SHRINK_TARGET_TABLE)
                     spareIndex?.shrinkIfOversized(SchedulerSupport.SHRINK_TARGET_TABLE)
+                    if (nextStateGroups.isEmpty() && nextStateGroupsOversized) {
+                        nextStateGroups = ArrayDeque()
+                        nextStateGroupsOversized = false
+                    }
                     if (scratchStateSlots.size > SchedulerSupport.SHRINK_TRIGGER_CAPACITY) {
                         scratchStateSlots = arrayOfNulls(SchedulerSupport.SHRINK_TARGET_SCRATCH)
                     }

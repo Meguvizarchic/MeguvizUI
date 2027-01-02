@@ -13,6 +13,7 @@ import io.github.jichuo1.meguviz.android.runtime.core.FrameTick
 import io.github.jichuo1.meguviz.android.runtime.core.OwnerDispatcher
 import io.github.jichuo1.meguviz.ui.scheduler.FrameBudget
 import io.github.jichuo1.meguviz.ui.scheduler.FrameTicket
+import io.github.jichuo1.meguviz.ui.scheduler.FrameWorkReporter
 import io.github.jichuo1.meguviz.ui.scheduler.UiFrameDriver
 
 /**
@@ -81,7 +82,11 @@ class AndroidFrameDriver(
         frameDelivered = true
         // One upstream work unit is one bounded UI drain, not an unbounded second mailbox.
         callback.invoke(tick.toUiBudget(slot.sourceOf(tick)))
-        return 1
+        return if (callback is FrameWorkReporter) {
+            if (callback.lastFrameWorkCount() > 0) 1 else 0
+        } else {
+            1
+        }
     }
 
     private fun closedByUpstream() {
