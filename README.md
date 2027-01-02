@@ -58,8 +58,8 @@ class MainActivity : Activity() {
 | 高频展示属性刷新 | 一次 `ref.bind(Properties.plainText()/textColor()/visibility()/alpha()/enabled()/contentDescription())` 后重复 `binding.submit(v)` | 同槽自动合并最新值并复用缓存单例规格（`textColor()` 自动跳过有状态 `ColorStateList` 比较），低负载自动回收空闲缓冲 |
 | 后台线程合流刷新 | `session.submitStateAsync` / `submitCommandAsync` | 多次后台更新折叠为单次主线程派发，替代高频 `Handler.post`；需要主动撤回节点清理回调时可使用 `session.onReleaseHandle` |
 | `MeguvizAndroid` 窗口协同 | 完整会话用 `AndroidUiBinding.open(window, root)`；仅复用帧通道用 `AndroidUiBinding.openFrameDriver(...)` | 共享上游同帧通道、外部资源源与 `OwnerThreadDispatcher`，并在附着时校验上游准入状态 |
-| 列表突发 Diff / 长纯文本 / 预热 / 多会话合流 | `UiListAdapter`、`PrecomputedTextBinding(enabled = true)`、`UiPrewarmer.attachYielding`、`SharedFrameDriver` | `bindPartial` 同 `itemId` 局部更新跳过破坏性 `onRebind`；预热与长文本无效化均为 O(1)；`ChoreographerFrameSource` 直接共享 `MainVsyncHub` 且 deadline 截断后公平续跑 |
-| Lumen 玻璃 / 棱镜协同 | `LumenUiBridge.bind` / `bindSource` / `bindPrism` | 与 `UiSession.bindRecipeBackground` 共享 `"background"` 互斥防双写；底层表面失绑时自动释放 `"background"` 租约；切勿用 `WeakHashMap<View, Binding>` |
+| 列表突发 Diff / 长纯文本 / 预热 / 多会话合流 | `UiListAdapter`、`PrecomputedTextBinding(enabled = true)`、`UiPrewarmer.attachYielding`、`SharedFrameDriver` | `bindPartial` 同 `itemId` 局部更新跳过破坏性 `onRebind`；预热与长文本失效均为 O(1)；`ChoreographerFrameSource` 直接共享 `MainVsyncHub` 且 deadline 截断后公平续跑 |
+| Lumen 玻璃 / 棱镜协同 | `LumenUiBridge.bind` / `bindSource` / `bindPrism` | 与 `UiSession.bindRecipeBackground` 共享 `"background"` 互斥防双写；底层表面失绑时自动释放 `"background"` 租约；不要用 `WeakHashMap<View, Binding>` |
 
 > 详细迁移对照与排障见 [迁移对照与排障](.agents/skills/meguviz-ui/references/migration-patterns.md)，参数配置与探针数据见 [性能调优](docs/performance/tuning.md)。`:ui-core`、`:ui-widgets`、`:ui-recycler`、`:ui-text`、`:ui-android-bridge` 均自带 AGP 9 R8 Full-Mode 消费者规则（`:ui-frame-shared` 直接委托 `:ui-core` 规则）。
 

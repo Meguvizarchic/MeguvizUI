@@ -70,7 +70,7 @@ binding.close() // 必须先于 WindowSession 关闭（且 binding 已挂入 Win
 1. 要求窗口具备 `WindowSession.Permission.APPLY_LOCAL` 权限。
 2. 内部调用 `window.scope(root)` 创建新的 `ViewScope`；**`root` 不得已被同一窗口内另一个 `ViewScope` 接管**，否则上游拒绝重复注册。
 3. 使用 `root.context` 构造 `CreationEnvironment`，并用真实 `ViewScope.resources()` 与 `androidResourceAuthority(resources)` 作为外部资源源，避免主题 wrapper 与不同资源域混用。
-4. 在 `1.2.3`（`main`）中，经 3 参 `UiSession` 构造器直接复用 `scope.dispatcher()` 作为 `OwnerThreadDispatcher`，避免重复分配主线程 `Handler`；`ui-android-bridge/consumer-rules.pro` 同时附带 `-dontwarn android.app.MemoryBudgetManager*` 以兼容锁定的 `meguviz-android-runtime:1.2.0` AAR。
+4. 在 `1.2.3` 中，经 3 参 `UiSession` 构造器直接复用 `scope.dispatcher()` 作为 `OwnerThreadDispatcher`，避免重复分配主线程 `Handler`；`ui-android-bridge/consumer-rules.pro` 同时附带 `-dontwarn android.app.MemoryBudgetManager*` 以兼容锁定的 `meguviz-android-runtime:1.2.0` AAR。
 5. 安装 `OnAttachStateChangeListener`，把根 View 的 detach / reattach 转发给 `UiSession.detach()` / `reattach()`：附着回调先校验 `!isClosed && !window.lifecycle().admissionClosed()` 并在切换附着状态后复检关闭态；detach 使旧 token 失效并清理队列，reattach 恢复 `PAUSED`（也放行 `DETACHED` 期间已显式 `recover()` 为 `ACTIVE` 的调度器）；未恢复的 `FAULTED` 仍需先显式 `recover()` 或重建会话。
 6. 关闭时只释放本桥创建的 `ViewScope`、帧通道、注册与受管子节点；调用方继续持有 `WindowSession` 与 `root` View。
 
@@ -132,7 +132,7 @@ fun androidResourceAuthority(state: ResourceState): ResourceAuthority
 | --- | --- |
 | 普通 `Activity` / `Fragment`，无 `MeguvizAndroid` 窗口 | 直接用 `openMeguvizUi()` 或 `UiSession(CreationEnvironment(context))`，不引入本桥 |
 | 已有 `WindowSession`，需要完整 `UiSession` 与资源域协同 | 使用 `AndroidUiBinding.open(window, root)` |
-| 已有 `WindowSession`，仅需独立 `UiScheduler` 共享同一窗口帧通道 | 使用 `AndroidUiBinding.openFrameDriver(window, root)`（`[main / 下一版]`） |
+| 已有 `WindowSession`，仅需独立 `UiScheduler` 共享同一窗口帧通道 | 使用 `AndroidUiBinding.openFrameDriver(window, root)`（`1.2.3` 新增） |
 | 已有独立 `FrameScheduler`，不需要窗口生命周期装配 | 使用 `AndroidFrameDriver` 并配对关闭 |
 
 ## 来源

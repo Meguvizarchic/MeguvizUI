@@ -4,7 +4,7 @@
 
 **说明与适用范围**
 
-- 只覆盖本仓库 `1.2.0` 源码中的异常消息（均为源码逐字引用）。MeguvizAndroid、MeguvizDrawable、Lumen 等上游库抛出的消息不在本仓库，本文仅标注调用点与排查方向。
+- 覆盖本仓库 `1.2.3`（含 Maven Central `1.2.0`）源码中的异常消息（均为源码逐字引用）。MeguvizAndroid、MeguvizDrawable、Lumen 等上游库抛出的消息不在本仓库，本文仅标注调用点与排查方向。
 - `1.2.0` 中包含 `openMeguvizUi`、`submitStateAsync` / `submitCommandAsync`、`ui-frame-shared`、`ui-android-bridge` 与 `ui-ref-bridge` 在内的 12 个制品均已发布到 Maven Central；仅 `ui-lumen-bridge` 暂未发布到 Central。
 - 涉及真实 View、Choreographer、窗口及不同 OEM 机型的具体行为仍以实际设备测试结果为准。
 
@@ -145,11 +145,11 @@
 
 ### Q: detach/reattach 能清除 FAULTED 吗？
 
-不能。`detach()` 暂停调度器并清队列（`UiSession.kt`），不会清除 `FAULTED`，未恢复的 `FAULTED` 调度器仍会被 `reattach()` 拒绝。但在当前 `main` 中，若在 `DETACHED` 期间已对齐 View 状态并显式调用 `scheduler.recover()` 使调度器回到 `ACTIVE`，随后 `reattach()` 与 `AndroidUiBinding` 的 attach 监听均允许完成重挂并推进 `attach` 代际，避免永久卡在 `DETACHED`。
+不能。`detach()` 暂停调度器并清队列（`UiSession.kt`），不会清除 `FAULTED`，未恢复的 `FAULTED` 调度器仍会被 `reattach()` 拒绝。但在 `1.2.3` 中，若在 `DETACHED` 期间已对齐 View 状态并显式调用 `scheduler.recover()` 使调度器回到 `ACTIVE`，随后 `reattach()` 与 `AndroidUiBinding` 的 attach 监听均允许完成重挂并推进 `attach` 代际，避免停留在 `DETACHED`。
 
 ### Q: Android 桥 attach 后不恢复？
 
-如果 attach 时会话处于 `DETACHED` 且调度器为 `PAUSED`（或在 `main` 中已显式 `recover()` 为 `ACTIVE`），桥会自动 `reattach()`（`AndroidUiBinding.kt`）。如果调度器仍为 `FAULTED`，桥不会自动恢复；请先核对状态并 `recover()`，或重建会话。
+如果 attach 时会话处于 `DETACHED` 且调度器为 `PAUSED`（或在 `1.2.3` 中已显式 `recover()` 为 `ACTIVE`），桥会自动 `reattach()`（`AndroidUiBinding.kt`）。如果调度器仍为 `FAULTED`，桥不会自动恢复；请先核对状态并 `recover()`，或重建会话。
 
 ### Q: 如何避免 fault？
 
@@ -166,7 +166,7 @@
 - **位置**：`ui-core/src/main/kotlin/io/github/jichuo1/meguviz/ui/state/ViewRestoration.kt`
 - **触发**：`RestorationSnapshot.fromBundle(bundle)` 读到的 `schema` 不是 `1`（当前唯一版本，写入见 `ViewRestoration.kt`）。
 - **排查**：Bundle 是否来自旧版本或外部数据；是否手工改过 schema。
-- **解决**：明确拒绝或实现显式迁移；不要强行解析未知 schema。
+- **解决**：明确拒绝或实现显式迁移；不要直接解析未知 schema。
 
 ### Q: `Duplicate restoration node` / `Duplicate restore path`
 
@@ -241,11 +241,11 @@
 
 - **位置**：`AndroidFrameDriver.kt` / `AndroidWindowFrameDriver.kt`（`onClose` / `requestFrame`）
 - **触发**：驱动关闭后仍操作；或重复注册 `onClose`。
-- **解决**：配对一次 `driver.onClose(uiSession::close)` 与 `uiSession.onClose(driver::close)`；不要重复注册。使用 `AndroidUiBinding.openFrameDriver(window, root)`（`[main]`）时，attach 监听清理走内部槽，`onClose` 留给调用方释放 `UiScheduler`。
+- **解决**：配对一次 `driver.onClose(uiSession::close)` 与 `uiSession.onClose(driver::close)`；不要重复注册。使用 `AndroidUiBinding.openFrameDriver(window, root)`（`1.2.3`）时，attach 监听清理走内部槽，`onClose` 留给调用方释放 `UiScheduler`。
 
 ### Q: 关闭顺序
 
-**先关 binding（或 `AndroidWindowFrameDriver`），再关共享窗口或 scheduler。** 在当前锁定的已发布 `meguviz-android-window:1.2.0` 上游基线中，`WindowFrameChannel` 尚未暴露 `onClose/isClosed`（上游 `MeguvizAndroid` `main` 已为下一版新增），桥无法及时观察「独立关闭共享 scheduler 但保持 window 活着」的异常顺序。详见 [Android 桥（消费者视角）](../guides/bridges-android.md)。
+**先关 binding（或 `AndroidWindowFrameDriver`），再关共享窗口或 scheduler。** 在当前锁定的已发布 `meguviz-android-window:1.2.0` 上游基线中，`WindowFrameChannel` 尚未暴露 `onClose/isClosed`（上游 `MeguvizAndroid` `1.2.3` 已新增），桥无法及时观察「独立关闭共享 scheduler 但保持 window 活着」的异常顺序。详见 [Android 桥（消费者视角）](../guides/bridges-android.md)。
 
 ---
 

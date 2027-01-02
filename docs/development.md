@@ -38,15 +38,15 @@ Windows 可用 `gradlew.bat`；遇到 JDK Unix-domain socket 临时目录问题�
 
 [SchedulerProbe.java](../scripts/performance/SchedulerProbe.java) 与 [SchedulerProbeV2.java](../scripts/performance/SchedulerProbeV2.java) 在计量前均会核验 FIFO、合并、公平轮转、重入、故障恢复、关闭清空及 `vararg` 数组外部修改隔离。
 
-### 当前 `1.2.3`（`main`）调度器架构与自适应要点
+### `1.2.3` 调度器架构与自适应要点
 
 - **紧凑列式 `StateTable` + 惰性冷数组 + 1 槽 MRU**：以平行数组取代 `LinkedHashMap<Any, StateEntry>`，消除 `Entry`/`StateEntry` 分配；冷数组（`valueActions`/`payloads`/`revisions`/`abandonedBelow`）按需惰性分配；`drain()` 期间对帧快照 `frameStates` 执行 O(1) `consumeIndex`（立即置空对象引用并保持探测链完整，全排空仅需单次 `Arrays.fill(table, 0)`）；1 槽 MRU 身份缓存加速高频同槽合并。
 - **内部零闭包参数化快路径（`submitStateWithValue`）**：`PropertyBinding.submit(value)` 对 `coalescible = true` 属性复用缓存的校验闭包与无捕获 `applyAction`，直接把快照写入 `StateTable.payloads`，消除每次提交的闭包分配。
 - **强类型 `CommandQueue` + 惰性批数组**：单命令路径采用强类型 `Array<(() -> Unit)?>`、`Array<(() -> Boolean)?>`，仅在出现 `submitBatch` 时惰性分配批数组，消除 Kotlin `TypeIntrinsics.beforeCheckcastToFunctionOfArity` 在 JDK 17 上的二级接口缓存慢路径；`discardInvalid` 保持逻辑释放 + 一次 O(C) 压实（历史对比数据见 [data/2026-11-08-discard-sweep.csv](performance/data/2026-11-08-discard-sweep.csv)，行为等价由 600 种子随机重入 `DiscardInvalidEquivalenceTest` 锁定）。
 - **原语 `IntArray` 分组环、迟滞缩容与 `pause()` 空闲释放**：`GroupTable` 与 `StateIndex` 直接按条目下标建链，消除 `applyState` 每次重查 `groupId()`；纯部分排空直出 `nextStateGroups` 跳过 `LinkedHashSet` 分配；`drain()` 按纯命令 / 纯状态 / 混合分派并外提状态写回；内部表与草稿数组超过容量 `64` 且连续 `64` 帧低载（`< 1/8` 或空载）时自动迟滞缩容回基线（表 `16`、草稿 `32`），`pause()` 与 `close()` 立即释放空闲内存。
-- **主线程 VSync Hub、64 位防溢出、保守步长采样与跨线程搭车补投**：`ChoreographerFrameDriver` 在 API 33+ 使用 `postVsyncCallback` 复制 `preferredFrameTimeline.deadlineNanos`（`estimated = false`），并通过按 `Looper` 引用计数的 `MainVsyncHub` 共享同线程 VSync 订阅；`UiScheduler.drain` 使用 64 位饱和差值 `saturatingRemainingNanos` 防止极端时间戳溢出，在默认 `System::nanoTime` 且快步长（`< 16 µs`、剩余 `> 256 µs`）下以保守步长（最高 `4`）减少时钟读取；`submitStateAsync` / `submitCommandAsync` 在 `dispatcher.post` 失败回滚时对并发搭车项执行补投；`:ui-core`、`:ui-widgets`、`:ui-frame-shared`、`:ui-recycler`、`:ui-text` 均附带 AGP 9 R8 Full-Mode `consumer-rules.pro`。
+- **主线程 VSync Hub、64 位防溢出、保守步长采样与跨线程搭车补投**：`ChoreographerFrameDriver` 在 API 33+ 使用 `postVsyncCallback` 复制 `preferredFrameTimeline.deadlineNanos`（`estimated = false`），并通过按 `Looper` 引用计数的 `MainVsyncHub` 共享同线程 VSync 订阅；`UiScheduler.drain` 使用 64 位饱和差值 `saturatingRemainingNanos` 防止极端时间戳溢出，在默认 `System::nanoTime` 全部路径（含 API < 33 无真实 deadline 帧）且快步长（`< 16 µs`、剩余 `> 256 µs`）下以保守步长（最高 `4`）减少时钟读取；`submitStateAsync` / `submitCommandAsync` 在 `dispatcher.post` 失败回滚时对并发搭车项执行补投；`:ui-core`、`:ui-widgets`、`:ui-recycler`、`:ui-text`、`:ui-android-bridge` 均附带 AGP 9 R8 Full-Mode `consumer-rules.pro`（`:ui-frame-shared` 直接委托 `:ui-core`，复用其规则）。
 
-### `SchedulerProbeV2` 静默主机实测（当前 `main`）
+### `SchedulerProbeV2` 静默主机实测（`1.2.3`）
 
 环境：Linux x86_64 主机、JDK `17` HotSpot、固定堆 `256m`、warmup `2000` / iterations `4000`、`size = 256`（仅用于调度/分配回归，**不外推为真机 ART 表现**）：
 
@@ -90,7 +90,7 @@ Windows 可用 `gradlew.bat`；遇到 JDK Unix-domain socket 临时目录问题�
 
 该探针依次校验真实候选类加载来源、阶段 1（`FlightCache` 单飞合并、预建 `READY` 票复用与取消隔离）、阶段 2（API 33+ `FrameTick` deadline 传递、`budgetSource` 缓存与 `androidResourceAuthority` 令牌身份复用）、阶段 3（多通道异步突发与内存裁剪）、阶段 4（`MeguvizDrawable` Android 桥周期门禁）与阶段 5（8 槽 × 4,000 轮稳态联合帧）。当前三仓联动静默主机实测：**`12,145 checks passed`**，`joint_steady` 中位 **`2,835 ns`（`2.84 µs/frame`）**、`p95 = 5,170 ns`、`p99 = 9,742 ns`、**`136 B/frame`**。该探针不向任何库的生产依赖添加兄弟库，单库用户无需运行。
 
-## 桥接层热路径与人因演进记录
+## 桥接层热路径与改动记录
 
 ### 会话与 Android 桥热路径（2026-11-10 起，保持公开签名兼容）
 
@@ -117,7 +117,7 @@ adb shell am instrument -w -e probe true -e probeRounds 30 -e probeWarmup 60 \
 
 ### Java 挂载人因修正（`ParentScope` `String` key 重载）
 
-`ViewKey` 是 Kotlin value class，原 `ParentScope` 挂载方法在 JVM 上带混淆后缀（如 `text-p42mYIk`），Java 源码无法调用。`ParentScope` 为 `view` / `text` / `edit` / `button` / `image` / `linear` / `frame` 均提供了带 `@JvmOverloads` 的 `String` key 重载（无对象分配，纯委托给 `ViewKey` 重载），并由 `integration/compile-fixtures/positive-java/JavaConsumer.java` 在 `verifyHost` 中以 `javac` 长期锁死。
+`ViewKey` 是 Kotlin value class，原 `ParentScope` 挂载方法在 JVM 上带混淆后缀（如 `text-p42mYIk`），Java 源码无法调用。`ParentScope` 为 `view` / `text` / `edit` / `button` / `image` / `linear` / `frame` 均提供了带 `@JvmOverloads` 的 `String` key 重载（无对象分配，纯委托给 `ViewKey` 重载），并由 `integration/compile-fixtures/positive-java/JavaConsumer.java` 在 `verifyHost` 中以 `javac` 持续验证。
 
 ## 验证边界与本地源码联调
 

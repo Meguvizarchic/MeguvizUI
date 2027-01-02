@@ -2,7 +2,7 @@
 
 本文档提供存量 Android 命令式代码迁移、MeguvizUI `1.0.0 -> 1.2.x` 升级、所有权与线程约束、高频排障以及安全回退方案。
 
-## 1. 存量命令式代码迁移范式
+## 1. 存量命令式代码迁移示例
 
 ### 1.1 `findViewById` + 手工 setter → `openMeguvizUi()` + `ViewRef.bind`
 
@@ -116,21 +116,21 @@ val binding = label.bind(Properties.plainText())
 
 ### 1.5 状态恢复边界 → 模型归业务，`ViewRestoration` 管表现
 
-- `ViewRestoration` 只保存并恢复焦点、滚动位置和 `EditText` 选区，**永远不恢复文本**。
+- `ViewRestoration` 只保存并恢复焦点、滚动位置和 `EditText` 选区，**不恢复文本**。
 - `EditText` 设置 `isSaveEnabled = false`，由应用恢复业务草稿后，按 `register(path, ref, root)` -> `restoreAfterLayout(root)` 顺序调用（空快照自动早退，不挂监听也不触发 `requestLayout()`）；用户在恢复触发前输入时调用 `restoration.userInteracted()` 撤销过期恢复。
 
 ## 2. 常见误区与推荐写法对照
 
-> 标注 `[main]` 的条目为 `1.2.3` 新增 API，尚未包含在已发布的 Maven Central `1.2.0` 制品中。
+> 标注 `[1.2.3]` 的条目为当前仓库 `1.2.3` 新增 API，尚未包含在已发布的 Maven Central `1.2.0` 制品中。
 
 | 场景 | 不推荐写法 | 推荐写法 | 说明 |
 | --- | --- | --- | --- |
-| 1. 高频展示属性刷新 | 每帧手写 `scheduler.submitState(slot) { view.text = v }`，或后台循环 `Handler.post` | 主线程一次绑定 `val b = ref.bind(Properties.plainText()/alpha()/enabled()/contentDescription())` 后反复 `b.submit(v)`；后台用 `session.submitStateAsync` | 同槽自动合并并复用缓存单例 `PropertySpec`（`textColor()` 自动跳过有状态 `ColorStateList` 比较），低载迟滞缩容 |
+| 1. 高频展示属性刷新 | 每帧手写 `scheduler.submitState(slot) { view.text = v }`，或后台循环 `Handler.post` | 主线程一次绑定 `val b = ref.bind(Properties.plainText()/alpha()/enabled()/contentDescription())` 后反复 `b.submit(v)`；后台用 `session.submitStateAsync` | 同槽自动合并并复用缓存单例 `PropertySpec`（`textColor()` 仅在 `textColors` 非空且非有状态 `ColorStateList` 时允许比较），低载迟滞缩容 |
 | 2. Activity 装配与销毁 | 手写 `FrameLayout` + `UiSession` + `FrameScope` + `onDestroy { session.close() }` | 普通 Activity 一行 `val ui = openMeguvizUi()`（Java: `UiScopeKt.openMeguvizUi(this)`） | 自动跟随 `ON_STOP`/`ON_START` 轻暂停（不推进 `attachDomain`、不覆写手工暂停），GC 安全销毁，零 AndroidX |
 | 3. Java / 简洁挂载 key | Kotlin 满屏 `ViewKey("id")`；Java 无法拼写 value class 混淆名 `text-p42mYIk` | `ui.scope.text("id", frameParams())`（`@JvmOverloads` String key 重载） | 与 `ViewKey` 零额外分配等价；`Properties.{alpha,enabled,contentDescription}`、`AndroidUiBinding.{open,openFrameDriver}`、`RegistrySnapshot.install`、`RestorationSnapshot.fromBundle` 均带 `@JvmStatic` |
 | 4. `WindowSession` 窗口协同 | 已有 `WindowSession` 却调 `openMeguvizUi()`、重复 `close()` 或另建孤立 `UiScheduler(ChoreographerFrameDriver())` | 完整会话用 `AndroidUiBinding.open(window, root)`（已挂入窗口生命周期并复用 `window.dispatcher()`）；仅复用帧通道用 `AndroidUiBinding.openFrameDriver(window, root)` `[1.2.3]` | 避免重复 `Handler` 与第二套帧循环；自定义宿主可用 3 参 `UiSession(env, driver, ownerDispatcher)` `[1.2.3]` |
 | 5. 分帧预热与冷启动超预算 | 在 `PrewarmWork.isCurrent` 中判 `!built`（`step()` 建完后自判失效），或单步超 2 ms 被反复丢弃 | 5 参 `PrewarmWork(isCurrent, isNeeded = { !built }, ...)` + `UiPrewarmer.attachYielding(session)` `[1.2.3]` | `isNeeded` 跳过已建项不耗帧；`attachYielding` 自动联动 `onDetach`/`onResourcesChanged`/`onClose`，O(1) 状态自愈且超单步预算让步至下一帧 |
-| 6. 列表突发更新与回收 | 不可变模型仍传逐项 `snapshotItem`；异步绑定不验 token；强制给拖拽同步 `notifyItemMoved` 列表套异步 Diff | 不可变模型用 4 参 `UiListAdapter` + `bindingToken(holder)` + `bindPartial` / `onRebind` 清理；先 `adapter = null` 再 `close()` | 双槽 `LatestWork` 双端 `0 B`；同 `itemId` 局部刷新直入 `bindPartial` 跳过 `onRebind`；含惰性 MainLooper、空表与头尾裁剪 Diff、`onFailedToRecycleView` 自动清理（拖拽同步重排列表保留原生 Adapter） |
+| 6. 列表突发更新与回收 | 不可变模型仍传逐项 `snapshotItem`；异步绑定不验 token；硬给拖拽同步 `notifyItemMoved` 列表套异步 Diff | 不可变模型用 4 参 `UiListAdapter` + `bindingToken(holder)` + `bindPartial` / `onRebind` 清理；先 `adapter = null` 再 `close()` | 双槽 `LatestWork` 双端 `0 B`；同 `itemId` 局部刷新直入 `bindPartial` 跳过 `onRebind`；含惰性 MainLooper、空表与头尾裁剪 Diff、`onFailedToRecycleView` 自动清理（拖拽同步重排列表保留原生 Adapter） |
 | 7. 长纯文本标签 | 全量文本盲开 `PrecomputedTextBinding` 或拿 `plainText()` 绑 `EditText` | 默认关闭，仅对 API 28+ `>= 256` 字非编辑纯文本显式 `enabled = true` | 双槽 `LatestTextWork` 双端 `0 B`；O(1) `invalidate()`/`close()`（通过 `onReleaseHandle` 即时摘除）、惰性 MainLooper 与 `TextView.setText` 偶发 `IAE` 自动回退普通文本 |
 | 8. Lumen 1.6.6 玻璃/棱镜 + Drawable 共存 | 裸调 `LumenSurfaceSession.bind` 与 UI/Drawable 互踩 `background`；Java 写 `bind(ref, opts, null)` 遇重载二义性 | `LumenUiBridge`: `bind(ref, opts, src, enh)` / `bindSource(ref, opts, contentSource[, enh])` / `bindPrism(...)` `[1.2.3]`；前景叠加用 Drawable `UiSession.bindRecipeForeground(ref)` | 与 `UiSession.bindRecipeBackground` 共享 `"background"` 互斥防双写；底层表面失绑时自动释放 `"background"` 租约；`"foreground"` 独立共存；Java `bindSource` 无重载歧义 |
 | 9. 批量状态 / 恢复与因果命令 | 循环多次 `submitState` 或逐节点 `ViewRestoration.register` 遍历整树；把点击/焦点放入可合并状态通道 | 同语义状态用 `submitStates(List<StateUpdate>)`；批量恢复用 `ViewRestoration.registerAll(entries, root)` `[1.2.3]`；因果保次用 `submitBatch(op1, op2)` | 单次 owner 校验与树扫描；`CleanupChain` 重入安全 |
@@ -165,9 +165,9 @@ val binding = label.bind(Properties.plainText())
 
 **行为差异提醒**：
 - `ChoreographerFrameDriver` 在 API `33+` 改用 `postVsyncCallback` 获取真实帧 deadline（`estimated = false`），为 traversal/draw 预留 `1 ms` 尾部；`1.2.3` 仅为 `Looper.getMainLooper()` 保留双缓冲可复用的 `MainVsyncHub` 槽位（非主 `Looper` 空闲仍移除），`ChoreographerFrameSource` 直接委托该驱动共享同一 Hub。
-- `UiScheduler` 在 `1.2.3` 增加 64 位饱和预算防溢出、连续 3 帧零剩余预算后第 4 帧放行 1 条防饥饿、默认 `System::nanoTime` 保守步长采样、异步派发失败搭车补投、64 帧低载迟滞缩容与 `pause()` 空闲内存释放（含 `handoff*` 表缩容）；`UiPlan` 与 `RegistrySnapshot.install` 改用显式迭代栈防深层递归爆栈。
-- `SHARED_READ` / `ALWAYS_WRITE` 不再执行不被读取的写后读回或额外快照；`Properties.textColor()` 在 `textColors` 为有状态 `ColorStateList` 时跳过相等比较；`PropertyBinding.submit`（`coalescible = true`）自动走列式状态表零闭包 `submitStateWithValue`。
-- `Dp.pixels` / `Sp.pixels` 拒绝非有限值与非法密度；`Properties.visibility()` 校验 `VISIBLE`/`INVISIBLE`/`GONE`，`Properties.alpha()` 校验 `[0.0, 1.0]`，`StateValue.Decimal` 校验有限值；`UiSession.reattach()` 允许在 `DETACHED` 且已显式 `recover()` 为 `ACTIVE` 时恢复，并防范重入撕裂；`invalidateTheme()` 同步通知 `onResourcesChanged` 监听。
+- `UiScheduler` 在 `1.2.3` 增加 64 位饱和预算防溢出、连续 3 帧零剩余预算后第 4 帧放行 1 条防饥饿、默认 `System::nanoTime` 保守步长采样（覆盖全部帧路径，含 API < 33）、异步派发失败搭车补投、64 帧低载迟滞缩容与 `pause()` 空闲内存释放（含 `handoff*` 表缩容）；`UiPlan` 与 `RegistrySnapshot.install` 改用显式迭代栈避免深层递归栈溢出。
+- `SHARED_READ` / `ALWAYS_WRITE` 不再执行不被读取的写后读回或额外快照；`Properties.textColor()` 仅在 `textColors` 非空且非有状态 `ColorStateList` 时允许比较；`PropertyBinding.submit`（`coalescible = true`）自动走列式状态表零闭包 `submitStateWithValue`。
+- `Dp.pixels` / `Sp.pixels` 拒绝非有限值与非法密度；`Properties.visibility()` 校验 `VISIBLE`/`INVISIBLE`/`GONE`，`Properties.alpha()` 校验 `[0.0, 1.0]`，`StateValue.Decimal` 校验有限值；`UiSession.reattach()` 允许在 `DETACHED` 且已显式 `recover()` 为 `ACTIVE` 时恢复，并避免重入导致状态不一致；`invalidateTheme()` 同步通知 `onResourcesChanged` 监听。
 - `:ui-core`/`:ui-widgets`/`:ui-recycler`/`:ui-text`/`:ui-android-bridge` 在 `1.2.3` 已自带 AGP 9 R8 Full-Mode 消费者规则（`:ui-frame-shared` 复用 `:ui-core` 规则）。
 
 ## 4. 生命周期、所有权与内存管理注意
@@ -203,7 +203,7 @@ val binding = label.bind(Properties.plainText())
 
 ## 6. 安全回退方案
 
-- **页面级回退**：通过 `session.inflate` / `session.borrow` 接入的存量 XML 页面，只需移除 `UiSession` 装配并恢复原 `findViewById` 赋值即可无损退回原实现。
+- **页面级回退**：通过 `session.inflate` / `session.borrow` 接入的存量 XML 页面，只需移除 `UiSession` 装配并恢复原 `findViewById` 赋值即可直接退回原实现。
 - **能力降级**：
   - `PrecomputedTextBinding` 出现设备字体/方向兼容疑虑时，将 `enabled = false` 即可立刻回退为普通 `TextView.setText`。
   - `SharedFrameDriver` 多会话合流不需要时，只需改回 `UiSession(CreationEnvironment(context))` 默认构造即可恢复每会话独立 `ChoreographerFrameDriver`。

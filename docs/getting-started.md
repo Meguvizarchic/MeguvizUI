@@ -7,7 +7,7 @@
 - **Android 与 JDK**：`compileSdk 37+`、`minSdk 27+`、JDK `17`（Java 字节码目标 `17`）；仓库启用 `google()` 与 `mavenCentral()`（**零 JitPack**）。
 - **Kotlin 版本**：
   - 消费 **Maven Central `1.2.0`**：至少需 **Kotlin `2.3+`**（制品以 `2.4.21` 编译，元数据 `2.4.0`）。
-  - 消费 **当前 `main` 本地源码构建（`1.2.3`）**：需 **Kotlin `2.4+`**（推荐 `2.5.0`，源码基线为 Kotlin `2.5.0` / 元数据 `2.5.0` / KSP `2.3.16`）。
+  - 消费 **当前仓库本地源码构建（`1.2.3`）**：需 **Kotlin `2.4+`**（推荐 `2.5.0`，源码基线为 Kotlin `2.5.0` / 元数据 `2.5.0` / KSP `2.3.16`）。
 - 常规应用接入 `meguviz-ui-widgets` 即可，它会自动传递依赖 `meguviz-ui-core`（参见 [01 · 添加依赖](quickstart/01-add-dependency.md)）。
 
 ## 一行接入（普通 `Activity` 推荐）
@@ -89,12 +89,12 @@ public final class MainActivity extends Activity {
 | 复用 `WindowSession` 帧通道 | `AndroidUiBinding.open(window, root)` / `openFrameDriver(window, root)`（`1.2.3`） | 在已有窗口会话下另建孤立 `ChoreographerFrameDriver` |
 | 状态保存与表现恢复 | 业务模型自存 + `ViewRestoration`（`register` / `registerAll`）恢复焦点/选区/滚动 | 指望 UI 快照恢复 `EditText` 文本 |
 
-> 完整 9 组反模式对照见 [迁移对照与排障](../.agents/skills/meguviz-ui/references/migration-patterns.md#2-常见误区与推荐写法对照) 与 [性能调优](performance/tuning.md)。
+> 完整 9 组常见误区对照见 [迁移对照与排障](../.agents/skills/meguviz-ui/references/migration-patterns.md#2-常见误区与推荐写法对照) 与 [性能调优](performance/tuning.md)。
 
 ## 四条关键约定
 
 1. **主线程独占**：`UiSession` 的构造、挂载、属性提交、释放和 `close()` 都必须在 Android 主线程调用，否则抛出 `IllegalStateException("UI operation requires the main thread")`。后台只做纯模型计算，或通过 `submitStateAsync` / `submitCommandAsync` / `requestClose()` 安全通信。
-2. **`session.close()` 与逆序关闭**：未使用 `openMeguvizUi()` 时必须在宿主销毁时调用 `session.close()`；组合 `WindowSession` 时须先关 binding 再关窗口会话（详见 [03 · 生命周期与关闭](quickstart/03-lifecycle-and-close.md)）。
+2. **`session.close()` 与逆序关闭**：未使用 `openMeguvizUi()` 时必须在宿主销毁时调用 `session.close()`；组合 `WindowSession` 时需先关 binding 再关窗口会话（详见 [03 · 生命周期与关闭](quickstart/03-lifecycle-and-close.md)）。
 3. **不要使用 `WeakHashMap<View, Binding>`**：绑定、注册句柄间接强引用 `View`，作为 value 放入以 `View` 为 key 的 `WeakHashMap` 会造成内存泄漏，应交给 `UiSession` / `onRelease` 管理。
 4. **状态恢复边界**：`ViewRestoration` 只管焦点、选区与滚动；文本与业务模型由应用先恢复（详见 [05 · 状态保存与恢复](quickstart/05-restoration.md)）。
 

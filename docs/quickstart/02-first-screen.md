@@ -140,7 +140,7 @@ val padding = Dp(24f).pixels(context)   // Int，随 displayMetrics 换算
 val textSize = Sp(16f).pixels(context)  // Float
 ```
 
-> 在当前 `main` 中，`Dp.pixels` 与 `Sp.pixels` 会校验 `value.isFinite()`，传入 `NaN` 或 `±Infinity` 将直接抛出 `IllegalArgumentException`（合法负值如负边距仍允许）。
+> 在 `1.2.3` 中，`Dp.pixels` 与 `Sp.pixels` 会校验有限值、正密度与换算溢出，传入 `NaN` 或 `±Infinity` 将直接抛出 `IllegalArgumentException`（合法负值如负边距仍允许，`-0.0f` 会归一化为 `0.0f`）。
 
 ## 常见报错
 

@@ -1,6 +1,6 @@
 # 性能调优
 
-本文基于 MeguvizUI `1.2.0` 现有公开 API 给出 P2 模块启用条件、调度器容量配置、跨线程投递与背压处理建议。
+本文基于 MeguvizUI `1.2.3`（及 Maven Central `1.2.0` 基线）的公开 API 给出 P2 模块启用条件、调度器容量配置、跨线程投递与背压处理建议。
 
 ## 1. 何时启用 P2 模块
 
@@ -20,21 +20,21 @@
 - **模型不可变（所有参与 `stableId` 与 `itemCallback` 的字段均为 `val`）**：使用不带 `snapshotItem` 的 4 参构造器，主线程每次提交只做一次整体数组拷贝。
 - **模型包含可变字段**：必须提供 `snapshotItem` 逐项复制可变字段，避免后台 Diff 读写竞态。
 - **双端零分配队列、空表/头尾裁剪 Diff 与 `bindPartial`（`1.2.3`）**：内部 `LatestWork` 采用双执行槽复用，突发提交下 owner 与 worker 线程队列分配均为 **`0 B`**；`UiListAdapter` 惰性解析主线程 `Handler`，并在后台 Diff 中对空表变化直发范围通知、对非空变更先裁剪首尾不变前缀/后缀（分页追加或前插可完全跳过 `DiffUtil`），缩小中段比对范围。对同 `itemId` 且 `payloads` 非空的局部刷新，直接进入 `bindPartial` 并跳过破坏性的 `onRebind(holder)`（未覆写默认推进代次并回退 `onRebind` + `bindFull`），同时按代次缓存 `bindingToken(holder)`。
-- **适用边界**：不可把必须按次执行的业务操作放入列表提交；需要拖拽期同步原地 `notifyItemMoved` 的排序列表与强制异步 Diff 语义冲突，应保留原生 `RecyclerView.Adapter` 而不强行迁移。`1.2.3` 新增 `onFailedToRecycleView` 自动清理未回收 holder；调用 `close()` 前仍须先从所有 `RecyclerView` 解绑。
+- **适用边界**：不可把必须按次执行的业务操作放入列表提交；需要拖拽期同步原地 `notifyItemMoved` 的排序列表与强制异步 Diff 语义冲突，应保留原生 `RecyclerView.Adapter` 而不硬迁。`1.2.3` 新增 `onFailedToRecycleView` 自动清理未回收 holder；调用 `close()` 前仍须先从所有 `RecyclerView` 解绑。
 
 ### 1.2 `ui-text`
 
 入口：`ui-text/src/main/kotlin/io/github/jichuo1/meguviz/ui/text/PrecomputedTextBinding.kt`。
 - 默认 `enabled = false`；只有满足全部条件（`API 28+`、纯 `String`、长度 `>= minimumLength` 默认 `256`、非 `EditText`、无 `filters`）时才进入后台预计算。
 - 不满足条件时 `submit()` 返回 `false` 并走普通 setter；字体/主题原地变化后须主动调用 `invalidate()`。
-- **O(1) 无效化与闭包复用（`1.2.3`）**：`invalidate()` 与 `close()` 不再调用全局 `scheduler.discardInvalid()` 扫描，改为由版本号在 drain 阶段以 O(1) 丢弃过期项，并在手动 `close()` 时通过 `session.onReleaseHandle(ref)` 即时摘除释放回调；状态通道复用缓存的校验/写入闭包并合并 `PrecomputedText.Params` 校验减少冗余克隆；惰性解析主线程 `Handler`，并在应用 `PrecomputedText` 时捕获 `TextView.setText` 偶发的 `IllegalArgumentException` 自动回退普通文本，避免调度器进入 `FAULTED`。内部 `LatestTextWork` 采用双槽复用（双端零分配）与原语 `Long` 版本号。预计算节省的是主线程测量与设置文本耗时，后台计算自身会让结果晚到约 1 ms 左右。
+- **O(1) 失效与闭包复用（`1.2.3`）**：`invalidate()` 与 `close()` 不再调用全局 `scheduler.discardInvalid()` 扫描，改为由版本号在 drain 阶段以 O(1) 丢弃过期项，并在手动 `close()` 时通过 `session.onReleaseHandle(ref)` 即时摘除释放回调；状态通道复用缓存的校验/写入闭包并合并 `PrecomputedText.Params` 校验减少冗余克隆；惰性解析主线程 `Handler`，并在应用 `PrecomputedText` 时捕获 `TextView.setText` 偶发的 `IllegalArgumentException` 自动回退普通文本，避免调度器进入 `FAULTED`。内部 `LatestTextWork` 采用双槽复用（双端零分配）与原语 `Long` 版本号。预计算节省的是主线程测量与设置文本耗时，后台计算自身会让结果晚到约 1 ms 左右。
 
 ### 1.3 `ui-prewarm`
 
 入口：`ui-prewarm/src/main/kotlin/io/github/jichuo1/meguviz/ui/prewarm/UiPrewarmer.kt`。
 - `UiPrewarmer.attach(session, capacity = 4, maxUnitsPerWork = 32, maxUnitNanos = 2_000_000)` 复用会话调度器，每帧最多执行 1 个单元；`1.2.3` 起 `attach` / `attachYielding` 自动订阅 `session.onDetach`、`session.onResourcesChanged` 与 `session.onClose`，宿主不再需要在 detach 或本地资源刷新时手动同步（低内存 `onLowMemory()` 仍由宿主触发）。
 - **让步分帧模式 `yielding` / `attachYielding`（`1.2.3` 新增）**：默认模式下单步超过 `maxUnitNanos` 会以 `PrewarmStop.OVER_BUDGET` 丢弃当前预热项（冷启动偶发耗时尖峰容易提前放弃）；改用 `UiPrewarmer.attachYielding(session, ...)` 或 `UiPrewarmer.yielding(...)` 后，超预算单步会让出到下一帧继续推进（若已完成则直接 `ready()`），且跳过过期项超时同样安全让渡至下一帧，同时继续受 `maxUnitsPerWork` 约束。
-- **跳过已建/过期页面与 O(1) 状态自愈（`1.2.3`）**：使用 5 参 `PrewarmWork(isCurrent, isNeeded, step, ready, discard)` 把“是否仍需预热”（如 `{ !builtPages[index] }`）放进 `isNeeded`（仅在 `step()` 开始前检查，返回 `false` 直接以 `CANCELLED` 跳过并**同帧推进下一条目**），切勿放进 `isCurrent` 导致 `step()` 完成后自判失效并报 `RESOURCE_CHANGED`。共享调度器从 `PAUSED`/`FAULTED` 恢复后调用 `checkScheduler()` 改用 O(1) 已清理操作数基线与 `pendingCommandCount > 0` 识别外部清空队列并自愈重挂（不再每帧执行全局 `discardInvalid()` 扫描）。提交返回 `PrewarmSubmission`（`Accepted` / `Closed` / `AtCapacity` / `SchedulerUnavailable`）。
+- **跳过已建/过期页面与 O(1) 状态自愈（`1.2.3`）**：使用 5 参 `PrewarmWork(isCurrent, isNeeded, step, ready, discard)` 把“是否仍需预热”（如 `{ !builtPages[index] }`）放进 `isNeeded`（仅在 `step()` 开始前检查，返回 `false` 直接以 `CANCELLED` 跳过并**同帧推进下一条目**），不要放进 `isCurrent` 导致 `step()` 完成后自判失效并报 `RESOURCE_CHANGED`。共享调度器从 `PAUSED`/`FAULTED` 恢复后调用 `checkScheduler()` 改用 O(1) 已清理操作数基线与 `pendingCommandCount > 0` 识别外部清空队列并自愈重挂（不再每帧执行全局 `discardInvalid()` 扫描）。提交返回 `PrewarmSubmission`（`Accepted` / `Closed` / `AtCapacity` / `SchedulerUnavailable`）。
 
 ### 1.4 `ui-frame-shared`
 
@@ -73,19 +73,19 @@
 
 ---
 
-## 4. 背压、批量提交与常见反模式速查
+## 4. 背压、批量提交与常见误用速查
 
 - 调度器拒绝时返回 `SubmitResult.Rejected(reason)`（`PAUSED`、`FAULTED`、`CLOSED`、`STATE_CAPACITY`、`COMMAND_CAPACITY`、`EMPTY_BATCH`），调用方须按原因处理退避、节流或状态恢复。
 - `UiScheduler.submitStates(updates: List<StateUpdate>)` 适合把同一语义集合的多个槽位更新合并为一次 owner 校验、一次帧请求与批内按槽去重；超出 `stateCapacity` 时保留已入队的前序条目。需要跨属性的严格先后执行顺序时，改用 `submitBatch`。
 
-| 常见低效/高危写法（反模式） | 推荐快路径写法 | 原因 |
+| 常见低效或易出错写法 | 推荐快路径写法 | 原因 |
 | --- | --- | --- |
 | 高频手写 `scheduler.submitState(slot) { view.text = v }` | 一次 `ref.bind(Properties.plainText()/alpha()/enabled()/...)` + 反复 `binding.submit(v)` | 命中 `submitStateWithValue` 零闭包快路径，避免每帧分配闭包 |
 | 后台循环 `handler.post { binding.submit(v) }` | `session.submitStateAsync(slot, token::isCurrent) { ... }` | N 次更新折叠为 1 次主线程派发与合并 |
 | `WindowSession` 页面另建 `UiScheduler(ChoreographerFrameDriver())` | `AndroidUiBinding.openFrameDriver(window, root)`（`1.2.3`） | 复用窗口帧通道并自动跟踪 attach/detach |
 | `PrewarmWork.isCurrent` 里判 `!built` 或冷启动因首步超 2 ms 被反复放弃 | 5 参 `PrewarmWork(isCurrent, isNeeded = { !built }, ...)` + `UiPrewarmer.attachYielding(session)`（`1.2.3`） | 跳过已建项不耗帧，超单步预算让步下一帧而非中止 |
 | 逐节点循环调用 `ViewRestoration.register` 遍历整棵树 | `ViewRestoration.registerAll(entries, root)`（`1.2.3`） | 单次扫描已占用原生 ID，避免 O(N²) 树遍历且失败原子回滚 |
-| 用 `WeakHashMap<View, Binding>` 缓存绑定/桥接句柄 | 由 `UiSession` / `session.onRelease(ref)` 托管 | Binding 间接强引用 View，放入 `WeakHashMap` 会造成永久泄漏环 |
+| 用 `WeakHashMap<View, Binding>` 缓存绑定/桥接句柄 | 由 `UiSession` / `session.onRelease(ref)` 托管 | Binding 间接强引用 View，放入 `WeakHashMap` 会造成内存泄漏 |
 
 ---
 

@@ -3,10 +3,10 @@
 ## 版本与 BOM（`1.2.0`）
 
 - **Maven Central 已发布版本**：`1.2.0`（groupId 为 `io.github.jichuo1.meguviz`）。
-- **家族 BOM**：`io.github.jichuo1.meguviz:meguviz-bom:1.2.0` 已同步发布到 Maven Central，集中对齐 MeguvizUI 的 12 个已发布 `1.2.0` 制品及家族其他库。
+- **家族 BOM**：`io.github.jichuo1.meguviz:meguviz-bom:1.2.0` 已同步发布到 Maven Central，统一管理 MeguvizUI 的 12 个已发布 `1.2.0` 制品及家族其他库。
 - **未上 Central 的唯一例外**：`meguviz-ui-lumen-bridge` 尚未发布到 Maven Central，仅可源码构建启用 `-PenableLumen=true` 并通过本地 Maven 消费（上游直接从 Maven Central 解析 `io.github.jichuo1:lumen-engine:1.6.6`，零 JitPack；参见 [Lumen 桥接指南](../guides/bridges-lumen.md)）。
 
-> 环境底线：`compileSdk 37+`、`minSdk 27`、JDK `17`；消费 Maven Central `1.2.0` 需 Kotlin `2.3+`（`2.4.21` 编译，元数据 `2.4.0`），消费当前 `main` 本地候选仓库需 Kotlin `2.4+`（`2.5.0` 编译，元数据 `2.5.0`；详细工具链见 [安装与接入](../installation.md)）。
+> 环境要求：`compileSdk 37+`、`minSdk 27`、JDK `17`；消费 Maven Central `1.2.0` 需 Kotlin `2.3+`（`2.4.21` 编译，元数据 `2.4.0`），消费当前仓库本地候选仓库（`1.2.3`）需 Kotlin `2.4+`（`2.5.0` 编译，元数据 `2.5.0`；详细工具链见 [安装与接入](../installation.md)）。
 
 ## 常规应用：通过 BOM 接入 Maven Central
 
@@ -91,7 +91,7 @@ dependencyResolutionManagement {
 | `Could not find io.github.jichuo1.meguviz:meguviz-ui-codegen:` | `ksp(...)` 未传入 BOM 或版本 | 在 `ksp(...)` 与 `compileOnly(...)` 同处添加 `platform(bom)` |
 | `Could not find io.github.jichuo1.meguviz:meguviz-ui-lumen-bridge` | Lumen 桥未发布到 Central | 从源码仓库执行 `-PenableLumen=true publishCandidate` 后走本地消费 |
 | `uses-sdk:minSdkVersion X cannot be smaller than version 27` | 应用 `minSdk` 低于 `27` | 将消费模块 `minSdk` 提升至 `27` 及以上 |
-| `Metadata version 2.4.0 / 2.5.0 ...` / `class file has wrong version 61` | Kotlin 版本过低或 JDK < `17` | 升级至 JDK `17`；消费 Central `1.2.0` 需 Kotlin `2.3+`，消费当前 `main` 本地仓库需 Kotlin `2.4+`（推荐 `2.5.0`） |
+| `Metadata version 2.4.0 / 2.5.0 ...` / `class file has wrong version 61` | Kotlin 版本过低或 JDK < `17` | 升级至 JDK `17`；消费 Central `1.2.0` 需 Kotlin `2.3+`，消费当前仓库本地构建（`1.2.3`）需 Kotlin `2.4+`（推荐 `2.5.0`） |
 
 ## 下一步
 

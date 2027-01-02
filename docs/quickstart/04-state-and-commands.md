@@ -11,15 +11,18 @@
 
 ## 常用属性：优先复用 `Properties`（零闭包快路径）
 
-源码：`ui-widgets/src/main/kotlin/io/github/jichuo1/meguviz/ui/widgets/Properties.kt`（5 个内置工厂均返回缓存单例，零重复分配）。
+源码：`ui-widgets/src/main/kotlin/io/github/jichuo1/meguviz/ui/widgets/Properties.kt`（以下 8 个工厂均返回缓存单例，复用实例不重复构造；其中后 3 项为 `1.2.3` 新增并带 `@JvmStatic`）。
 
 | 方法 | 类型 | 适用场景 |
 | --- | --- | --- |
 | `plainText()` | `PropertySpec<TextView, String>` | 无编辑或过滤器副作用的不可变标签；`coalescible = true`、`SHARED_READ` |
 | `richText()` | `PropertySpec<TextView, CharSequence>` | 富文本；每次提交均到达 `TextView`，不按 `toString()` 去重 |
-| `textColor()` | `PropertySpec<TextView, Int>` | 文本颜色；启用 `resourceSensitive = true` |
-| `visibility()` | `PropertySpec<View, Int>` | 任意 `View` 可见性 |
+| `textColor()` | `PropertySpec<TextView, Int>` | 文本颜色；启用 `resourceSensitive = true`，仅在 `textColors` 非空且非有状态 `ColorStateList` 时比较 |
+| `visibility()` | `PropertySpec<View, Int>` | 任意 `View` 可见性（`1.2.3` 校验 `VISIBLE`/`INVISIBLE`/`GONE`） |
 | `checked()` | `PropertySpec<CompoundButton, Boolean>` | 复选或开关状态；命令语义，保留重复切换 |
+| `alpha()`（`1.2.3`） | `PropertySpec<View, Float>` | 透明度；`coalescible = true`，校验有限值 `[0.0, 1.0]` 并归一化 `-0.0f` |
+| `enabled()`（`1.2.3`） | `PropertySpec<View, Boolean>` | 可用/禁用状态；`coalescible = true`、`SHARED_READ` |
+| `contentDescription()`（`1.2.3`） | `PropertySpec<View, CharSequence?>` | 无障碍内容描述；`coalescible = true`，可变文本自动快照 |
 
 ```kotlin
 val title = FrameScope(session, root).text("title", frameParams()) { text = "Ready" }

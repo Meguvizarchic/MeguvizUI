@@ -8,7 +8,7 @@
 | --- | --- |
 | [AI Skill 接入与迁移](../.agents/skills/meguviz-ui/SKILL.md) | 四阶段接入与迁移工作流（含模块速查与排障参考） |
 | [快速上手](getting-started.md) | 1 页速通：一行接入 `openMeguvizUi()`、场景选型与核心快路径 |
-| [01 · 添加依赖](quickstart/01-add-dependency.md) | Maven Central `1.2.0` / `1.2.3`、`meguviz-bom`、工具链要求与 KSP BOM 提醒 |
+| [01 · 添加依赖](quickstart/01-add-dependency.md) | Maven Central `1.2.0` / 当前仓库 `1.2.3`、`meguviz-bom`、工具链要求与 KSP BOM 提醒 |
 | [02 · 第一屏与挂载](quickstart/02-first-screen.md) | 最小 `Activity`、挂载 `TextView`、绑定属性 |
 | [03 · 生命周期与关闭](quickstart/03-lifecycle-and-close.md) | 主线程约束、`close()`、`detach` / `reattach` 与内存管理注意 |
 | [04 · 状态与命令](quickstart/04-state-and-commands.md) | `PropertyBinding` 零闭包快路径、`UiScheduler`、批次操作 |
@@ -66,7 +66,7 @@
 
 ## 版本说明
 
-- **当前仓库版本 `1.2.3`（`main`）**：Gradle `9.9.4` / AGP `9.5.3` / Kotlin `2.5.0`（`mv=2.5.0`，消费方需 `2.4+`）/ KSP `2.3.16` / JDK `17`（零 JitPack，Lumen 桥锁定 Maven Central `io.github.jichuo1:lumen-engine:1.6.6`）。
+- **当前仓库版本 `1.2.3`**：Gradle `9.9.4` / AGP `9.5.3` / Kotlin `2.5.0`（`mv=2.5.0`，消费方需 `2.4+`）/ KSP `2.3.16` / JDK `17`（零 JitPack，Lumen 桥锁定 Maven Central `io.github.jichuo1:lumen-engine:1.6.6`）。
 - **Maven Central 已发布基线 `1.2.0`**：通过 `io.github.jichuo1.meguviz:meguviz-bom:1.2.0` 提供 12 个 MeguvizUI 制品（Kotlin `2.4.21` / `mv=2.4.0`，消费方 `2.3+`）。
 - **未上 Central 例外**：`meguviz-ui-lumen-bridge` 仍仅支持源码构建。
 - **API 与编译基线**：公开 JVM 描述符基线见 [api](../api)，可编译正负类型案例见 [compile-fixtures](../integration/compile-fixtures)。
