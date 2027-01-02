@@ -1,6 +1,6 @@
 # MeguvizUI API 与模块速查
 
-本文档汇总 MeguvizUI 的全部制品坐标、工具链要求（已发布 Maven Central `1.2.0` 与当前 `main` `1.2.3`）、核心 API 签名及与家族其他库的边界。
+本文档汇总 MeguvizUI 的全部制品坐标、工具链要求（已发布 Maven Central `1.2.0` 与当前仓库 `1.2.3`）、核心 API 签名及与家族其他库的边界。
 
 ## 1. 工具链与发布要求
 
@@ -11,16 +11,16 @@
 | `compileSdk` | `37` 或更新版本 | 库模块均在 `compileSdk = 37` 下编译与验证 |
 | `minSdk` | `27` | 消费工程的 `minSdk` 不得低于 `27` |
 | JDK / 字节码目标 | JDK `17`（`JVM_17`） | 全部 Android 与 JVM 模块固定 `JavaVersion.VERSION_17`（`major = 61`），未变更 |
-| Kotlin 编译器 | Central `1.2.0` 需 `2.3+`；`main` 源码需 `2.4+` | 已发布 Central `1.2.0` 制品为 Kotlin `2.4.21`（元数据 `2.4.0`）；当前 `main` 以 Kotlin `2.5.0` 编译（实测元数据 `2.5.0`，推荐 `2.5.0`） |
-| KSP（仅 Codegen） | `2.3.16`（`main` 基线） | 仅使用 `meguviz-ui-codegen` 时需要启用 `com.google.devtools.ksp` 插件（已发布 `1.2.0` 为 `2.3.12`） |
-| Gradle / AGP 基线 | Gradle `9.9.4` / AGP `9.5.3` | 当前 `main` 源码构建锁定的版本基线（Android 模块使用 AGP 内置 Kotlin） |
+| Kotlin 编译器 | Central `1.2.0` 需 `2.3+`；`1.2.3` 源码需 `2.4+` | 已发布 Central `1.2.0` 制品为 Kotlin `2.4.21`（元数据 `2.4.0`）；当前仓库（`1.2.3`）以 Kotlin `2.5.0` 编译（实测元数据 `2.5.0`，推荐 `2.5.0`） |
+| KSP（仅 Codegen） | `2.3.16`（`1.2.3` 基线） | 仅使用 `meguviz-ui-codegen` 时需要启用 `com.google.devtools.ksp` 插件（已发布 `1.2.0` 为 `2.3.12`） |
+| Gradle / AGP 基线 | Gradle `9.9.4` / AGP `9.5.3` | 当前仓库（`1.2.3`）源码构建锁定的版本基线（Android 模块使用 AGP 内置 Kotlin） |
 | Maven 仓库 | `google()` 与 `mavenCentral()` | **零 JitPack**：`ui-lumen-bridge` 亦直接从 Maven Central 解析 `io.github.jichuo1:lumen-engine:1.6.6` |
 
-> **发布边界提示**：当前仓库版本已提升至 **`1.2.3`**（`main`）；Maven Central 已发布的 `1.2.0` 制品遵循不可变原则。下文中标注 **`[main / 下一版]`** 的新增公开符号包含于 `1.2.3`，尚未包含在已冻结的 Central `1.2.0` 制品中。
+> **发布边界提示**：当前仓库版本为 **`1.2.3`**；Maven Central 已发布的 `1.2.0` 制品遵循不可变原则。下文中标注 **`[1.2.3]`** 的新增公开符号尚未包含在已冻结的 Central `1.2.0` 制品中。
 
 ## 2. Maven 制品与版本说明（仓库 `1.2.3` / Central `1.2.0`）
 
-统一 BOM（Central 已发布）：`io.github.jichuo1.meguviz:meguviz-bom:1.2.0`（集中对齐家族 33 个 `1.2.0` 制品）。
+统一 BOM（Central 已发布）：`io.github.jichuo1.meguviz:meguviz-bom:1.2.0`（统一管理家族 33 个 `1.2.0` 制品）。
 
 ### 2.1 已发布到 Maven Central 的 12 个制品（Central `1.2.0`，仓库 `1.2.3`）
 
@@ -174,10 +174,10 @@ class UiSession : AutoCloseable {
 }
 ```
 
-内置 `Properties`（`io.github.jichuo1.meguviz.ui.widgets.Properties`；8 个工厂均返回缓存单例，零重复分配；原有 5 项维持 `Properties.INSTANCE` 实例方法保 `1.0.0` 二进制兼容，后 3 项为 `1.2.3` 新增且带 `@JvmStatic`）：
+内置 `Properties`（`io.github.jichuo1.meguviz.ui.widgets.Properties`；8 个工厂均返回缓存单例，复用实例不重复构造；原有 5 项维持 `Properties.INSTANCE` 实例方法保 `1.0.0` 二进制兼容，后 3 项为 `1.2.3` 新增且带 `@JvmStatic`）：
 - `plainText()`: `PropertySpec<TextView, String>`，`SHARED_READ`、`coalescible = true`（仅适合不可变普通标签，不适合 `EditText` 或带 filter 控件）。
 - `richText()`: `PropertySpec<TextView, CharSequence>`，`ALWAYS_WRITE`、`coalescible = false`（`String`/`SpannedString` 透传，其余拷贝为 `SpannedString`）。
-- `textColor()`: `PropertySpec<TextView, Int>`，`SHARED_READ`、`coalescible = true`、`resourceSensitive = true`（`comparisonAllowed` 在 `textColors` 为有状态 `ColorStateList` 时返回 `false`，避免覆盖状态色表时误跳过）。
+- `textColor()`: `PropertySpec<TextView, Int>`，`SHARED_READ`、`coalescible = true`、`resourceSensitive = true`（`comparisonAllowed` 仅在 `textColors` 非空且非有状态 `ColorStateList` 时允许比较，避免覆盖状态色表时误跳过）。
 - `visibility()`: `PropertySpec<View, Int>`，`SHARED_READ`、`coalescible = true`（`1.2.3` 校验 `VISIBLE`/`INVISIBLE`/`GONE`）。
 - `checked()`: `PropertySpec<CompoundButton, Boolean>`，`ALWAYS_WRITE`、`coalescible = false`（保留重复切换）。
 - `alpha()`（`1.2.3`，`@JvmStatic`）: `PropertySpec<View, Float>`，`EffectMask.PAINT`、`SHARED_READ`、`coalescible = true`（校验有限值 `[0.0, 1.0]` 并归一化 `-0.0f`）。
@@ -221,15 +221,15 @@ class UiScheduler(
 }
 ```
 
-`SubmitResult` 取值：`Accepted`、`Coalesced`、`Rejected(reason: RejectionReason)`；`RejectionReason` 取值：`PAUSED`、`FAULTED`、`CLOSED`、`STATE_CAPACITY`、`COMMAND_CAPACITY`、`EMPTY_BATCH`。`1.2.3` 自适应特性：`ChoreographerFrameDriver` 仅为 `Looper.getMainLooper()` 保留双缓冲可复用的 `MainVsyncHub` 槽位（非主 `Looper` 空闲仍移除以防泄漏）；`UiScheduler` 支持异步派发失败搭车补投与多线程乱序回滚保护、64 位饱和帧预算防溢出、连续 3 帧零剩余预算后第 4 帧放行 1 条防饥饿、默认 `System::nanoTime` 下保守步长时钟采样、连续 64 帧低载迟滞缩容及 `pause()` / `close()` 空闲内存释放（含 `handoff*` 表缩容）。
+`SubmitResult` 取值：`Accepted`、`Coalesced`、`Rejected(reason: RejectionReason)`；`RejectionReason` 取值：`PAUSED`、`FAULTED`、`CLOSED`、`STATE_CAPACITY`、`COMMAND_CAPACITY`、`EMPTY_BATCH`。`1.2.3` 自适应特性：`ChoreographerFrameDriver` 仅为 `Looper.getMainLooper()` 保留双缓冲可复用的 `MainVsyncHub` 槽位（非主 `Looper` 空闲仍移除以防泄漏）；`UiScheduler` 支持异步派发失败搭车补投与多线程乱序回滚保护、64 位饱和帧预算防溢出、连续 3 帧零剩余预算后第 4 帧放行 1 条防饥饿、默认 `System::nanoTime` 下保守步长时钟采样（覆盖全部帧路径，含 API < 33）、连续 64 帧低载迟滞缩容及 `pause()` / `close()` 空闲内存释放（含 `handoff*` 表缩容）。
 
 ### 3.4 状态恢复、P2 模块与可选桥入口
 
 | 类 / 方法 | 包名 | 关键用途（含 `[1.2.3]` 增量标注） |
 | --- | --- | --- |
 | `ViewRestoration` / `RestorationSnapshot` | `io.github.jichuo1.meguviz.ui.state` | 登记稳定 path 与 id，布局后恢复焦点、选区与滚动；不恢复文本（`1.2.3` 新增单次扫描批量 `registerAll`、空快照 `restoreAfterLayout` 早退、`DETACHED` 保留已保存快照与 `@JvmStatic RestorationSnapshot.fromBundle`） |
-| `RegistrySnapshot` | `io.github.jichuo1.meguviz.ui.extensions` | 静态扩展解析快照（`1.2.3` 为 `install` 新增 `@JvmStatic` 并改用显式迭代栈防深层依赖链爆栈） |
-| `UiPlan` / `PlanNode` / `PlanComponent` / `MountedUiPlan` | `io.github.jichuo1.meguviz.ui.plan` | `validate() -> resolve() -> bind() -> mount()` 分阶段纯数据挂载（`1.2.3` 全流程改用显式迭代栈防爆栈，并主动感知直接关闭的 `UiSession`） |
+| `RegistrySnapshot` | `io.github.jichuo1.meguviz.ui.extensions` | 静态扩展解析快照（`1.2.3` 为 `install` 新增 `@JvmStatic` 并改用显式迭代栈避免深层依赖链栈溢出） |
+| `UiPlan` / `PlanNode` / `PlanComponent` / `MountedUiPlan` | `io.github.jichuo1.meguviz.ui.plan` | `validate() -> resolve() -> bind() -> mount()` 分阶段纯数据挂载（`1.2.3` 全流程改用显式迭代栈避免栈溢出，并主动感知直接关闭的 `UiSession`） |
 | `@GenerateUiFactory(id, schema = 1)` | `io.github.jichuo1.meguviz.ui.codegen` | 为 public 顶层非泛型单一非空 `Context` 构造 View 生成 `*UiGenerated` 与 `*ViewRef` |
 | `UiListAdapter` | `io.github.jichuo1.meguviz.ui.recycler` | 后台有界 Diff 列表适配（4 参不可变路径 / 5 参 `snapshotItem`）；双槽 `LatestWork` 双端 `0 B`；`1.2.3` 含惰性 MainLooper、后台空表与头尾裁剪 Diff、同 `itemId` 局部刷新直入 `bindPartial` 跳过 `onRebind`、按代次缓存 `bindingToken(holder)`、`onFailedToRecycleView` 与 R8 消费者规则 |
 | `PrecomputedTextBinding` | `io.github.jichuo1.meguviz.ui.text` | 默认关闭（`enabled = false`），API 28+ 长纯文本异步预计算，占用 `"text"`；双槽 `LatestTextWork` 双端 `0 B`；`1.2.3` 含 O(1) `invalidate()`/`close()`（去全局 `discardInvalid()` 扫描并通过 `onReleaseHandle` 即时摘除）、复用状态闭包、减少 `Params` 克隆、惰性 MainLooper、`setText` `IAE` 回退、API 33 隔离与 R8 消费者规则 |

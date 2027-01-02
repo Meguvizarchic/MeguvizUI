@@ -149,7 +149,7 @@ sealed class SubmitResult {
 
 - 状态容量按**不同槽位数量**计数（含当前帧尚未处理的快照），命令容量按**操作项数量**计数（批次按展开后项数计）。
 - 调度器处于 `PAUSED`、`FAULTED` 或 `CLOSED` 时拒绝全部新提交；空集合 / 空批次返回 `EMPTY_BATCH`。
-- **背压原则**：队列有界是有意设计，切勿把容量设为无限来掩盖更新过载。调用方应检查 `SubmitResult`，根据 `reason` 决定丢弃、节流或重建。
+- **背压原则**：队列有界是有意设计，不要把容量设为无限来掩盖更新过载。调用方应检查 `SubmitResult`，根据 `reason` 决定丢弃、节流或重建。
 
 ## 帧内 `drain` 与工作预算
 
@@ -160,7 +160,7 @@ sealed class SubmitResult {
 - 单调时间预算、64 位饱和防溢出与连续零预算保护（`1.2.3`）：
   - `estimated = false`（平台给出真实 deadline）：采用 64 位饱和差值 `saturatingRemainingNanos(deadline, started)` 防止极端时间戳有符号溢出，取 `min(maxFrameWorkNanos, remaining - 1_000_000)`，为 traversal/draw 预留 `1 ms` 尾部；单帧 `remaining <= 1 ms` 时仍保持退让，但若连续 3 帧剩余预算归零导致未能推进任何工作，第 4 帧会强制放行 1 条操作并清零计数，防止队列长期饥饿；
   - `estimated = true`（deadline 未知或估计）：仅采用 `maxFrameWorkNanos`（默认 `2 ms`）。
-- **系统时钟保守步长采样（`1.2.3`）**：当使用默认 `System::nanoTime` 时，空队列直接跳过冗余读钟；执行期间若单步耗时 `< 16 µs` 且剩余预算 `> 256 µs`，时钟采样步长会保守递增（最高 `4` 个操作采样一次 `System.nanoTime()`）；一旦出现慢操作或剩余预算逼近 `256 µs`，步长立刻回退为 `1`（逐操作采样）。注入自定义 `nanoTime` 时始终逐操作采样。
+- **系统时钟保守步长采样（`1.2.3`）**：当使用默认 `System::nanoTime` 时（覆盖全部帧路径，包括 API < 33 无真实 deadline 帧），空队列直接跳过冗余读钟；执行期间若单步耗时 `< 16 µs` 且剩余预算 `> 256 µs`，时钟采样步长会保守递增（最高 `4` 个操作采样一次 `System.nanoTime()`）；一旦出现慢操作或剩余预算逼近 `256 µs`，步长立刻回退为 `1`（逐操作采样）。注入自定义 `nanoTime` 时始终逐操作采样。
 
 时间预算在操作边界检查，不中断单个执行中的 setter。每个操作运行前即时复核 `isValid`；无效条目直接释放（计入 `staleOperations`）。若校验器或 `action` 抛出异常，调度器记录 `SchedulerFailure`，切入 `FAULTED` 并清空待处理队列（`Error` 会继续向上抛出）。
 

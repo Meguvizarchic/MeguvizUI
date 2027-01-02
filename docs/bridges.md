@@ -36,7 +36,7 @@ python scripts/import-upstream-candidates.py --repository <android-maven-reposit
 
 ## 联合接入与后台任务
 
-- 普通 UI 属性继续通过 `PropertyBinding.submit` 更新，Lumen 材质由 Lumen 独立管理；在同一 `UiSession` 中，`LumenUiBridge` 与 Drawable 的 `UiSession.bindRecipeBackground` 共享 `"background"` 属性互斥表（禁止双写同一 View 背景），前景叠加请使用 Drawable 的 `UiSession.bindRecipeForeground`（占 `"foreground"` 槽）。
+- 普通 UI 属性继续通过 `PropertyBinding.submit` 更新，Lumen 材质由 Lumen 独立管理；在同一 `UiSession` 中，`LumenUiBridge` 与 Drawable 的 `UiSession.bindRecipeBackground` 共享 `"background"` 属性互斥表（避免双写同一 View 背景），前景叠加请使用 Drawable 的 `UiSession.bindRecipeForeground`（占 `"foreground"` 槽）。
 - 有 `WindowSession` 时优先使用 `AndroidUiBinding.open(window, root)`（完整会话）或 `AndroidUiBinding.openFrameDriver(window, root)`（独立调度器）复用上游帧通道与派发器，不在同一回调外另建孤立的 `ChoreographerFrameDriver` 或多余 `Handler`。
 - `UiSession`、属性绑定与帧通道的创建及关闭都在主线程完成。后台线程只准备纯数据结果，再通过 `UiSession.submitStateAsync` / `submitCommandAsync` 或宿主有界 mailbox 投递回主线程。
 - 状态通道只适合允许覆盖中间值的展示属性；需保留次数的交互与业务操作走命令通道。取消、过期与投递拒绝均应显式清理，不通过改大成无界队列掩盖背压。

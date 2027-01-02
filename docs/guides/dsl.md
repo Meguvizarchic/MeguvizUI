@@ -110,7 +110,7 @@ fun frameParams(width: Int = MatchParent, height: Int = WrapContent,
                 configure: FrameLayout.LayoutParams.() -> Unit = {}): FrameLayout.LayoutParams
 ```
 
-`Dp` / `Sp` 是值类型，按当前 `Context` 的 `displayMetrics` 换算（当前 `main` 中会校验 `value.isFinite()`，拒绝 `NaN`/`±Infinity`）：
+`Dp` / `Sp` 是值类型，按当前 `Context` 的 `displayMetrics` 换算（`1.2.3` 中校验有限值、正密度与换算溢出，并将 `-0.0f` 归一化为 `0.0f`）：
 
 ```kotlin
 @JvmInline value class Dp(val value: Float) {

@@ -2,7 +2,7 @@
 
 ## 职责边界
 
-`ViewRestoration` 只负责**表现层**状态：焦点、选区与滚动位置。业务模型（计数、草稿等）由应用自行保存；**文本内容永远不从 UI 快照恢复**（源码：`ui-core/src/main/kotlin/io/github/jichuo1/meguviz/ui/state/ViewRestoration.kt`）。
+`ViewRestoration` 只负责**表现层**状态：焦点、选区与滚动位置。业务模型（计数、草稿等）由应用自行保存；**文本内容不会从 UI 快照恢复**（源码：`ui-core/src/main/kotlin/io/github/jichuo1/meguviz/ui/state/ViewRestoration.kt`）。
 
 正确的初始化顺序：
 
@@ -124,7 +124,7 @@ class MainActivity : Activity() {
 | --- | --- | --- |
 | `Duplicate restore path` | 同一快照内多次登记同一 `path` | 确保每个受管节点有唯一 `path` |
 | `Duplicate restoration node` | 反序列化后的 `Bundle` 含重复节点 | 清理旧快照或核对序列化逻辑 |
-| `Unknown restoration schema` | `Bundle` 的 `schema` 不是 `1` | 显式拒绝或升级迁移，不强行解析 |
+| `Unknown restoration schema` | `Bundle` 的 `schema` 不是 `1` | 显式拒绝或升级迁移，不直接解析 |
 | `Restoration node limit exceeded` | 节点数超过 `10000` 上限 | 缩减登记范围或拆分快照 |
 | `Explicit native ID must be managed by the caller's hierarchy restoration` | 视图已有非 `NO_ID` 原生 `id` 且与快照不匹配 | 移除手工 `view.id` 设置，或交由原生层级恢复管理 |
 | `Session is not active` | 会话已关闭或非活跃 | 检查生命周期 |

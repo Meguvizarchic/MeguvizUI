@@ -2,7 +2,7 @@
 
 ## 通过 Maven Central 消费（推荐）
 
-`1.2.0` 已发布到 Maven Central，groupId 为 `io.github.jichuo1.meguviz`。家族提供统一的 BOM `io.github.jichuo1.meguviz:meguviz-bom:1.2.0`，集中对齐 33 个 `1.2.0` 制品（其中 MeguvizUI 占 12 个）。
+`1.2.0` 已发布到 Maven Central，groupId 为 `io.github.jichuo1.meguviz`。家族提供统一的 BOM `io.github.jichuo1.meguviz:meguviz-bom:1.2.0`，统一管理 33 个 `1.2.0` 制品（其中 MeguvizUI 占 12 个）。
 
 常规应用只需引入 BOM 与 `meguviz-ui-widgets`（传递依赖 `meguviz-ui-core`），不需要额外引入 Ref、Android 窗口运行时或 Lumen：
 
@@ -35,15 +35,15 @@ dependencies {
 
 - **Android SDK 与 JDK**：`compileSdk 37` 或更高，声明最低 `minSdk 27`，Java 字节码目标固定 `17`（JDK `17`，`major = 61`）；仅需配置 `google()` 与 `mavenCentral()`（**零 JitPack**）。
 - **Kotlin 版本（按发布轨区分）**：
-  - **当前仓库 / `main` 发布版本（`1.2.3`）**：以 Kotlin `2.5.0` 编译，字节码元数据为 `2.5.0`；消费 `1.2.3` 产物至少需要 **Kotlin `2.4+`**（源码及示例统一在 **Kotlin `2.5.0`** 下验证）。
+  - **当前仓库版本（`1.2.3`）**：以 Kotlin `2.5.0` 编译，字节码元数据为 `2.5.0`；消费 `1.2.3` 产物至少需要 **Kotlin `2.4+`**（源码及示例统一在 **Kotlin `2.5.0`** 下验证）。
   - **历史已发布 Maven Central `1.2.0`**：以 Kotlin `2.4.21` 编译，字节码元数据为 `2.4.0`；按 Kotlin「高一个大次版本」兼容规则，消费工程至少需要 **Kotlin `2.3+`**。
 - **KSP 版本**：使用 `meguviz-ui-codegen` 时，`1.2.3` 验证的 KSP 插件版本为 **`2.3.16`**（Central `1.2.0` 基线为 `2.3.12`）。
 
 ## 从源码构建与本地 Maven 消费
 
-当需要修改库源码、提前试用 `main` 新增能力或使用未上 Central 的 `ui-lumen-bridge` 时，可在本地构建并发布到 `build/repo/`。
+当需要修改库源码、提前试用 `1.2.3` 新增能力或使用未上 Central 的 `ui-lumen-bridge` 时，可在本地构建并发布到 `build/repo/`。
 
-### 源码构建工具链（当前 `main`）
+### 源码构建工具链（`1.2.3`）
 
 - JDK `17`、Android SDK `37`、Build Tools `37.0.0`
 - Gradle Wrapper 固定为 **`9.9.4`**，AGP 为 **`9.5.3`**，Kotlin 编译器为 **`2.5.0`**（Android 模块使用 AGP 内置 Kotlin），KSP 为 **`2.3.16`**

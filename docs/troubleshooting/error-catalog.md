@@ -173,7 +173,7 @@
 
 ### `Configure attached View to a parent before mount`
 
-- **位置**：`UiSession.kt`（`mount`，`main`）
+- **位置**：`UiSession.kt`（`mount`，`1.2.3`）
 - **触发**：`mount` 的 `configure` 回调把刚创建的 View 提前加入到了某个父容器。
 - **解决**：保持 `configure` 仅配置属性，挂载由 `policy.attach` 完成。
 
@@ -283,7 +283,7 @@
 ### `Only a paused scheduler can resume`
 
 - **位置**：`UiScheduler.kt`（`resume()`）/ `UiSession.kt`（`reattach()`）
-- **触发**：对非 `PAUSED` 调度器调用 `scheduler.resume()`，或在 `UiSession.reattach()` 时调度器处于未恢复的 `FAULTED` 或 `CLOSED` 状态（在 `main` 中 `DETACHED` 下允许已显式 `recover()` 为 `ACTIVE` 的调度器重挂）。
+- **触发**：对非 `PAUSED` 调度器调用 `scheduler.resume()`，或在 `UiSession.reattach()` 时调度器处于未恢复的 `FAULTED` 或 `CLOSED` 状态（在 `1.2.3` 中 `DETACHED` 下允许已显式 `recover()` 为 `ACTIVE` 的调度器重挂）。
 - **排查**：先读 `scheduler.state`；`ACTIVE` 不需要 `resume`，`FAULTED` 需要先对齐状态再 `recover()`，`CLOSED` 只能重建。
 - **解决**：按状态选择 `resume()`/`recover()`/重建。
 
@@ -378,7 +378,7 @@
 
 ### `Dp value must be finite: $value` / `Sp value must be finite: $value`
 
-- **位置**：`ui-widgets/src/main/kotlin/io/github/jichuo1/meguviz/ui/widgets/Widgets.kt`（`main`）
+- **位置**：`ui-widgets/src/main/kotlin/io/github/jichuo1/meguviz/ui/widgets/Widgets.kt`（`1.2.3`）
 - **触发**：向 `Dp.pixels(context)` 或 `Sp.pixels(context)` 传入 `Float.NaN` 或 `±Float.POSITIVE_INFINITY`。
 - **解决**：确保输入尺寸为有限浮点值（合法负值如负边距仍允许）。
 
@@ -430,11 +430,11 @@
 
 - **位置**：`LumenUiBridge.kt`
 - **触发**：`SurfaceRegistration` 关闭后仍调用 `update`、`updateEnhancements`、`setQualityPressure` 或 `notifyPositionChanged`。
-- **解决**：调用前可先检查 `isClosed`（`main`）；关闭后不再操作。
+- **解决**：调用前可先检查 `isClosed`（`1.2.3`）；关闭后不再操作。
 
 ### `Prism registration closed`
 
-- **位置**：`LumenUiBridge.kt`（`main`）
+- **位置**：`LumenUiBridge.kt`（`1.2.3`）
 - **触发**：`PrismRegistration` 关闭后仍调用 `update`、`updatePalette`、`notifyPositionChanged`、`setMaterialOpacity` 或 `diagnostics`。
 - **解决**：调用前可先检查 `isClosed`；不要跨节点释放或会话关闭持有旧注册句柄。
 
@@ -698,7 +698,7 @@
 
 ---
 
-## 内部不变量（通常由误用触发，无用户消息）
+## 内部不变量（通常由误用触发）
 
 这些 `check`/`error` 用于锁定内部状态，正常公开 API 不应触发。
 

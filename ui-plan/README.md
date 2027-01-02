@@ -11,7 +11,7 @@
 3. `bind(session, root, rootKind)`：校验实际父容器类型。
 4. `mount()`：在主线程构造并挂载原生 View；中途抛异常时移除已挂载节点并合并清理异常。
 
-已绑定的 `BoundUiPlan` 只能挂载一次（或调用 `close()` 放弃）；`MountedUiPlan` 由调用方在释放时关闭，支持通过 `ref(path, type)` 按路径与精确 `ComponentType` 获取类型化 `ViewRef`。`PlanComponent` 归应用所有，不同父容器种类须分别注册。
+已绑定的 `BoundUiPlan` 只能挂载一次（或调用 `close()` 放弃）；`MountedUiPlan` 由调用方在释放时关闭，支持通过 `ref(path, type)` 按路径与精确 `ComponentType` 获取类型化 `ViewRef`。`PlanComponent` 归应用所有，不同父容器种类须分别注册。`1.2.3` 起验证、解析与挂载改用显式迭代栈，避免深层计划树触发递归栈溢出。
 
 ## 源码验证
 

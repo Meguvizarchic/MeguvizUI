@@ -29,7 +29,7 @@
 
 | 样例 | 路径 | 内容 |
 | --- | --- | --- |
-| `p2-consumer` | [`samples/p2-consumer`](../samples/p2-consumer) | 独立 Gradle root，只从根工程 `build/repo` 消费 `1.2.0` Maven 制品。集成 widgets、`UiPlan`、`UiListAdapter`、`PrecomputedTextBinding`、`nativeRow`、`UiPrewarmer`、KSP 生成器与 `SharedFrameDriver`，并在 release 开启 R8 与资源压缩。 |
+| `p2-consumer` | [`samples/p2-consumer`](../samples/p2-consumer) | 独立 Gradle root，只从根工程 `build/repo` 消费 `1.2.3` Maven 制品。集成 widgets、`UiPlan`、`UiListAdapter`、`PrecomputedTextBinding`、`nativeRow`、`UiPrewarmer`、KSP 生成器与 `SharedFrameDriver`，并在 release 开启 R8 与资源压缩。 |
 
 运行步骤（详见 [p2-consumer 说明](../samples/p2-consumer/README.md)）：
 

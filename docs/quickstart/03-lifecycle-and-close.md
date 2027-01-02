@@ -23,7 +23,7 @@ override fun onDestroy() {
 }
 ```
 
-`close()` 按注册逆序释放所有受管节点，关闭调度器，并执行 `onClose` / `onRelease` 登记的清理动作（同时清空 `onDetach` / `onResourcesChanged` 监听表）。节点内部的清理链采用重入安全双向链表（`CleanupChain`）：即便某条清理回调在执行中反注册同节点的其他绑定/租约，其余清理仍按预期完成；单个清理动作抛出异常不会中断其他资源的释放，全部异常合并报告（致命 `Error` 优先提升）。若通过自定义派发器集成宿主，可使用 3 参构造 `UiSession(environment, driver, ownerDispatcher)`（`1.2.3`，`AndroidUiBinding.open` 内部已自动复用 `window.dispatcher()` 消除重复主 `Handler`）。
+`close()` 按注册逆序释放所有受管节点，关闭调度器，并执行 `onClose` / `onRelease` 登记的清理动作（同时清空 `onDetach` / `onResourcesChanged` 监听表）。节点内部的清理链采用重入安全双向链表（`CleanupChain`）：即便某条清理回调在执行中反注册同节点的其他绑定/租约，其余清理仍按预期完成；单个清理动作抛出异常不会中断其他资源的释放，全部异常合并报告（JVM `Error` 优先抛出）。若通过自定义派发器集成宿主，可使用 3 参构造 `UiSession(environment, driver, ownerDispatcher)`（`1.2.3`，`AndroidUiBinding.open` 内部已自动复用 `window.dispatcher()` 消除重复主 `Handler`）。
 
 ## 后台请求关闭
 
